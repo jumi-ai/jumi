@@ -754,6 +754,87 @@ describe("pi worker boundary credit exhaustion", () => {
     );
   });
 
+  test("verify repair credit exhaustion after an expired hold is a failed recovery (jumi#1413)", async () => {
+    unsandboxed();
+    await withTempDirs(
+      ["jumi-pi-credit-rhome-", "jumi-pi-credit-rwork-", "jumi-pi-credit-rbare-", "jumi-pi-credit-rseed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        // The pool's six-hour hold expired an hour ago; this job is the one
+        // ordinary recovery claimant.
+        const seeded = await store.piPoolHolds.recordInitialHold("go-pool", Date.now() - 7 * 60 * 60 * 1000, 0);
+        expect(seeded).toBeDefined();
+        await store.enqueueIssue(makeIssueJob());
+        const api = verifyApi("verify:\n  run: sh check.sh\n");
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const before = Date.now();
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: goDeployment(),
+            piSeams: workerLoopbackSeams(
+              [...EDIT_STEPS_PREFIX, { providerError: { status: 400, errorMessage: ANTHROPIC_CREDIT } }],
+              {
+                verifyRunScript: async () => ({ status: "failed", exitCode: 1, output: "still broken", durationMs: 1 }),
+                prepareCheckout: cloneCheckout(bare!, "jumi/issue-12-fix-the-thing"),
+              }
+            ),
+          },
+          () => undefined
+        );
+        const after = Date.now();
+        expect(tick).toBe("processed");
+        const row = await store.get(1);
+        expect(row?.resultReason).toBe(PI_VERIFY_REPAIR_CREDIT_SKIP_REASON);
+        // The first turn completed, but the verify-repair turn supplied
+        // confirmed credit exhaustion before settlement: one failed
+        // recovery, twelve hours measured from that failure.
+        const state = await store.piPoolHolds.getPoolState("go-pool");
+        expect(state?.failedRecoveries).toBe(1);
+        expect(state?.heldUntilMs).toBeGreaterThanOrEqual(before + 12 * 60 * 60 * 1000);
+        expect(state?.heldUntilMs).toBeLessThanOrEqual(after + 12 * 60 * 60 * 1000);
+        expect(state?.recoveryClaimId).toBeUndefined();
+      }
+    );
+  });
+
+  test("a completed recovery attempt clears the streak even though publication follows (jumi#1413)", async () => {
+    unsandboxed();
+    await withTempDirs(
+      ["jumi-pi-credit-chome-", "jumi-pi-credit-cwork-", "jumi-pi-credit-cbare-", "jumi-pi-credit-cseed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        await store.piPoolHolds.recordInitialHold("go-pool", Date.now() - 7 * 60 * 60 * 1000, 0);
+        await store.enqueueIssue(makeIssueJob());
+        const api = verifyApi(undefined);
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: goDeployment(),
+            piSeams: workerLoopbackSeams([...EDIT_STEPS_PREFIX], {
+              prepareCheckout: cloneCheckout(bare!, "jumi/issue-12-fix-the-thing"),
+            }),
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        expect(api.callsTo("createPullRequest")).toHaveLength(1);
+        const state = await store.piPoolHolds.getPoolState("go-pool");
+        expect(state?.heldUntilMs).toBeNull();
+        expect(state?.failedRecoveries).toBe(0);
+      }
+    );
+  });
+
   test("a locally thrown verify error carrying the phrase fires no credit observation at the tick", async () => {
     unsandboxed();
     await withTempDirs(

@@ -1077,7 +1077,7 @@ describe("ci-wait recovery probe", () => {
     expect(store.rows.find((r) => r.headSha === "terminal")?.state).toBe("skipped");
   });
 
-  test("router tick runs recovery only for GitHub and without engine harness template", async () => {
+  test("router tick runs recovery for GitHub and Gitea without engine harness template", async () => {
     await withWorkspace(async (dir) => {
       const templateFile = join(dir, "worker.json");
       await writeFile(
@@ -1098,8 +1098,9 @@ describe("ci-wait recovery probe", () => {
       await reclaimExpiredJobs(giteaStore, giteaApi as never, makeConfig({ forge: "gitea" }), () => undefined, {
         nowMs: now + FIVE_MIN,
       });
-      expect(giteaStore.rows[0]?.error?.startsWith("ci-wait-pending:")).toBe(true);
-      expect(readCalls(giteaApi)).toEqual([]);
+      expect(giteaStore.rows[0]?.error).toBeNull();
+      expect(giteaStore.rows[0]?.leasedUntil).toBeNull();
+      expect(readCalls(giteaApi)).toContain("getPR");
 
       const githubStore = new MemoryReviewJobStore();
       await parkPending(githubStore, now);
@@ -1206,5 +1207,165 @@ describe("ci-wait recovery probe", () => {
       expect(row.error).toBe(encodeCiAbsentWait(now));
       expect(row.leasedUntil).toBe(now + CI_LOOKUP_BUDGET_MS);
     });
+  });
+});
+
+describe("ci-wait recovery probe on Gitea", () => {
+  test("green head CI is promoted to normal dispatch by the tick with no webhook", async () => {
+    const now = 1_700_000_000_000;
+    const store = new MemoryReviewJobStore();
+    const seeded = await parkPending(store, now);
+    const api = ciApi({
+      listCommitStatuses: async () => [{ id: 1, context: "Plan / gate (pull_request)", status: "success" }],
+    });
+    const result = await recoverCiWaitPendingReviewsOnTick({
+      store: store as never,
+      api: api as never,
+      home: "/tmp",
+      nowMs: now + FIVE_MIN,
+      forgeKind: "gitea",
+      repositoryPolicy: { allowedOrgs: ["kirmanak"], allowedRepos: [], deniedRepos: [] },
+      probeState: probeState(),
+    });
+    expect(result.promoted).toBe(1);
+    const row = store.rows[0]!;
+    expect(row.id).toBe(seeded.id);
+    expect(row.state).toBe("queued");
+    expect(row.error).toBeNull();
+    expect(row.leasedUntil).toBeNull();
+    expect((await store.peekRunnable(["review"], 10, new Date(now + FIVE_MIN))).map((r) => r.id)).toEqual([seeded.id]);
+  });
+
+  test("pending CI keeps the wait and persists the next probe time", async () => {
+    const now = 1_700_000_000_000;
+    const store = new MemoryReviewJobStore();
+    await parkPending(store, now);
+    const api = ciApi({
+      listCommitStatuses: async () => [{ id: 1, context: "Plan / gate (pull_request)", status: "pending" }],
+    });
+    const result = await recoverCiWaitPendingReviewsOnTick({
+      store: store as never,
+      api: api as never,
+      home: "/tmp",
+      nowMs: now + FIVE_MIN,
+      forgeKind: "gitea",
+      probeState: probeState(),
+    });
+    expect(result.deferred).toBe(1);
+    const row = store.rows[0]!;
+    expect(row.state).toBe("queued");
+    expect(row.error?.startsWith("ci-wait-pending:")).toBe(true);
+    const timing = parseCiPendingWaitTiming(row.error)!;
+    expect(timing.probesDone).toBe(1);
+    expect(timing.nextProbeAtMs).toBe(now + FIVE_MIN + TEN_MIN);
+    expect(row.leasedUntil).toBe(now + DAY);
+  });
+
+  test("closed, merged and moved-head pulls settle without dispatch", async () => {
+    const cases: Array<{ pr: Pull; reason: string }> = [
+      { pr: openPr({ state: "closed" }), reason: "PR is closed" },
+      { pr: openPr({ merged: true }), reason: "PR is already merged" },
+      {
+        pr: openPr({ head: { sha: "f".repeat(40), ref: "feature", repo: { full_name: "kirmanak/demo" } } }),
+        reason: `PR head changed from ${HEAD} to ${"f".repeat(40)}`,
+      },
+    ];
+    for (const [index, item] of cases.entries()) {
+      const now = 1_700_000_000_000 + index * DAY;
+      const store = new MemoryReviewJobStore();
+      await parkPending(store, now);
+      const api = ciApi({ getPR: async () => item.pr });
+      const result = await recoverCiWaitPendingReviewsOnTick({
+        store: store as never,
+        api: api as never,
+        home: "/tmp",
+        nowMs: now + FIVE_MIN,
+        forgeKind: "gitea",
+        probeState: probeState(),
+      });
+      expect(result.settled).toBe(1);
+      expect(result.promoted).toBe(0);
+      const row = store.rows[0]!;
+      expect(row.state).toBe("cancelled");
+      expect(row.resultReason).toBe(item.reason);
+      expect(readCalls(api)).not.toContain("listCommitStatuses");
+      expect(await store.peekRunnable(["review"], 10, new Date(now + FIVE_MIN))).toEqual([]);
+    }
+  });
+
+  test("thrown read schedules the next probe without GitHub rate-limit back-off", async () => {
+    const base = 1_700_000_000_000;
+    const probeAt = base + FIVE_MIN;
+    const errors = [
+      new Error("Gitea API GET /repos/kirmanak/demo/pulls/7 → 500: boom"),
+      attachGithubRateLimitInfo(
+        new Error("GitHub API GET → 403 : API rate limit exceeded"),
+        githubRateLimitInfoFromParts({
+          status: 403,
+          headers: normalizeGithubRateLimitHeaders(
+            new Headers({
+              "x-ratelimit-remaining": "0",
+              "x-ratelimit-reset": String(Math.floor((probeAt + 7 * MINUTE) / 1000)),
+            })
+          ),
+          body: "API rate limit exceeded",
+          nowMs: probeAt,
+        })
+      ),
+    ];
+    for (const [index, error] of errors.entries()) {
+      const now = base + index * DAY;
+      const store = new MemoryReviewJobStore();
+      await parkPending(store, now);
+      const api = ciApi({
+        getPR: async () => {
+          throw error;
+        },
+      });
+      const result = await recoverCiWaitPendingReviewsOnTick({
+        store: store as never,
+        api: api as never,
+        home: "/tmp",
+        nowMs: now + FIVE_MIN,
+        forgeKind: "gitea",
+        probeState: probeState(),
+      });
+      expect(result.probed).toBe(1);
+      expect(result.promoted).toBe(0);
+      const row = store.rows[0]!;
+      expect(row.state).toBe("queued");
+      const timing = parseCiPendingWaitTiming(row.error)!;
+      expect(timing.probesDone).toBe(1);
+      expect(timing.nextProbeAtMs).toBe(now + FIVE_MIN + TEN_MIN);
+      expect(row.leasedUntil).toBe(now + DAY);
+    }
+  });
+
+  test("repository admission denies or filters Gitea rows without dispatch", async () => {
+    const policies = [
+      { deniedRepos: ["kirmanak/demo"] },
+      { allowedOrgs: ["someone-else"] },
+      { allowedRepos: ["someone-else/demo"] },
+    ];
+    for (const [index, policy] of policies.entries()) {
+      const now = 1_700_000_000_000 + index * DAY;
+      const store = new MemoryReviewJobStore();
+      await parkPending(store, now);
+      const result = await recoverCiWaitPendingReviewsOnTick({
+        store: store as never,
+        api: ciApi() as never,
+        home: "/tmp",
+        nowMs: now + FIVE_MIN,
+        forgeKind: "gitea",
+        repositoryPolicy: { allowedOrgs: [], allowedRepos: [], deniedRepos: [], ...policy },
+        probeState: probeState(),
+      });
+      expect(result.settled).toBe(1);
+      expect(result.promoted).toBe(0);
+      const row = store.rows[0]!;
+      expect(row.state).toBe("skipped");
+      expect(row.resultReason).toBe("repository not allowed");
+      expect(await store.peekRunnable(["review"], 10, new Date(now + FIVE_MIN))).toEqual([]);
+    }
   });
 });
