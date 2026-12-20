@@ -28,7 +28,7 @@ import { registeredEngine } from "./engine_dispatch.ts";
 import { ensureEngineScratchIgnored } from "./engine_scratch.ts";
 import { hasResumableSession, withEngineChain } from "./fallback.ts";
 import { forgeCapabilities } from "./forge_capabilities.ts";
-import { extractClosingIssueNumbers, extractWorkingIssueNumber, isWipOrDraft } from "./gitea_issues.ts";
+import { extractClosingIssueNumbers, isWipOrDraft } from "./gitea_issues.ts";
 import { isGithubRateLimitError, isGithubRateLimitWaitError, throwIfGithubRateLimitWait } from "./github_rate_limit.ts";
 import { extractOriginalTitle } from "./implement.ts";
 import {
@@ -170,7 +170,12 @@ import {
   upsertStuckComment,
   upsertStuckText,
 } from "./stuck.ts";
-import { consumeSuggestionHoldIfOpen, readSuggestionHold } from "./suggestion_hold.ts";
+import {
+  consumeSuggestionHoldOrThrow,
+  readSuggestionHold,
+  suggestionHoldIssueNumber,
+  suggestionHoldLatchKey,
+} from "./suggestion_hold.ts";
 import type { ReviewJob } from "./types.ts";
 import { errorMessage, isAbortError } from "./util/error.ts";
 import { loginEqualsNonEmpty } from "./util/login.ts";
@@ -2050,7 +2055,7 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
         owner: opts.owner,
         repo: opts.repo,
         prNumber: pr.number,
-        issueNumber: extractWorkingIssueNumber(pr) ?? pr.number,
+        issueNumber: suggestionHoldIssueNumber(pr, pr.number),
         botUsername: opts.botUsername,
         settings: settingsForHold,
         labels: pr.labels ?? [],
@@ -2070,7 +2075,7 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     holdForcedByLabel,
     automergeEnabled: holdDeployOn,
   });
-  const latchKey = { owner: opts.owner, repo: opts.repo, issueNumber: extractWorkingIssueNumber(pr) ?? pr.number };
+  const latchKey = suggestionHoldLatchKey(opts.owner, opts.repo, pr, pr.number);
   let suggestionHoldLatch: "absent" | "unconsumed" | "consumed" | "unavailable" = opts.skipLatches
     ? "consumed"
     : "absent";
@@ -2110,24 +2115,16 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   const consumeSuggestionHoldLatch = async (count: number): Promise<void> => {
     const store = opts.skipLatches;
     if (!store) return;
-    try {
-      await consumeSuggestionHoldIfOpen(store, latchKey, opts.expectedHeadSha, count);
-      logDiagnostic(log, "review_suggestion_hold", {
-        review: reviewLabel,
-        head: opts.expectedHeadSha,
-        suggestions: count,
-      });
-    } catch (err) {
-      // The pending hold is already on the forge (posted above, or the
-      // attributable status in the skip branch): swallowing this failure
-      // would settle the row `posted` with the latch still open, and every
-      // release path keys on the consumed flag, stranding the required
-      // check `pending` with no wake. Surface it so the caller withholds
-      // settlement and the bounded recovery retries the consumption.
-      const message = `suggestion hold consumption failed for ${reviewLabel}: ${errorMessage(err)}`;
-      log(message);
-      throw new Error(message);
-    }
+    // The pending hold is already on the forge at both call sites (posted
+    // above, or the attributable status in the skip branch), so a latch
+    // failure throws via the shared helper instead of settling `posted`
+    // with the latch open and stranding the required check.
+    await consumeSuggestionHoldOrThrow(store, latchKey, opts.expectedHeadSha, count, reviewLabel, log);
+    logDiagnostic(log, "review_suggestion_hold", {
+      review: reviewLabel,
+      head: opts.expectedHeadSha,
+      suggestions: count,
+    });
   };
   const finalStatus = computeFinalStatus(suggestionHoldLatch);
   if (finalStatus.suggestionHoldPending && opts.skipLatches) {
@@ -2159,7 +2156,7 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   // A bypassed review that published failure voids the claim: revoke the escalation and handled mark.
   // An accepted claim keeps them only while the maintainer hold actually engaged.
   const heldCount = finalStatus.maintainerHeld ? holdMaintainerCount : 0;
-  await maybeRevokeRejectedEscalation(opts, extractWorkingIssueNumber(pr) ?? opts.prNumber, heldCount, log);
+  await maybeRevokeRejectedEscalation(opts, suggestionHoldIssueNumber(pr, opts.prNumber), heldCount, log);
   // Carried reviews name their source SHA in the status too (applied inside
   // `deriveFinalReviewStatus`), not just the sticky, so the gate itself
   // shows where the verdict came from.

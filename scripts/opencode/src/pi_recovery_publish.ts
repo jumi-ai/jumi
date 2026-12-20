@@ -5,7 +5,6 @@
  */
 
 import type { ServiceConfig } from "./config.ts";
-import { extractWorkingIssueNumber } from "./gitea_issues.ts";
 import {
   assertPiRecoveryHead,
   assertPiRecoveryOwnership,
@@ -16,7 +15,7 @@ import type { ReviewApi, ReviewResult } from "./review.ts";
 import { publishReviewResult } from "./review.ts";
 import { type PublishedReviewOutcome, parsePublishedReviewOutcome } from "./review_effective.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
-import { consumeSuggestionHoldIfOpen } from "./suggestion_hold.ts";
+import { consumeSuggestionHoldOrThrow, suggestionHoldLatchKey } from "./suggestion_hold.ts";
 import { errorMessage } from "./util/error.ts";
 
 /**
@@ -83,35 +82,18 @@ export async function publishPiPersistedReview(
     const latchStore = store?.skipLatches;
     if (!latchStore || !holdOutcome?.suggestionHoldPending) return;
     // No early return on a non-positive count: while the latch is still
-    // open, `consumeSuggestionHoldIfOpen` throws and the catch below
-    // withholds settlement for bounded recovery instead of reporting
-    // `posted` with a hold no release path can ever settle. An already
-    // consumed latch stays a no-op there, so replays after a correct
-    // consumption are unaffected.
-    const count = holdOutcome.suggestionPosted ?? 0;
-    try {
-      await consumeSuggestionHoldIfOpen(
-        latchStore,
-        {
-          owner: row.owner,
-          repo: row.repo,
-          issueNumber:
-            extractWorkingIssueNumber({ title: headPr.title ?? "", body: headPr.body, head: headPr.head }) ??
-            row.prNumber,
-        },
-        row.headSha,
-        count
-      );
-    } catch (err) {
-      // Both effects are on the forge but the latch is still open:
-      // reporting `posted` would strand the required check `pending`
-      // with no wake, because every release path keys on the consumed
-      // flag. Surface the failure so settlement/handoff are withheld
-      // and the bounded recovery retries the consumption.
-      const message = `suggestion hold consumption failed for row ${row.id}: ${errorMessage(err)}`;
-      logger(message);
-      throw new Error(message);
-    }
+    // open, the shared consume throws and withholds settlement for bounded
+    // recovery instead of reporting `posted` with a hold no release path
+    // can ever settle. An already consumed latch stays a no-op there, so
+    // replays after a correct consumption are unaffected.
+    await consumeSuggestionHoldOrThrow(
+      latchStore,
+      suggestionHoldLatchKey(row.owner, row.repo, headPr, row.prNumber),
+      row.headSha,
+      holdOutcome.suggestionPosted ?? 0,
+      `row ${row.id}`,
+      logger
+    );
   };
   // One advisory lookup + attribution assembly for both branches below.
   // Lazy (not eager above the store read) so a `savedOutcome` refreshed
