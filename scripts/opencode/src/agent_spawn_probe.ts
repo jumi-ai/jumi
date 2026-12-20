@@ -15,7 +15,8 @@
  *     create/prompt tool calls are denied, and no child or created session
  *     ever reaches the model.
  *   - implement config: a depth-1 subagent spawn starts a child session, a
- *     depth-2 spawn is refused by `experimental.subagent_depth: 1`, and no
+ *     depth-2 spawn is refused by `experimental.subagent_depth: 1` (as a
+ *     depth-limit error or, on v2.6.0, a missing `subagent` tool), and no
  *     grandchild session reaches the model.
  *
  * Each run uses the exact shipped config JSON plus the throwaway loopback
@@ -180,9 +181,12 @@ function isDeniedToolResult(result: string | undefined, identifiers: readonly st
 }
 
 function isDepthDenied(result: string | undefined): boolean {
+  if (result === undefined) return false;
   return (
-    result !== undefined &&
-    /depth limit reached|experimental\.subagent_depth|cannot start agents this deep/i.test(result)
+    /depth limit reached|experimental\.subagent_depth|cannot start agents this deep/i.test(result) ||
+    // v2.6.0 removes `subagent` from a child at max depth, so the call comes
+    // back as `No tool named "subagent"` instead of an explicit depth error.
+    isDeniedToolResult(result, ["subagent"])
   );
 }
 
