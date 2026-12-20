@@ -241,6 +241,7 @@ export function cancelMemoryWorkerJobsForPull(
         row.leasedUntil = null;
         delete row.leasedStartedAt;
         row.cancelRequested = false;
+        row.error = null;
         row.updatedAt = now;
         n++;
       } else if (row.state === "leased") {
@@ -304,7 +305,7 @@ export function pgCancelWorkerJobsForPull(
       issue_number: unknown;
     }>(
       await tx.unsafe(
-        `UPDATE review_jobs SET state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END, leased_by = CASE WHEN state = 'queued' THEN NULL ELSE leased_by END, leased_until = CASE WHEN state = 'queued' THEN NULL ELSE leased_until END, leased_started_at = CASE WHEN state = 'queued' THEN NULL ELSE leased_started_at END, cancel_requested = CASE WHEN state = 'leased' THEN TRUE WHEN state = 'queued' THEN FALSE ELSE cancel_requested END, updated_at = NOW() WHERE owner = $1 AND repo = $2 AND pr_number = $3 AND kind = ANY($4::text[]) AND state IN ('queued', 'leased') RETURNING id, state, job_key, kind, payload, issue_number`,
+        `UPDATE review_jobs SET state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END, leased_by = CASE WHEN state = 'queued' THEN NULL ELSE leased_by END, leased_until = CASE WHEN state = 'queued' THEN NULL ELSE leased_until END, leased_started_at = CASE WHEN state = 'queued' THEN NULL ELSE leased_started_at END, cancel_requested = CASE WHEN state = 'leased' THEN TRUE WHEN state = 'queued' THEN FALSE ELSE cancel_requested END, error = CASE WHEN state = 'queued' THEN NULL ELSE error END, updated_at = NOW() WHERE owner = $1 AND repo = $2 AND pr_number = $3 AND kind = ANY($4::text[]) AND state IN ('queued', 'leased') RETURNING id, state, job_key, kind, payload, issue_number`,
         [owner, repo, prNumber, pgTextArrayLiteral(["follow-up", "conflict"])]
       )
     );
