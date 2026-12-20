@@ -4,17 +4,24 @@
  *
  * The tick's owner-list preflight runs before the worker tick has built its
  * heartbeat/abort state, so its cancellation settlement cannot go through
- * that state: this helper is deliberately free of it and re-reads the
- * durable row instead. Only a reread that still shows this worker's lease
- * on the same generation may settle, and only a proven settlement (the
- * cancelled ack, or a reread showing `cancelled` after a refused/lost-ack
- * write) runs the normal worker cleanup exactly once for this attempt.
- * Every other outcome — a missing row, a changed lease owner, a superseded
- * generation, an empty/failed/throwing read, or a still-unsettled lease —
- * returns `false` with no cleanup, leaving the lease to ordinary recovery,
- * which checks cancellation again. Cleanup effects are the shared
- * upsert/claim/checkpoint/hold/intent writes, so a proven commit found on
- * reread is honored once here rather than replayed blindly.
+ * that state: this settler is deliberately free of it and re-reads the
+ * durable row instead. One settler instance serves one worker tick, and it
+ * carries the proof cleanup requires: `attemptedWrite` is set only when
+ * this tick actually attempts a fenced terminal write (`markCancelled`
+ * here, or the exhaustion `markPublished` the caller notes through
+ * `noteTerminalWriteAttempt`). Cleanup runs exactly once, and only on that
+ * proof — the cancelled ack, a `markPublished` result that settled
+ * cancelled, or a post-attempt reread (this settler's, or the tick's retry
+ * after its own reread) still showing `cancelled` for the same work and
+ * generation. `markCancelled` clears `leased_by`, so a `cancelled` row on
+ * its own never proves this worker settled it: an entry reread that finds
+ * `cancelled` without an attempted write is another owner's settlement and
+ * gets no cleanup, because the issue-keyed claim/checkpoint/stopped writes
+ * could otherwise hit a successor job for the same issue. Every other
+ * outcome — a missing row, a changed lease owner, a superseded generation,
+ * an empty/failed/throwing read, or a still-unsettled lease — returns
+ * `false` with no cleanup, leaving the lease to ordinary recovery, which
+ * checks cancellation again.
  */
 
 import { payloadGenerationOf } from "./followup_wake_causes.ts";
@@ -23,6 +30,15 @@ import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import { errorMessage } from "./util/error.ts";
 import { runWorkerCancelCleanup } from "./worker_infra_settle.ts";
 import { abandonWorkerProvenance } from "./worker_provenance.ts";
+
+export interface OwnedWorkerCancelSettler {
+  /** Settle a durably requested cancellation on this worker's current lease. */
+  settle: () => Promise<boolean>;
+  /** Record that this tick is about to attempt a fenced terminal write. */
+  noteTerminalWriteAttempt: () => void;
+  /** Run cleanup once for a cancellation this tick's terminal write proved. */
+  cleanupAfterProvenCancel: () => Promise<void>;
+}
 
 function sameWork(current: ReviewJobRecord, row: ReviewJobRecord): boolean {
   return (
@@ -59,74 +75,103 @@ async function runCancelCleanupOnce(opts: {
 }
 
 /**
- * Settle a durably requested cancellation on this worker's current lease.
- * Returns true only when this worker's settlement is proven (and its
- * cleanup has run); false means no authority or no proof — no cleanup ran.
+ * Create the per-tick owned-cancellation settler. `settle` returns true
+ * only when this tick's settlement is proven (and its cleanup has run);
+ * false means no authority or no proof — no cleanup ran.
  */
-export async function settleOwnedWorkerCancel(opts: {
+export function createOwnedWorkerCancelSettler(opts: {
   store: ReviewJobStore;
   api: IssueApi;
   config: { botUsername: string; home: string };
   row: ReviewJobRecord;
   leasedBy: string;
   logger: (message: string) => void;
-}): Promise<boolean> {
+}): OwnedWorkerCancelSettler {
   const { store, row, leasedBy, logger } = opts;
-  let current: ReviewJobRecord | undefined;
-  try {
-    current = await store.get(row.id);
-  } catch (readErr) {
-    logger(`worker cancel ownership reread failed ${row.jobKey}: ${errorMessage(readErr)}`);
-    return false;
-  }
-  if (!current) {
-    logger(`worker cancel ownership reread found no row ${row.jobKey}`);
-    return false;
-  }
-  if (!sameWork(current, row)) {
-    logger(`worker cancel stale ${row.jobKey}: row work or generation changed`);
-    return false;
-  }
-  if (current.state === "cancelled") {
-    // A settlement committed during this lease (terminal-write race or a
-    // lost acknowledgement above us) still owes this tick its cleanup.
-    await runCancelCleanupOnce({ ...opts, row: current });
-    return true;
-  }
-  if (current.state !== "leased" || current.leasedBy !== leasedBy) {
-    logger(`worker cancel stale ${row.jobKey}: lease no longer owned`);
-    return false;
-  }
-  if (current.cancelRequested !== true) {
-    let requested: boolean;
+  let attemptedWrite = false;
+  let cleanupRan = false;
+
+  const cleanupOnce = async (cancelledRow: ReviewJobRecord): Promise<void> => {
+    if (cleanupRan) return;
+    cleanupRan = true;
+    attemptedWrite = false;
+    await runCancelCleanupOnce({ ...opts, row: cancelledRow });
+  };
+
+  const reread = async (label: string): Promise<ReviewJobRecord | undefined> => {
     try {
-      const value: unknown = await store.isCancelRequested(row.id);
-      if (typeof value !== "boolean") {
-        logger(`worker cancel check returned no answer ${row.jobKey}`);
+      const current = await store.get(row.id);
+      if (!current) logger(`worker cancel ${label} found no row ${row.jobKey}`);
+      return current;
+    } catch (readErr) {
+      logger(`worker cancel ${label} failed ${row.jobKey}: ${errorMessage(readErr)}`);
+      return undefined;
+    }
+  };
+
+  return {
+    noteTerminalWriteAttempt: () => {
+      if (!cleanupRan) attemptedWrite = true;
+    },
+    cleanupAfterProvenCancel: async () => {
+      await cleanupOnce(row);
+    },
+    settle: async (): Promise<boolean> => {
+      const current = await reread("ownership reread");
+      if (!current) return false;
+      if (!sameWork(current, row)) {
+        logger(`worker cancel stale ${row.jobKey}: row work or generation changed`);
         return false;
       }
-      requested = value;
-    } catch (readErr) {
-      logger(`worker cancel check failed ${row.jobKey}: ${errorMessage(readErr)}`);
-      return false;
-    }
-    if (!requested) return false;
-  }
-  try {
-    await store.markCancelled(row.id, leasedBy);
-  } catch (settleErr) {
-    logger(`worker cancel settle failed ${row.jobKey}: ${errorMessage(settleErr)}`);
-    let after: ReviewJobRecord | undefined;
-    try {
-      after = await store.get(row.id);
-    } catch (rereadErr) {
-      logger(`worker cancel settle reread failed ${row.jobKey}: ${errorMessage(rereadErr)}`);
-      return false;
-    }
-    if (!after || !sameWork(after, row) || after.state !== "cancelled") return false;
-    await runCancelCleanupOnce({ ...opts, row: after });
-    return true;
-  }
-  await runCancelCleanupOnce({ ...opts, row: current });
-  return true;
+      if (current.state === "cancelled") {
+        // `markCancelled` cleared `leased_by`, so this state alone proves
+        // nothing about who settled it. Cleanup is owed only when this
+        // tick attempted the terminal write (a lost-ack `markCancelled`
+        // above, or the exhaustion `markPublished`); an unattributed
+        // cancellation belongs to another lease and must not rerun the
+        // issue-keyed cleanup against a possible successor job.
+        if (!attemptedWrite || cleanupRan) {
+          logger(`worker cancel stale ${row.jobKey}: cancelled without this worker's terminal write`);
+          return false;
+        }
+        await cleanupOnce(current);
+        return true;
+      }
+      if (current.state !== "leased" || current.leasedBy !== leasedBy) {
+        logger(`worker cancel stale ${row.jobKey}: lease no longer owned`);
+        return false;
+      }
+      if (current.cancelRequested !== true) {
+        let requested: boolean;
+        try {
+          const value: unknown = await store.isCancelRequested(row.id);
+          if (typeof value !== "boolean") {
+            logger(`worker cancel check returned no answer ${row.jobKey}`);
+            return false;
+          }
+          requested = value;
+        } catch (readErr) {
+          logger(`worker cancel check failed ${row.jobKey}: ${errorMessage(readErr)}`);
+          return false;
+        }
+        if (!requested) return false;
+      }
+      attemptedWrite = true;
+      try {
+        await store.markCancelled(row.id, leasedBy);
+      } catch (settleErr) {
+        logger(`worker cancel settle failed ${row.jobKey}: ${errorMessage(settleErr)}`);
+        // Post-attempt reread: a proven commit (lost ack) is honored once
+        // here. On any other outcome `attemptedWrite` stays set so the
+        // tick's own post-attempt reread can retry this settler — still
+        // gated on the same-work cancelled reread, never on state alone.
+        const after = await reread("settle reread");
+        if (!after || !sameWork(after, row) || after.state !== "cancelled") return false;
+        await cleanupOnce(after);
+        return true;
+      }
+      await cleanupOnce(current);
+      return true;
+    },
+  };
 }

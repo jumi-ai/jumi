@@ -5,9 +5,12 @@ import {
   ambiguousSettlementRecoversWithoutOverwrite,
   failedDeferralRecoversThroughLease,
   followUpDuplicateWakePreservesGeneration,
+  followUpPreflightCancelLostAckRereadFailureRunsCleanupOnce,
   followUpPreflightCancelLostAckRunsCleanupOnce,
   followUpPreflightCancelRunsWorkerCleanup,
   followUpPreflightCancelWinsOverExhaustion,
+  followUpPreflightExhaustMarkPublishedLostAckRunsCleanupOnce,
+  followUpPreflightOtherWorkerCancelStopsWithoutCleanup,
   followUpRevalidationRequiresPickupAndSameRepo,
   followUpUnknownDefersAndPublicContinuation,
   reviewCancellationDuringRead,
@@ -102,5 +105,17 @@ describePg("github pi visibility waits against real postgres", () => {
 
   test("lost-ack cancel write on the preflight path runs cleanup once", async () => {
     await followUpPreflightCancelLostAckRunsCleanupOnce(store);
+  });
+
+  test("lost-ack cancel write with a failed settler reread runs cleanup once", async () => {
+    await followUpPreflightCancelLostAckRereadFailureRunsCleanupOnce(store);
+  });
+
+  test("lost-ack exhaustion markPublished runs cleanup once", async () => {
+    await followUpPreflightExhaustMarkPublishedLostAckRunsCleanupOnce(store);
+  });
+
+  test("other worker's preflight cancel settlement gets no cleanup from the stale worker", async () => {
+    await followUpPreflightOtherWorkerCancelStopsWithoutCleanup(store);
   });
 });

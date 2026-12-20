@@ -8,13 +8,17 @@ import {
   followUpInternalKeepsPrivatePolicy,
   followUpOwnerRateLimitPreservesUnknownBudget,
   followUpPreflightCancelHoldVariants,
+  followUpPreflightCancelLostAckRereadFailureRunsCleanupOnce,
   followUpPreflightCancelLostAckRunsCleanupOnce,
   followUpPreflightCancelNoticeFailureStillCleansUp,
   followUpPreflightCancelReadFailureLeavesRecovery,
   followUpPreflightCancelRefusedLeavesRecovery,
   followUpPreflightCancelRunsWorkerCleanup,
   followUpPreflightCancelWinsOverExhaustion,
+  followUpPreflightExhaustMarkPublishedLostAckRunsCleanupOnce,
   followUpPreflightLeaseLossStopsWithoutCleanup,
+  followUpPreflightOtherWorkerCancelOnExhaustionStopsWithoutCleanup,
+  followUpPreflightOtherWorkerCancelStopsWithoutCleanup,
   followUpRateLimitAfterVisibilityPreservesUnknownBudget,
   followUpRevalidationMissingWaits,
   followUpRevalidationRequiresPickupAndSameRepo,
@@ -155,6 +159,18 @@ describe("Pi GitHub visibility retry", () => {
   });
   test("lost-ack cancel write on the preflight path runs cleanup once", async () => {
     await followUpPreflightCancelLostAckRunsCleanupOnce(new MemoryReviewJobStore());
+  });
+  test("lost-ack cancel write with a failed settler reread runs cleanup once", async () => {
+    await followUpPreflightCancelLostAckRereadFailureRunsCleanupOnce(new MemoryReviewJobStore());
+  });
+  test("lost-ack exhaustion markPublished runs cleanup once", async () => {
+    await followUpPreflightExhaustMarkPublishedLostAckRunsCleanupOnce(new MemoryReviewJobStore());
+  });
+  test("other worker's preflight cancel settlement gets no cleanup from the stale worker", async () => {
+    await followUpPreflightOtherWorkerCancelStopsWithoutCleanup(new MemoryReviewJobStore());
+  });
+  test("other worker's exhaustion cancel settlement gets no cleanup from the stale worker", async () => {
+    await followUpPreflightOtherWorkerCancelOnExhaustionStopsWithoutCleanup(new MemoryReviewJobStore());
   });
   test("refused cancel write on the preflight path leaves recovery without cleanup", async () => {
     await followUpPreflightCancelRefusedLeavesRecovery(new MemoryReviewJobStore());

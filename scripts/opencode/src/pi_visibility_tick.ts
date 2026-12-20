@@ -95,8 +95,9 @@ async function recoverVisibilityLease(
     return "uncertain";
   }
   if (current.state === "cancelled") {
-    // Settled in this lease (terminal race/lost ack): the worker settler
-    // rereads authority and runs any owed cleanup once.
+    // The worker settler decides proof: cleanup only when this tick
+    // attempted the terminal write; another owner's unattributed
+    // cancellation returns false here and stops with no cleanup.
     if (deps.role === "worker" && deps.onCancel) {
       return (await runVisibilityCancel(deps)) ? "cancelled" : "stopped";
     }
@@ -124,7 +125,12 @@ async function recoverVisibilityLease(
           await expireVisibilityLease(deps);
           return "uncertain";
         }
-        if (after.state === "cancelled") return "stopped";
+        if (after.state === "cancelled") {
+          // Post-attempt reread: retry the settler once for a proven commit
+          // whose ack/reread was lost; its attempted-write gate still denies
+          // cleanup for a cancellation another owner settled meantime.
+          return (await runVisibilityCancel(deps)) ? "cancelled" : "stopped";
+        }
         if (after.state !== "leased" || after.leasedBy !== deps.leasedBy) return "stopped";
         await expireVisibilityLease(deps);
         return after.cancelRequested === true ? "uncertain" : "recovered";
@@ -226,6 +232,8 @@ async function stopForPersistedVisibilityResult(deps: PiVisibilityTickOpts): Pro
     return true;
   }
   if (current?.state === "cancelled") {
+    // Gated worker settler: cleanup only on this tick's proven terminal
+    // write; an unattributed cancellation stops here with no cleanup.
     if (deps.role === "worker" && deps.onCancel) await runVisibilityCancel(deps);
     return true;
   }

@@ -1516,13 +1516,18 @@ function stoppedCalls(runCtx: RunContext) {
   );
 }
 
-async function assertPreflightCancelledCleanup(runCtx: RunContext, opts: { expectStatus: boolean }): Promise<void> {
+async function assertPreflightCancelledCleanup(
+  runCtx: RunContext,
+  opts: { expectStatus: boolean; errorMayStay?: boolean }
+): Promise<void> {
   const row = await runCtx.store.get(runCtx.jobId);
   if (!row) throw new Error("cancelled row missing");
   if (row.state !== "cancelled") throw new Error(`expected cancelled, got ${row.state} ${row.error ?? ""}`);
   if (row.leasedBy != null) throw new Error("cancelled row kept its lease");
   if (row.cancelRequested) throw new Error("cancel flag stayed set");
-  if (row.error != null) throw new Error(`spent wait marker stayed: ${row.error}`);
+  // The `markPublished` cancel path keeps the exhaustion reason saved just
+  // before it; only the `markCancelled` path clears the spent wait marker.
+  if (!opts.errorMayStay && row.error != null) throw new Error(`spent wait marker stayed: ${row.error}`);
   if (row.attempt !== 0) throw new Error(`attempt changed: ${row.attempt}`);
   if (await runCtx.store.sits.get(OWNER, REPO, ISSUE)) throw new Error("cancelled row recorded a sit");
   if (sessionCount(runCtx) !== 0) throw new Error("inference ran for cancelled preflight");
@@ -1751,6 +1756,148 @@ export async function followUpPreflightLeaseLossStopsWithoutCleanup(store: Revie
       }
       if (sessionCount(runCtx) !== 0) throw new Error("inference ran after lease loss");
       await assertNoPreflightCleanup(runCtx);
+    }
+  );
+}
+
+async function settlePreflightCancelAsOtherWorker(runCtx: RunContext): Promise<void> {
+  await runCtx.store.cancelQueuedForIssue(OWNER, REPO, ISSUE);
+  const current = await runCtx.store.get(runCtx.jobId);
+  if (!current?.leasedBy) throw new Error("other-worker seed found no owner");
+  await runCtx.store.expireLease(runCtx.jobId, current.leasedBy, new Date(runCtx.now.ms));
+  await runCtx.store.reclaimExpired(10, new Date(runCtx.now.ms + 1_000), 1_000, ["follow-up"] as never);
+  const settled = await runCtx.store.get(runCtx.jobId);
+  if (settled?.state !== "cancelled") throw new Error(`other-worker seed did not settle cancelled: ${settled?.state}`);
+  // A successor job for the same issue now owns the claim path (and, in
+  // production, the checkpoint ref): the stale worker's issue-keyed
+  // cleanup must leave both alone.
+  const stamp = new Date(runCtx.now.ms).toISOString();
+  await writeClaim(claimFilePath(runCtx.workdir, OWNER, REPO, ISSUE), {
+    pid: 999_999,
+    startedAt: stamp,
+    heartbeatAt: stamp,
+    worktree: "",
+    branch: "",
+    issueUpdatedAt: "",
+    headShaAtStart: HEAD,
+  });
+}
+
+async function assertOtherWorkerCancelStaleRun(runCtx: RunContext): Promise<void> {
+  const row = await runCtx.store.get(runCtx.jobId);
+  if (row?.state !== "cancelled" || row.leasedBy != null) {
+    throw new Error(`stale worker changed the other owner's settlement: ${row?.state} ${row?.leasedBy}`);
+  }
+  if (sessionCount(runCtx) !== 0) throw new Error("inference ran for a stale worker after lease loss");
+  await assertNoPreflightCleanup(runCtx);
+}
+
+export async function followUpPreflightOtherWorkerCancelStopsWithoutCleanup(store: ReviewJobStore): Promise<void> {
+  await withPreflightCancelRun(
+    store,
+    {
+      variant: "primary",
+      onLimit: async (runCtx) => {
+        await settlePreflightCancelAsOtherWorker(runCtx);
+      },
+    },
+    async (runCtx) => {
+      await assertOtherWorkerCancelStaleRun(runCtx);
+    }
+  );
+}
+
+export async function followUpPreflightOtherWorkerCancelOnExhaustionStopsWithoutCleanup(
+  store: ReviewJobStore
+): Promise<void> {
+  await withPreflightCancelRun(
+    store,
+    {
+      variant: "primary",
+      exhaustSeed: true,
+      onLimit: async (runCtx) => {
+        await settlePreflightCancelAsOtherWorker(runCtx);
+      },
+    },
+    async (runCtx) => {
+      await assertOtherWorkerCancelStaleRun(runCtx);
+    }
+  );
+}
+
+export async function followUpPreflightCancelLostAckRereadFailureRunsCleanupOnce(store: ReviewJobStore): Promise<void> {
+  let armed = false;
+  let failNextGet = false;
+  const lostAck = new Proxy(store, {
+    get(target, prop, receiver) {
+      if (prop === "markCancelled" && armed) {
+        return async (id: number, leasedBy: string) => {
+          armed = false;
+          await target.markCancelled(id, leasedBy);
+          failNextGet = true;
+          throw new Error("cancel acknowledgement lost");
+        };
+      }
+      if (prop === "get") {
+        return async (id: number) => {
+          if (failNextGet) {
+            failNextGet = false;
+            throw new Error("settle reread failed");
+          }
+          return target.get(id);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as ReviewJobStore;
+  await withPreflightCancelRun(
+    store,
+    {
+      variant: "primary",
+      runStore: lostAck,
+      onLimit: async () => {
+        await store.cancelQueuedForIssue(OWNER, REPO, ISSUE);
+        armed = true;
+      },
+    },
+    async (runCtx) => {
+      await assertPreflightCancelledCleanup(runCtx, { expectStatus: true });
+    }
+  );
+}
+
+export async function followUpPreflightExhaustMarkPublishedLostAckRunsCleanupOnce(
+  store: ReviewJobStore
+): Promise<void> {
+  let armed = false;
+  const lostAck = new Proxy(store, {
+    get(target, prop, receiver) {
+      if (prop === "markPublished" && armed) {
+        return async (id: number, leasedBy: string, outcome: never) => {
+          armed = false;
+          await target.cancelQueuedForIssue(OWNER, REPO, ISSUE);
+          const published = await target.markPublished(id, leasedBy, outcome);
+          if (!published.cancelled) throw new Error("lost-ack seed: markPublished did not settle cancelled");
+          throw new Error("markPublished acknowledgement lost");
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as ReviewJobStore;
+  await withPreflightCancelRun(
+    store,
+    {
+      variant: "primary",
+      exhaustSeed: true,
+      runStore: lostAck,
+      onLimit: async () => {
+        armed = true;
+      },
+    },
+    async (runCtx) => {
+      await assertPreflightCancelledCleanup(runCtx, { expectStatus: true, errorMayStay: true });
     }
   );
 }
