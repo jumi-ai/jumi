@@ -33,6 +33,13 @@ export interface SettleFailedEngineRowOptions {
   /** Caller-specific operator-history label (`engine`, `engine final-retry`). */
   logPrefix?: string;
   jobKey?: string;
+  /**
+   * Reports a still-owned saved result before its publication attempt, so
+   * a caller whose settlement leaves the lease to expire (publication
+   * failed) can stamp the runner that actually saved the result instead
+   * of the thrown error's runner.
+   */
+  onPersistedResult?: (row: ReviewJobRecord) => void;
 }
 
 /**
@@ -66,6 +73,7 @@ export async function settleFailedEngineRow(opts: SettleFailedEngineRowOptions):
     }
   }
   if (hasPersistedResult(current)) {
+    opts.onPersistedResult?.(current);
     try {
       const { publishAndCompleteJob } = await import("./server.ts");
       const published = await publishAndCompleteJob(store, api, config, current, logger);

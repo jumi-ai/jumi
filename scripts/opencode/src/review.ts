@@ -1,15 +1,8 @@
 import { lstat, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import {
-  type AutomergeLabelList,
-  hasAutomergeLabel,
-  isAutomergeLabelAdmitted,
-  isAutomergeOptedIn,
-  resolveAutomergeLabelNames,
-} from "./automerge.ts";
+import { resolveSuggestionHoldOptIn } from "./automerge_label_admission.ts";
 import {
   branchRequiresReviewCheck,
-  CI_ABSENT_NOTE,
   CI_LOOKUP_FAILED_REASON,
   type CiCheckSummary,
   type CiInspection,
@@ -24,7 +17,6 @@ import {
 import {
   bypassCiFailedForReviewIfEscalated,
   maybeRevokeRejectedEscalation,
-  selectEffectiveVerdictWithEscalationBypass,
   withEscalationNote,
 } from "./ci_escalation.ts";
 import { isEngineTempPath, porcelainPaths } from "./claimed_worktree.ts";
@@ -44,11 +36,6 @@ import {
   provenanceLookupFailureReason,
   resolveIndependentReviewers,
 } from "./independent_review.ts";
-import {
-  hasIndependentFallbackLine,
-  stripIndependentFallbackLine,
-  withIndependentFallbackLine,
-} from "./independent_review_fallback.ts";
 import { isInfraFailure } from "./infra.ts";
 import { resolveOwnerReviewDenial } from "./owner_denial.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
@@ -95,14 +82,9 @@ import {
   applyRepoChain,
   compileReviewExcludePatterns,
   effectiveReviewBudget,
-  effectiveSuggestionCap,
-  isMaintainerQuestionsHoldEnabled,
   isOwnerFileUnreadableError,
   isReviewCarryEnabled,
   isReviewDraftsEnabled,
-  isRiskBlockingEnabled,
-  isSuggestionFollowupEnabled,
-  isSuggestionHoldEnabled,
   loadEffectiveBlockingQuestionAuthors,
   partitionReviewExcludedFiles,
   prTouchesRepoSettings,
@@ -111,10 +93,21 @@ import {
 } from "./repo_settings.ts";
 import { type RepoSetupRunScript, runRepoSetupForKind } from "./repo_setup.ts";
 import { readStagedBaseFile, stageBaseReviewInstructions } from "./review_base.ts";
-import { attachCarryNote, tryCarryReview } from "./review_carry.ts";
+import { tryCarryReview } from "./review_carry.ts";
 import { DEFAULT_MAX_THREAD_BYTES, fitReviewThread, mapReviewThread } from "./review_context.ts";
 import { findPreviousReview, isJumiReviewComment, loadReviewDelta, type ReviewDelta } from "./review_delta.ts";
-import { parseBlockingFindings, partitionRisksForAdvisoryRule } from "./review_findings.ts";
+import {
+  assembleReviewComment,
+  deriveEffectivePublication,
+  deriveFinalReviewStatus,
+  INCOMPLETE_NO_FINDINGS_REASON,
+  needsSingleFilePath,
+  type PublishedReviewOutcome,
+  prepareReviewComment,
+  singleFilePathFromFiles,
+  suggestionHoldEnabledFor,
+  truncatedStatusDescription,
+} from "./review_effective.ts";
 import { recordBlockingFindingOutcomes, resolveFindingWriterRunner } from "./review_findings_publish.ts";
 import { collectRecentHistory } from "./review_history.ts";
 import { fillMissingVerdictPatches, splitGitDiffByFile } from "./review_hunks.ts";
@@ -134,6 +127,11 @@ import {
   withMetaBase,
 } from "./review_meta.ts";
 import { buildKeyedPriors } from "./review_prior.ts";
+import {
+  effectivePolicyFromPublishPolicy,
+  loadReviewPublishPolicy,
+  type ReviewPublishPolicy,
+} from "./review_publish_policy.ts";
 import {
   countAddressedSuggestions,
   forgeLabelForKind,
@@ -160,11 +158,6 @@ import {
 import type { SkipLatchStore } from "./skip_latches.ts";
 import { INCOMPLETE_REVIEW_STUCK } from "./skip_why_texts.ts";
 import {
-  GITEA_STATUS_DESCRIPTION_MAX_BYTES,
-  omitOpenCodeStderr,
-  truncateStatusDescription,
-} from "./status_description.ts";
-import {
   appendReviewStuckState,
   clearReviewQuotaStuckState,
   evaluateStuck,
@@ -177,27 +170,14 @@ import {
   upsertStuckComment,
   upsertStuckText,
 } from "./stuck.ts";
-import {
-  markSuggestionHoldConsumed,
-  readSuggestionHold,
-  suggestionHoldPendingDescription,
-  suggestionHoldSkippedDescription,
-} from "./suggestion_hold.ts";
+import { markSuggestionHoldConsumed, readSuggestionHold } from "./suggestion_hold.ts";
 import type { ReviewJob } from "./types.ts";
 import { errorMessage, isAbortError } from "./util/error.ts";
 import { loginEqualsNonEmpty } from "./util/login.ts";
 import {
   buildCheckTrailer,
   buildFindingsList,
-  capSuggestionFindings,
-  countBugFindings,
-  countMaintainerQuestionFindings,
-  countNonMaintainerQuestionFindings,
-  countRiskFindings,
   countSuggestionFindings,
-  describeBlockingReason,
-  describeSuccessReason,
-  describeSuccessWithNonBlockingRisks,
   findingFingerprint,
   hasBlockingFindings,
   hasColonEndingFinding,
@@ -206,13 +186,10 @@ import {
   keepReviewFindingLines,
   lastNonEmptyLine,
   MAX_SUGGESTION_FINDINGS,
-  maintainerHoldPendingDescription,
-  openQuestionDescription,
   parseCheckLine,
   parseReviewFindings,
   parseReviewOutput,
   stripFindingLines,
-  THIRD_REVIEW_ADVISORY_ROUND,
 } from "./verdict.ts";
 import {
   checkoutPullRequestWorkspace,
@@ -409,6 +386,7 @@ export type PersistReviewResult =
       record?: ReviewRecord;
       harnessMode?: string;
       piAttempt?: PiAttemptStamp;
+      recoveryOutcome?: PublishedReviewOutcome;
     }
   | { kind: "skip"; reason: string; harnessMode?: string; piAttempt?: PiAttemptStamp }
   | { kind: "error"; error: string; harnessMode?: string; piAttempt?: PiAttemptStamp };
@@ -501,6 +479,12 @@ export interface PublishReviewOptions {
   sameFamilyDisclosure?: boolean;
   /** Pi Gitea logical row identity for verdict/status attribution (`row-<id>` marker + status fragment). */
   reviewRowId?: number | string;
+  /** Preloaded effective posting policy (Pi computed before saving its recovery outcome). */
+  publishPolicy?: ReviewPublishPolicy;
+  /** Saved effective outcome; Pi recovery publishes this exact outcome under changed policy. */
+  savedOutcome?: PublishedReviewOutcome;
+  /** Already-resolved single-file path for `L<n>:` findings. */
+  singleFilePath?: string;
 }
 
 const encoder = new TextEncoder();
@@ -566,25 +550,17 @@ function buildCommentBody(
   return `${body.trimEnd()}\n\n${checkLine}`;
 }
 
-function needsSingleFilePath(text: string): boolean {
-  for (const original of text.split(/\r?\n/)) {
-    const line = original.trim().replace(/^(?:[-*]|\d+\.)\s+/, "");
-    if (/^L\d+:\s+\S/.test(line)) return true;
-  }
-  return false;
-}
-
 async function resolveSingleFilePath(
   api: ReviewApi,
   owner: string,
   repo: string,
   prNumber: number,
+  markdown: string,
   log: (message: string) => void
 ): Promise<string | undefined> {
   try {
     const files = await api.getPRFiles(owner, repo, prNumber);
-    const names = [...new Set(files.map((file) => file.filename).filter((name) => typeof name === "string" && name))];
-    if (names.length === 1) return names[0];
+    return singleFilePathFromFiles(markdown, files);
   } catch (err) {
     log(`inline single-file path unavailable: ${errorMessage(err)}`);
   }
@@ -956,8 +932,6 @@ const DEFAULT_MAX_OUTPUT_BYTES = 80_000;
 export const MAX_INCOMPLETE_RETRIES = 2;
 export { INCOMPLETE_REVIEW_STUCK };
 
-const INCOMPLETE_NO_FINDINGS_REASON = "Incomplete review: no findings";
-
 function isPythonBytecodePath(path: string): boolean {
   if (path.split("/").includes("__pycache__")) return true;
   return path.endsWith(".pyc");
@@ -999,12 +973,6 @@ async function readReviewArtifact(worktree: string, maxOutputBytes: number): Pro
   }
 }
 
-function statusDescription(description: string): string {
-  return truncateStatusDescription(omitOpenCodeStderr(description), {
-    maxBytes: GITEA_STATUS_DESCRIPTION_MAX_BYTES,
-  });
-}
-
 async function postReviewStatus(
   api: ReviewApi,
   owner: string,
@@ -1017,7 +985,7 @@ async function postReviewStatus(
   await api.createCommitStatus(owner, repo, headSha, {
     state,
     context: CHECK_CONTEXT,
-    description: statusDescription(description),
+    description: truncatedStatusDescription(description),
     target_url: targetUrl,
   });
 }
@@ -1628,113 +1596,54 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   const pr = await forgeApi.getPR(opts.owner, opts.repo, opts.prNumber);
   assertPiReviewTimeoutPublication(opts.error, pr);
   const reviewLabel = `${opts.owner}/${opts.repo}#${opts.prNumber}`;
-  // Effective blocking authors and suggestion cap: the deployer list plus the
-  // repository's default-branch file. Read from the default branch only so a
-  // change takes effect when it reaches the default branch. Fail-open to the
-  // deployer list and ceiling: a missing, invalid, or unreadable file
-  // contributes nothing.
-  let blockingQuestionAuthors = opts.blockingQuestionAuthors;
-  let suggestionCap = MAX_SUGGESTION_FINDINGS;
-  let settingsForHold: RepoSettingsLoad | undefined;
-  let holdTrusted: readonly string[] | undefined;
-  try {
-    const repoInfo = await forgeApi.getRepo(opts.owner, opts.repo);
-    const defaultBranch = repoInfo.default_branch?.trim() ? repoInfo.default_branch : "";
-    if (defaultBranch) {
-      const ownerLists = await loadOwnerLoginLists(forgeApi, opts.owner, log);
-      blockingQuestionAuthors = await loadEffectiveBlockingQuestionAuthors(
-        forgeApi,
-        opts.owner,
-        opts.repo,
-        defaultBranch,
-        opts.blockingQuestionAuthors,
-        { ownerLogins: ownerLists.blockingQuestionAuthors, log }
-      );
-      try {
-        const holdPolicy = await resolveRepoPolicy(
-          { api: forgeApi, owner: opts.owner, repo: opts.repo, ref: defaultBranch },
-          fallbackPolicyDeployment({ trustedSenderLogins: opts.trustedSenderLogins }),
-          { onUnreadable: "throw" }
-        );
-        const settingsLoad = holdPolicy.load;
-        holdTrusted = holdPolicy.trustedSenderLogins;
-        settingsForHold = settingsLoad;
-        if (settingsLoad.state === "valid") {
-          suggestionCap = effectiveSuggestionCap(settingsLoad, MAX_SUGGESTION_FINDINGS);
-          const draftSkipEarly = skipReasonForDraft(pr, isReviewDraftsEnabled(settingsLoad));
-          if (draftSkipEarly) {
-            const result: ReviewResult = { status: "skipped", reason: draftSkipEarly };
-            const { state, description } = statusForResult(result);
-            await postReviewStatus(
-              forgeApi,
-              opts.owner,
-              opts.repo,
-              opts.expectedHeadSha,
-              state,
-              description,
-              pr.html_url
-            );
-            return result;
-          }
-        } else if (isWipOrDraft(pr)) {
-          const result: ReviewResult = { status: "skipped", reason: "draft or WIP pull request" };
-          const { state, description } = statusForResult(result);
-          await postReviewStatus(
-            forgeApi,
-            opts.owner,
-            opts.repo,
-            opts.expectedHeadSha,
-            state,
-            description,
-            pr.html_url
-          );
-          return result;
+  // Effective blocking authors, suggestion cap and hold policy: the deployer
+  // list plus the repository's default-branch file. Read from the default
+  // branch only so a change takes effect when it reaches the default branch.
+  // Fail-open to the deployer list and ceiling: a missing, invalid, or
+  // unreadable file contributes nothing. Recovery publishes its saved
+  // outcome without re-reading mutable policy.
+  const policy: ReviewPublishPolicy =
+    opts.publishPolicy ??
+    (opts.savedOutcome
+      ? {
+          blockingQuestionAuthors: opts.savedOutcome.blockingQuestionAuthors ?? opts.blockingQuestionAuthors,
+          suggestionCap: opts.savedOutcome.suggestionCap ?? MAX_SUGGESTION_FINDINGS,
+          settingsForHold: undefined,
+          holdTrusted: opts.trustedSenderLogins,
+          defaultBranch: "",
         }
-      } catch (holdErr) {
-        if (isOwnerFileUnreadableError(holdErr)) {
-          holdTrusted = [];
-          settingsForHold = {
-            state: "invalid",
-            error: `owner file ".jumi.yml" unreadable: ${errorMessage(holdErr)}`,
-          };
-        }
-        if (isWipOrDraft(pr)) {
-          const result: ReviewResult = { status: "skipped", reason: "draft or WIP pull request" };
-          const { state, description } = statusForResult(result);
-          await postReviewStatus(
-            forgeApi,
-            opts.owner,
-            opts.repo,
-            opts.expectedHeadSha,
-            state,
-            description,
-            pr.html_url
-          );
-          return result;
-        }
-      }
-    } else if (isWipOrDraft(pr)) {
-      const result: ReviewResult = { status: "skipped", reason: "draft or WIP pull request" };
-      const { state, description } = statusForResult(result);
-      await postReviewStatus(forgeApi, opts.owner, opts.repo, opts.expectedHeadSha, state, description, pr.html_url);
-      return result;
-    }
-  } catch (outerErr) {
-    // Fail-open: the deployer list still applies, except an owner-file lookup
-    // error which denies instead so a 500/429 never widens access.
-    if (isOwnerFileUnreadableError(outerErr)) {
-      holdTrusted = [];
-      settingsForHold = {
-        state: "invalid",
-        error: `owner file ".jumi.yml" unreadable: ${errorMessage(outerErr)}`,
-      };
-    }
-    if (isWipOrDraft(pr)) {
-      const result: ReviewResult = { status: "skipped", reason: "draft or WIP pull request" };
-      const { state, description } = statusForResult(result);
-      await postReviewStatus(forgeApi, opts.owner, opts.repo, opts.expectedHeadSha, state, description, pr.html_url);
-      return result;
-    }
+      : await loadReviewPublishPolicy({
+          api: forgeApi,
+          owner: opts.owner,
+          repo: opts.repo,
+          blockingQuestionAuthors: opts.blockingQuestionAuthors,
+          trustedSenderLogins: opts.trustedSenderLogins,
+          log,
+        }));
+  const blockingQuestionAuthors = policy.blockingQuestionAuthors;
+  const suggestionCap = policy.suggestionCap;
+  const settingsForHold = policy.settingsForHold;
+  const holdTrusted = policy.holdTrusted;
+  // Draft/WIP backstop runs on every publication path, including saved-
+  // outcome ones: a PR marked draft (or retitled `WIP:`) while the review
+  // was in flight, or between saving the outcome and reclaiming it, must
+  // not gain a verdict. The opt-in flag comes from the policy loaded for
+  // this publication when one was supplied (normal Pi one-shot, which
+  // passes the same policy its saved outcome was derived under); on pure
+  // replay it is the flag saved with the outcome that produced the
+  // verdict, so a later settings change cannot rewrite that decision.
+  // Legacy saved outcomes predate the saved flag: no opt-in is proven, so
+  // they fail closed (drafts skipped) instead of publishing on a draft.
+  const reviewDraftsEnabledForGate =
+    opts.publishPolicy || !opts.savedOutcome
+      ? isReviewDraftsEnabled(settingsForHold ?? { state: "missing" })
+      : (opts.savedOutcome.reviewDraftsEnabled ?? false);
+  const draftSkipEarly = skipReasonForDraft(pr, reviewDraftsEnabledForGate);
+  if (draftSkipEarly) {
+    const result: ReviewResult = { status: "skipped", reason: draftSkipEarly };
+    const { state, description } = statusForResult(result);
+    await postReviewStatus(forgeApi, opts.owner, opts.repo, opts.expectedHeadSha, state, description, pr.html_url);
+    return result;
   }
   const skipReason = skipReasonForPR(pr) ?? skipReasonForHeadChange(pr, opts.expectedHeadSha);
   if (skipReason) {
@@ -1759,6 +1668,10 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   // fails because those pulls could never merge. The parser decides: the
   // reviewer model is never consulted. The head file is read only when the
   // pull changes it, so other pulls cost no extra head-file read.
+  // The head settings gate reads the exact reviewed head and base branch,
+  // not mutable default-branch policy, so it runs unchanged on saved-outcome
+  // replay: an invalid head file (or `mode: off` where the check is
+  // required) must never publish the saved verdict green on recovery.
   const settingsFailure = await invalidHeadSettingsFailure({
     api: forgeApi,
     owner: opts.owner,
@@ -1814,16 +1727,21 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   }
 
   const marker = markerFor(opts.owner, opts.repo, pr.number);
-  const parsed = parseReviewOutput(opts.resultMarkdown);
+  const prepared = prepareReviewComment(opts.resultMarkdown, opts.sameFamilyDisclosure);
+  const parsed = prepared.parsed;
+  const cleanComment = prepared.cleanComment;
   // The same-family disclosure is parent-owned: strip every child-supplied
   // copy before any count or publication decision, and re-add the canonical
   // line below only when the parent decision (or a recovered accepted
   // markdown's canonical line) says the final reviewer shares the writer.
-  const sameFamilyDisclosure = opts.sameFamilyDisclosure ?? hasIndependentFallbackLine(opts.resultMarkdown ?? "");
-  const cleanComment = stripIndependentFallbackLine(parsed.comment);
-  const singleFilePath = needsSingleFilePath(cleanComment)
-    ? await resolveSingleFilePath(forgeApi, opts.owner, opts.repo, pr.number, log)
-    : undefined;
+  const singleFilePath =
+    opts.savedOutcome !== undefined
+      ? opts.savedOutcome.singleFilePath
+      : opts.singleFilePath !== undefined
+        ? opts.singleFilePath
+        : needsSingleFilePath(cleanComment)
+          ? await resolveSingleFilePath(forgeApi, opts.owner, opts.repo, pr.number, opts.resultMarkdown, log)
+          : undefined;
   // A failure trailer with no actionable published finding is an incomplete
   // review: the trailer reason is not a finding, and prose the publisher
   // drops must not become a blank required-check failure. A failure that
@@ -1845,7 +1763,15 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     const result: ReviewResult = { status: "skipped", reason: INCOMPLETE_NO_FINDINGS_REASON };
     await upsertStuckText(forgeApi, opts.owner, opts.repo, pr.number, opts.botUsername, INCOMPLETE_REVIEW_STUCK);
     const { state, description } = statusForResult(result);
-    await postReviewStatus(forgeApi, opts.owner, opts.repo, opts.expectedHeadSha, state, description, pr.html_url);
+    await postReviewStatus(
+      forgeApi,
+      opts.owner,
+      opts.repo,
+      opts.expectedHeadSha,
+      state,
+      description,
+      opts.reviewRowId != null ? (piStatusTargetUrlForRow(pr.html_url, opts.reviewRowId) ?? pr.html_url) : pr.html_url
+    );
     await logParentDiag(log, "post_review_done", { review: reviewLabel, status: result.status });
     return result;
   }
@@ -1855,26 +1781,27 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   // not contain the `` `review_exclude` `` marker: `collectFindingBlocks`
   // would collapse any line containing it (a child disclosure, or a real
   // finding about the setting) to the bare marker.
-  const kept = keepReviewFindingLines(cleanComment, { singleFilePath, keep: [CI_ABSENT_NOTE] });
-  // Parent-enforced 💡 cap: the repository `max_suggestions` (ceiling
-  // MAX_SUGGESTION_FINDINGS) publish. 🔴/🟡/❓ are never dropped. The dropped
-  // count rides in one body line so the next follow-up still sees the trailer
-  // but not a wall of suggestions.
-  const capped = capSuggestionFindings(kept, { singleFilePath, keep: [CI_ABSENT_NOTE], maxSuggestions: suggestionCap });
-  // Parent-enforced left-out disclosure: a green review must never read as
-  // covering files whose patches were withheld. Always appended when non-empty
-  // so it publishes exactly once with the canonical names/count even when the
-  // child omitted it or wrote its own disclosure line; it is not a finding.
   const excludedNote = formatReviewExcludedNote(opts.excludedFiles ?? [], { allExcluded: opts.allExcluded });
-  const baseComment = excludedNote
-    ? capped.comment
-      ? `${capped.comment.trimEnd()}\n\n${excludedNote}`
-      : excludedNote
-    : capped.comment;
-  const commented = attachCarryNote(baseComment, cleanComment);
-  const comment = sameFamilyDisclosure
-    ? withIndependentFallbackLine(stripIndependentFallbackLine(commented))
-    : commented;
+  const assembled =
+    opts.savedOutcome !== undefined
+      ? {
+          comment: opts.savedOutcome.comment,
+          capped: {
+            comment: opts.savedOutcome.comment,
+            posted:
+              opts.savedOutcome.suggestionPosted ??
+              countSuggestionFindings(opts.savedOutcome.comment, { singleFilePath }),
+            dropped: opts.savedOutcome.suggestionDropped ?? 0,
+          },
+        }
+      : assembleReviewComment({
+          prepared,
+          ...(singleFilePath !== undefined ? { singleFilePath } : {}),
+          suggestionCap,
+          ...(excludedNote ? { excludedNote } : {}),
+        });
+  const capped = assembled.capped;
+  const comment = assembled.comment;
   let suggestionAddressed = 0;
   if (opts.previousFindings && opts.previousFindings.length > 0) {
     try {
@@ -1913,75 +1840,42 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   // questions-only success still fails the required check so automerge waits,
   // and the worker follow-up below answers the questions. With neither list
   // naming the author the count is zero and nothing changes.
-  const blockingQuestions =
-    !parsed.verdict.incomplete &&
-    parsed.verdict.state === "success" &&
-    isBlockingQuestionAuthor(pr.user?.login, blockingQuestionAuthors)
-      ? countNonMaintainerQuestionFindings(comment, { singleFilePath })
-      : 0;
-  // Trailer and status counts come from the findings that actually publish,
-  // never from the model's free-text reason: a model that writes "1 blocking"
-  // while the store holds two open bugs (or only a stale summary) would
-  // otherwise fail the check with a count that matches no open finding.
-  const publishedBugs = countBugFindings(comment, { singleFilePath });
-  const publishedRisksTotal = countRiskFindings(comment, { singleFilePath });
-  const publishedSuggestions = countSuggestionFindings(comment, { singleFilePath });
-  // Per-repo choice of what blocks: `blocking_risks: false` leaves every 🟡
-  // advisory (still published, still a follow-up candidate). Otherwise every
-  // 🟡 blocks until the third-review rule below downgrades the new unproven
-  // ones. 🔴 always blocks.
-  const risksBlock = isRiskBlockingEnabled(settingsForHold ?? { state: "missing" });
-  const reviewRound = Math.max(1, Math.floor(opts.reviewRound ?? 1));
-  let blockingRisks = risksBlock ? publishedRisksTotal : 0;
-  let nonBlockingRisks = risksBlock ? 0 : publishedRisksTotal;
-  if (risksBlock && publishedRisksTotal > 0 && reviewRound >= THIRD_REVIEW_ADVISORY_ROUND) {
-    const currRisks = parseBlockingFindings(comment, { singleFilePath }).filter(
-      (finding) => finding.severity === "risk"
-    );
-    const prevText = (opts.previousFindings ?? []).join("\n\n");
-    const prevBlocking = prevText ? parseBlockingFindings(prevText, { singleFilePath }) : [];
-    const split = partitionRisksForAdvisoryRule(currRisks, prevBlocking);
-    blockingRisks = split.blocking.length;
-    nonBlockingRisks = split.advisory.length;
-    if (split.advisory.length > 0) {
-      logDiagnostic(log, "review_risk_advisory", {
-        review: reviewLabel,
-        round: reviewRound,
-        advisory: split.advisory.length,
-        blocking: split.blocking.length,
-      });
-    }
-  }
-  const publishedFailureReason = describeBlockingReason(publishedBugs, blockingRisks);
-  // The success trailer names open maintainer questions next to suggestions
-  // when the maintainer hold applies, built from the published findings like
-  // the suggestion count is. The status description stays the pending hold
-  // note; the failure trailer stays blocking-only.
-  const publishedMaintainers = countMaintainerQuestionFindings(comment, { singleFilePath });
-  const countedMaintainers = isMaintainerQuestionsHoldEnabled(settingsForHold) ? publishedMaintainers : 0;
-  const publishedSuccessReason =
-    nonBlockingRisks > 0
-      ? describeSuccessWithNonBlockingRisks(publishedSuggestions, nonBlockingRisks, countedMaintainers)
-      : describeSuccessReason(publishedSuggestions, countedMaintainers);
-  // Bypass enforcement lives in code: only a hold-effective maintainer question satisfies a red-CI bypass.
-  const { rejectedBypass, ...effectiveVerdict } = selectEffectiveVerdictWithEscalationBypass({
-    escalationBypassCheck: opts.escalationBypassCheck,
+  const effectivePolicy = opts.savedOutcome
+    ? {
+        blockingQuestionAuthors: opts.savedOutcome.blockingQuestionAuthors ?? blockingQuestionAuthors,
+        risksBlock: opts.savedOutcome.risksBlock ?? true,
+        maintainerQuestionsHoldEnabled: opts.savedOutcome.maintainerQuestionsHoldEnabled ?? true,
+      }
+    : effectivePolicyFromPublishPolicy(policy);
+  const derived = deriveEffectivePublication({
+    parsed,
+    comment,
+    ...(singleFilePath !== undefined ? { singleFilePath } : {}),
+    ...(opts.previousFindings ? { previousFindings: opts.previousFindings } : {}),
+    ...(opts.reviewRound !== undefined ? { reviewRound: opts.reviewRound } : {}),
+    ...(pr.user?.login !== undefined ? { prAuthor: pr.user.login } : {}),
+    ...(opts.escalationBypassCheck !== undefined ? { escalationBypassCheck: opts.escalationBypassCheck } : {}),
     resultMarkdown: opts.resultMarkdown,
-    verdictIncomplete: parsed.verdict.incomplete,
-    verdictState: parsed.verdict.state,
-    verdictDescription: parsed.verdict.description,
-    openMaintainerQuestions: countedMaintainers,
-    blockingQuestions,
-    blockingQuestionDescription: openQuestionDescription(blockingQuestions),
-    publishedFailureDescription: publishedFailureReason,
-    publishedSuccessDescription: publishedSuccessReason || "No blocking issues",
-    hasBlockingContent: publishedBugs > 0 || blockingRisks > 0,
+    policy: effectivePolicy,
   });
-  if (rejectedBypass !== undefined)
+  const effectiveVerdict = opts.savedOutcome
+    ? { state: opts.savedOutcome.state, description: opts.savedOutcome.reason, incomplete: false }
+    : derived.effectiveVerdict;
+  const blockingQuestions = opts.savedOutcome?.blockingQuestions ?? derived.blockingQuestions;
+  const publishedSuggestions = derived.publishedSuggestions;
+  if (derived.nonBlockingRisks > 0 && effectivePolicy.risksBlock) {
+    logDiagnostic(log, "review_risk_advisory", {
+      review: reviewLabel,
+      round: Math.max(1, Math.floor(opts.reviewRound ?? 1)),
+      advisory: derived.nonBlockingRisks,
+      blocking: derived.blockingRisks,
+    });
+  }
+  if (derived.rejectedBypass !== undefined)
     logDiagnostic(log, "escalation_bypass_rejected", {
       review: reviewLabel,
-      check: rejectedBypass,
-      maintainers: countedMaintainers,
+      check: derived.rejectedBypass,
+      maintainers: derived.countedMaintainers,
     });
   if (!parsed.verdict.incomplete && parsed.verdict.description !== effectiveVerdict.description) {
     logDiagnostic(log, "review_trailer_counts", {
@@ -1991,31 +1885,9 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
       state: effectiveVerdict.state,
     });
   }
-  // The published trailer carries the same parent-computed counts. A bare
-  // model trailer (no reason of its own) stays bare, except a success review
-  // with open suggestions or open maintainer questions gains its counts so
-  // the hold and the follow-up wake are visible in the trailer; any
-  // model-written reason is replaced so stale counts never publish. The
-  // reason is sanitized so a `>` in free text can never break the single-line
-  // trailer.
-  const modelReason = parsed.checkLine ? (parseCheckLine(parsed.checkLine)?.reason ?? "") : "";
-  const needsMaintainerTrailer =
-    countedMaintainers > 0 && !parsed.verdict.incomplete && parsed.verdict.state === "success";
-  // A success review that publishes suggestions must name them even when the
-  // model left a bare trailer: the follow-up wake reads the trailer count,
-  // so a bare `success` would hide the advice from the worker.
-  const needsSuggestionTrailer =
-    publishedSuggestions > 0 && !parsed.verdict.incomplete && parsed.verdict.state === "success";
-  // A downgrade (failure with only advisory risks) or a bare trailer on a
-  // success review that now names non-blocking risks must rebuild the trailer
-  // so the posted check matches the effective verdict.
-  const needsDowngradeTrailer =
-    !parsed.verdict.incomplete &&
-    (effectiveVerdict.state !== parsed.verdict.state || (effectiveVerdict.state === "success" && nonBlockingRisks > 0));
-  const publishedCheckLine =
-    modelReason.trim() !== "" || needsMaintainerTrailer || needsSuggestionTrailer || needsDowngradeTrailer
-      ? buildCheckTrailer(effectiveVerdict.state, effectiveVerdict.description)
-      : parsed.checkLine;
+  const publishedCheckLine = opts.savedOutcome
+    ? (opts.savedOutcome.checkLine ?? buildCheckTrailer(opts.savedOutcome.state, opts.savedOutcome.reason))
+    : derived.publishedCheckLine;
   if (blockingQuestions > 0) {
     logDiagnostic(log, "review_blocking_questions", {
       review: reviewLabel,
@@ -2161,80 +2033,90 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   const holdDeployOn = opts.automergeEnabled ?? true;
   let holdOptedIn = false;
   let holdForcedByLabel = false;
-  if (holdSuggestionCount > 0 && holdDeployOn && settingsForHold) {
+  // Saved-outcome replay (recovery, and Pi one-shot publishing the outcome
+  // it just persisted): the saved posted-status snapshot is authoritative,
+  // so label admission and the one-hold latch are not re-read live here. A
+  // transient forge failure on a second read could otherwise consume the
+  // latch and post a status the saved outcome does not expect; the
+  // saved-status override below applies the snapshot and consumes the
+  // latch only when the saved outcome is the pending hold.
+  const savedPostedStatus =
+    opts.savedOutcome !== undefined &&
+    (opts.savedOutcome.postedState !== undefined || opts.savedOutcome.postedDescription !== undefined);
+  if (holdSuggestionCount > 0 && holdDeployOn && settingsForHold && !savedPostedStatus) {
     try {
-      const prLabels = (pr.labels ?? []) as AutomergeLabelList;
-      const names = resolveAutomergeLabelNames(settingsForHold);
-      const hasNo = hasAutomergeLabel(prLabels, names.noAutomergeLabel);
-      const hasAuto = hasAutomergeLabel(prLabels, names.automergeLabel);
-      if (!hasNo) {
-        if (hasAuto) {
-          const effectiveTrusted = holdTrusted;
-          const closerForLabel = extractWorkingIssueNumber(pr) ?? pr.number;
-          const verdict = await isAutomergeLabelAdmitted({
-            api: forgeApi,
-            owner: opts.owner,
-            repo: opts.repo,
-            prNumber: pr.number,
-            issueNumber: closerForLabel,
-            automergeLabel: names.automergeLabel,
-            botUsername: opts.botUsername,
-            trustedSenderLogins: effectiveTrusted,
-            log,
-          });
-          holdForcedByLabel = verdict.admitted;
-          holdOptedIn = isAutomergeOptedIn(settingsForHold, prLabels, verdict.admitted);
-        } else {
-          holdOptedIn = isAutomergeOptedIn(settingsForHold, prLabels, false);
-        }
-      }
+      const optIn = await resolveSuggestionHoldOptIn({
+        api: forgeApi,
+        owner: opts.owner,
+        repo: opts.repo,
+        prNumber: pr.number,
+        issueNumber: extractWorkingIssueNumber(pr) ?? pr.number,
+        botUsername: opts.botUsername,
+        settings: settingsForHold,
+        labels: pr.labels ?? [],
+        trustedSenderLogins: holdTrusted,
+        log,
+      });
+      holdOptedIn = optIn.optedIn;
+      holdForcedByLabel = optIn.forcedByLabel;
     } catch (err) {
       log(`suggestion hold labels unreadable for ${reviewLabel}: ${errorMessage(err)}`);
     }
   }
-  const holdEnabled =
-    holdSuggestionCount > 0 &&
-    holdOptedIn &&
-    settingsForHold != null &&
-    isSuggestionHoldEnabled(settingsForHold, holdDeployOn, holdForcedByLabel) &&
-    isSuggestionFollowupEnabled(settingsForHold);
-  if (holdEnabled && opts.skipLatches) {
+  const holdEnabled = suggestionHoldEnabledFor({
+    holdSuggestionCount,
+    settingsForHold,
+    holdOptedIn,
+    holdForcedByLabel,
+    automergeEnabled: holdDeployOn,
+  });
+  const latchKey = { owner: opts.owner, repo: opts.repo, issueNumber: extractWorkingIssueNumber(pr) ?? pr.number };
+  let suggestionHoldLatch: "absent" | "unconsumed" | "consumed" | "unavailable" = opts.skipLatches
+    ? "consumed"
+    : "absent";
+  if (holdEnabled && opts.skipLatches && !savedPostedStatus) {
     try {
-      const closer = extractWorkingIssueNumber(pr) ?? pr.number;
-      const latchKey = { owner: opts.owner, repo: opts.repo, issueNumber: closer };
       const hold = await readSuggestionHold(opts.skipLatches, latchKey);
-      if (!hold.consumed) {
-        await markSuggestionHoldConsumed(opts.skipLatches, latchKey, opts.expectedHeadSha, holdSuggestionCount);
-        state = "pending";
-        description = suggestionHoldPendingDescription(holdSuggestionCount);
-        logDiagnostic(log, "review_suggestion_hold", {
-          review: reviewLabel,
-          head: opts.expectedHeadSha,
-          suggestions: holdSuggestionCount,
-        });
-      }
+      suggestionHoldLatch = hold.consumed ? "consumed" : "unconsumed";
     } catch (err) {
       log(`suggestion hold unavailable for ${reviewLabel}: ${errorMessage(err)}`);
+      suggestionHoldLatch = "unavailable";
     }
-  } else if (
-    holdSuggestionCount > 0 &&
-    holdOptedIn &&
-    settingsForHold != null &&
-    holdDeployOn &&
-    !isSuggestionFollowupEnabled(settingsForHold)
-  ) {
-    state = "success";
-    description = suggestionHoldSkippedDescription(holdSuggestionCount, "suggestions disabled");
-  } else if (
-    holdSuggestionCount > 0 &&
-    holdOptedIn &&
-    settingsForHold?.state === "valid" &&
-    holdDeployOn &&
-    settingsForHold.mode !== "full"
-  ) {
-    state = "success";
-    description = suggestionHoldSkippedDescription(holdSuggestionCount, "mode restricted");
   }
+  const computeFinalStatus = (latch: typeof suggestionHoldLatch) =>
+    deriveFinalReviewStatus({
+      effectiveState: effectiveVerdict.state,
+      effectiveDescription: effectiveVerdict.description,
+      comment,
+      parsedIncomplete: parsed.verdict.incomplete,
+      blockingQuestions,
+      publishedSuggestions,
+      maintainerQuestions: derived.publishedMaintainers,
+      maintainerQuestionsHoldEnabled: effectivePolicy.maintainerQuestionsHoldEnabled,
+      hold: {
+        settingsForHold,
+        holdOptedIn,
+        holdForcedByLabel,
+        automergeEnabled: holdDeployOn,
+        suggestionHoldLatch: latch,
+      },
+    });
+  let finalStatus = computeFinalStatus(suggestionHoldLatch);
+  if (finalStatus.suggestionHoldPending && opts.skipLatches) {
+    try {
+      await markSuggestionHoldConsumed(opts.skipLatches, latchKey, opts.expectedHeadSha, holdSuggestionCount);
+      logDiagnostic(log, "review_suggestion_hold", {
+        review: reviewLabel,
+        head: opts.expectedHeadSha,
+        suggestions: holdSuggestionCount,
+      });
+    } catch (err) {
+      log(`suggestion hold unavailable for ${reviewLabel}: ${errorMessage(err)}`);
+      finalStatus = computeFinalStatus("unavailable");
+    }
+  }
+  state = finalStatus.state;
+  description = finalStatus.description;
   // An explicit `suggestions_hold_merge: false` opt-out and a missing latch
   // store keep today's success silently: the follow-up still runs as today.
   // Maintainer hold: an open `❓ maintainer:` on a success review posts
@@ -2247,12 +2129,9 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   // holds. An explicit `maintainer_questions_hold_merge: false` opts out.
   const holdMaintainerCount =
     !parsed.verdict.incomplete && effectiveVerdict.state === "success" && blockingQuestions === 0
-      ? countMaintainerQuestionFindings(comment, { singleFilePath })
+      ? derived.publishedMaintainers
       : 0;
-  const maintainerHeld = holdMaintainerCount > 0 && isMaintainerQuestionsHoldEnabled(settingsForHold);
-  if (maintainerHeld) {
-    state = "pending";
-    description = maintainerHoldPendingDescription(holdMaintainerCount);
+  if (finalStatus.maintainerHeld) {
     logDiagnostic(log, "review_maintainer_hold", {
       review: reviewLabel,
       head: opts.expectedHeadSha,
@@ -2261,13 +2140,31 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   }
   // A bypassed review that published failure voids the claim: revoke the escalation and handled mark.
   // An accepted claim keeps them only while the maintainer hold actually engaged.
-  const heldCount = maintainerHeld ? holdMaintainerCount : 0;
+  const heldCount = finalStatus.maintainerHeld ? holdMaintainerCount : 0;
   await maybeRevokeRejectedEscalation(opts, extractWorkingIssueNumber(pr) ?? opts.prNumber, heldCount, log);
-  // Carried reviews name their source SHA in the status too, not just the
-  // sticky, so the gate itself shows where the verdict came from.
-  if (state === "success") {
-    const carriedFrom = /Carried forward from\s+`([0-9a-f]{7,40})`/i.exec(comment)?.[1];
-    if (carriedFrom) description = `Carried from ${carriedFrom.slice(0, 12)}`;
+  // Carried reviews name their source SHA in the status too (applied inside
+  // `deriveFinalReviewStatus`), not just the sticky, so the gate itself
+  // shows where the verdict came from.
+  // Saved-outcome replay: the posted status snapshot from the first
+  // publication wins over any live hold evaluation, so recovery never
+  // turns a held or skip-noted status into a plain success. Consume the
+  // one-hold latch if this replay is the first to post the hold.
+  if (
+    opts.savedOutcome &&
+    (opts.savedOutcome.postedState !== undefined || opts.savedOutcome.postedDescription !== undefined)
+  ) {
+    state = opts.savedOutcome.postedState ?? state;
+    description = opts.savedOutcome.postedDescription ?? description;
+    if (opts.savedOutcome.suggestionHoldPending && opts.skipLatches) {
+      try {
+        const hold = await readSuggestionHold(opts.skipLatches, latchKey);
+        if (!hold.consumed) {
+          await markSuggestionHoldConsumed(opts.skipLatches, latchKey, opts.expectedHeadSha, holdSuggestionCount);
+        }
+      } catch (err) {
+        log(`suggestion hold unavailable for ${reviewLabel}: ${errorMessage(err)}`);
+      }
+    }
   }
   if (opts.skipStatus) {
     // Idempotent Pi recovery: the attributable verdict status is already on
@@ -3586,7 +3483,7 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
           let blankFailure = false;
           if (parsedArtifact.verdict.state === "failure") {
             const singleFilePath = needsSingleFilePath(parsedArtifact.comment)
-              ? await resolveSingleFilePath(forgeApi, opts.owner, opts.repo, opts.prNumber, log)
+              ? await resolveSingleFilePath(forgeApi, opts.owner, opts.repo, opts.prNumber, markdown, log)
               : undefined;
             blankFailure = !hasBlockingFindings(parsedArtifact.comment, { singleFilePath });
             if (!blankFailure) {

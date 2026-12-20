@@ -237,6 +237,13 @@ export async function enqueueFollowUpFromReview(
     maxFollowupRounds?: number;
     maxConflictRounds?: number;
     blockingQuestionAuthors?: readonly string[];
+    /**
+     * True when `blockingQuestionAuthors` is already the final effective
+     * list (from a saved review outcome): the live owner/repository lists
+     * are not unioned in, so handover eligibility is decided under the
+     * policy that produced the published verdict.
+     */
+    blockingQuestionAuthorsEffective?: boolean;
     logger?: (message: string) => void;
     /** Signed-block verification coordinates for this handover decision. */
     trust?: ReviewTrustCtx;
@@ -362,7 +369,7 @@ export async function enqueueFollowUpFromReview(
           maxConflictRounds: repoPolicy.maxConflictRounds,
         };
       }
-      effectiveBlocking = repoPolicy.blockingQuestionAuthors;
+      if (!opts.blockingQuestionAuthorsEffective) effectiveBlocking = repoPolicy.blockingQuestionAuthors;
     }
   } catch (err) {
     opts.logger?.(`repo settings unreadable for ${opts.row.owner}/${opts.row.repo}: ${errorMessage(err)}`);

@@ -2662,6 +2662,103 @@ describe("publishReviewResult", () => {
     expect(inlined).toBe(false);
   });
 
+  test("saved-outcome publication with a loaded publish policy still applies the draft gate", async () => {
+    const savedOutcome = {
+      version: 1 as const,
+      state: "success" as const,
+      reason: "No blocking issues",
+      statusDescription: "No blocking issues",
+      comment: "Looks good",
+      runner: "pi:route-a",
+    };
+    const publishPolicy = {
+      blockingQuestionAuthors: [] as string[],
+      suggestionCap: 5,
+      settingsForHold: undefined,
+      holdTrusted: [] as string[],
+      defaultBranch: "main",
+    };
+    let reviews = 0;
+    const statuses: Array<{ state?: string; description?: string; context?: string; target_url?: string }> = [];
+    const publishWithPr = (draft: boolean) =>
+      publishReviewResult({
+        ...publishOpts,
+        resultMarkdown: "Looks good\n<!-- jumi-check: success -->",
+        publishPolicy,
+        savedOutcome,
+        api: reviewApi({
+          getPR: async () => makePR({ draft }),
+          createPullReview: async () => {
+            reviews += 1;
+            return { id: reviews };
+          },
+          createCommitStatus: async (_owner, _repo, _sha, status) => {
+            statuses.push(status);
+            return status;
+          },
+        }),
+      });
+    // The PR became draft while the Pi review was in flight: the loaded
+    // policy carries no `review_drafts` opt-in, so publication skips.
+    await expect(publishWithPr(true)).resolves.toEqual({
+      status: "skipped",
+      reason: "draft or WIP pull request",
+    });
+    expect(reviews).toBe(0);
+    expect(statuses).toEqual([
+      {
+        state: "warning",
+        description: "Jumi review skipped: draft or WIP pull request",
+        context: "jumi/opencode-review",
+        target_url: "https://gitea.kirmanak.stream/kirmanak/demo/pulls/7",
+      },
+    ]);
+    // The same saved outcome on a non-draft PR still publishes.
+    await expect(publishWithPr(false)).resolves.toEqual({ status: "posted" });
+    expect(reviews).toBe(1);
+  });
+
+  test("saved-outcome replay applies the saved reviewDraftsEnabled flag to the current draft state", async () => {
+    const publishSaved = (reviewDraftsEnabled: boolean | undefined, draft: boolean) => {
+      let reviews = 0;
+      return publishReviewResult({
+        ...publishOpts,
+        resultMarkdown: "Looks good\n<!-- jumi-check: success -->",
+        savedOutcome: {
+          version: 1 as const,
+          state: "success" as const,
+          reason: "No blocking issues",
+          statusDescription: "No blocking issues",
+          comment: "Looks good",
+          runner: "pi:route-a",
+          ...(reviewDraftsEnabled !== undefined ? { reviewDraftsEnabled } : {}),
+        },
+        api: reviewApi({
+          getPR: async () => makePR({ draft }),
+          createPullReview: async () => {
+            reviews += 1;
+            return { id: reviews };
+          },
+        }),
+      }).then((result) => ({ result, reviews }));
+    };
+    // Policy that produced the verdict had drafts off: a PR that became
+    // draft before reclaim skips instead of publishing the saved verdict.
+    await expect(publishSaved(false, true)).resolves.toEqual({
+      result: { status: "skipped", reason: "draft or WIP pull request" },
+      reviews: 0,
+    });
+    // Legacy outcomes predate the saved flag: no opt-in is proven, so they
+    // fail closed on a draft PR.
+    await expect(publishSaved(undefined, true)).resolves.toEqual({
+      result: { status: "skipped", reason: "draft or WIP pull request" },
+      reviews: 0,
+    });
+    // Saved opt-in on: the same draft PR still publishes under the policy
+    // that produced the verdict, even if live settings changed since.
+    await expect(publishSaved(true, true)).resolves.toEqual({ result: { status: "posted" }, reviews: 1 });
+  });
+
   test("posts a new pull review per SHA instead of updating a leftover sticky", async () => {
     const reviews: unknown[] = [];
     const first = await publishReviewResult({

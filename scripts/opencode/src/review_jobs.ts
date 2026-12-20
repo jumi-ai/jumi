@@ -102,6 +102,7 @@ import {
   isConflictLookupRetryMarker,
   isConflictWaitMarker,
 } from "./review_conflict.ts";
+import type { PublishedReviewOutcome } from "./review_effective.ts";
 import type { NewReviewFindingRow, ReviewFindingTotalsRow } from "./review_findings.ts";
 import {
   findingForgeMatches,
@@ -112,6 +113,7 @@ import {
   type ReviewFindingRow,
   selectStrictFindingTarget,
 } from "./review_jobs_findings.ts";
+import { applyMemoryRecoveryOutcome, recoveryOutcomeField, savePgRecoveryOutcome } from "./review_recovery_store.ts";
 import type { ReviewSuggestionCounts, ReviewSuggestionTotalsRow } from "./review_suggestions.ts";
 import type { ReviewRecord } from "./review_verdict_store.ts";
 import {
@@ -356,6 +358,8 @@ export interface ReviewJobRecord {
    * and read as absent. Nothing reads it yet.
    */
   resultJson?: ReviewRecord | null;
+  /** Durable effective outcome snapshot for Pi Gitea recovery (jumi#1382). */
+  recoveryOutcome?: PublishedReviewOutcome | null;
   resultReason: string | null;
   error: string | null;
   /**
@@ -532,6 +536,8 @@ export interface ReviewJobStore {
    */
   clearFreshPrLookupMarker?(id: number, leasedBy: string, fromMarker: string): Promise<boolean>;
   saveResult(id: number, leasedBy: string, result: PersistReviewResult): Promise<void>;
+  /** Persist the effective recovery outcome snapshot while the row is still leased (jumi#1382). */
+  saveRecoveryOutcome?(id: number, leasedBy: string, outcome: PublishedReviewOutcome): Promise<void>;
   markPublished(
     id: number,
     leasedBy: string,
@@ -1112,6 +1118,7 @@ ALTER TABLE review_jobs ADD COLUMN IF NOT EXISTS issue_number INTEGER;
 ALTER TABLE review_jobs ADD COLUMN IF NOT EXISTS payload JSONB;
 ALTER TABLE review_jobs ADD COLUMN IF NOT EXISTS result_runner TEXT;
 ALTER TABLE review_jobs ADD COLUMN IF NOT EXISTS result_json JSONB;
+ALTER TABLE review_jobs ADD COLUMN IF NOT EXISTS recovery_outcome JSONB;
 ALTER TABLE review_jobs ADD COLUMN IF NOT EXISTS rewake_requested BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE review_jobs ADD COLUMN IF NOT EXISTS cancel_requested BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE review_jobs ADD COLUMN IF NOT EXISTS reclaim_publish_failures INTEGER NOT NULL DEFAULT 0;
@@ -2491,6 +2498,11 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         } else {
           delete row.resultJson;
         }
+        if (result.recoveryOutcome !== undefined) {
+          row.recoveryOutcome = result.recoveryOutcome;
+        } else {
+          delete row.recoveryOutcome;
+        }
         row.resultReason = null;
         row.error = null;
       } else if (result.kind === "skip") {
@@ -2498,11 +2510,13 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         row.resultMarkdown = null;
         delete row.resultJson;
         if (row.error && isBackoffMarker(row.error)) row.error = null;
+        delete row.recoveryOutcome;
       } else {
         row.error = result.error;
         row.resultReason = result.error;
         row.resultMarkdown = null;
         delete row.resultJson;
+        delete row.recoveryOutcome;
       }
       // Additive attempt-mode stamp: only carry non-legacy so old whole-row
       // assertions keep passing. Absent reads as legacy.
@@ -2512,6 +2526,12 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       // whole-row assertions keep passing. Absent reads as no stamp.
       applyPiAttemptToRecord(row, (result as { piAttempt?: PiAttemptStamp }).piAttempt);
       row.updatedAt = Date.now();
+    });
+  }
+
+  saveRecoveryOutcome(id: number, leasedBy: string, outcome: PublishedReviewOutcome): Promise<void> {
+    return this.locked(() => {
+      applyMemoryRecoveryOutcome(this.rows, id, leasedBy, outcome);
     });
   }
 
@@ -4498,6 +4518,7 @@ type ReviewJobRow = {
   result_markdown: unknown;
   result_runner?: unknown;
   result_json?: unknown;
+  recovery_outcome?: unknown;
   result_reason: unknown;
   error: unknown;
   pending_status_at: unknown;
@@ -4624,6 +4645,7 @@ function mapRow(row: ReviewJobRow): ReviewJobRecord {
     // Old rows predate the column and read as absent: omit the field instead
     // of setting null so existing whole-row assertions do not change.
     ...(row.result_json == null ? {} : { resultJson: parseResultJson(row.result_json) ?? null }),
+    ...recoveryOutcomeField(row.recovery_outcome),
     resultReason: strOrNull(row.result_reason),
     error: strOrNull(row.error),
     pendingStatusAt: epoch(row.pending_status_at),
@@ -4781,6 +4803,7 @@ const REQUIRED_REVIEW_JOB_COLUMNS = [
   "payload",
   "result_runner",
   "result_json",
+  "recovery_outcome",
   "rewake_requested",
   "cancel_requested",
   "harness_mode",
@@ -5927,10 +5950,18 @@ export class PgReviewJobStore implements ReviewJobStore {
           recordJson = null;
         }
       }
+      let recoveryOutcomeJson: string | null = null;
+      if (result.recoveryOutcome !== undefined) {
+        try {
+          recoveryOutcomeJson = JSON.stringify(result.recoveryOutcome);
+        } catch {
+          recoveryOutcomeJson = null;
+        }
+      }
       rows = asRows<{ id: unknown }>(
         await this.sql.unsafe(
           `UPDATE review_jobs
-           SET result_markdown = $3, result_runner = $4, harness_mode = $5, result_json = $6::jsonb, result_reason = NULL, error = NULL,
+           SET result_markdown = $3, result_runner = $4, harness_mode = $5, result_json = $6::jsonb, recovery_outcome = $18::jsonb, result_reason = NULL, error = NULL,
                pi_profile = $7, pi_role = $8, pi_model = $9, pi_funding_pool = $10, pi_payer = $11, pi_outcome = $12,
                pi_tokens_input = $13, pi_tokens_cache_read = $14, pi_tokens_output = $15, pi_tokens_cache_write = $16, pi_tokens_reasoning = $17,
                updated_at = NOW()
@@ -5954,6 +5985,7 @@ export class PgReviewJobStore implements ReviewJobStore {
             pi.piTokensOutput,
             pi.piTokensCacheWrite,
             pi.piTokensReasoning,
+            recoveryOutcomeJson,
           ]
         )
       );
@@ -5961,7 +5993,7 @@ export class PgReviewJobStore implements ReviewJobStore {
       rows = asRows<{ id: unknown }>(
         await this.sql.unsafe(
           `UPDATE review_jobs
-           SET result_reason = $3, result_markdown = NULL, result_json = NULL, harness_mode = $4,
+           SET result_reason = $3, result_markdown = NULL, result_json = NULL, recovery_outcome = NULL, harness_mode = $4,
                error = CASE WHEN ${BACKOFF_ERROR_PREDICATE} THEN NULL ELSE error END,
                pi_profile = $5, pi_role = $6, pi_model = $7, pi_funding_pool = $8, pi_payer = $9, pi_outcome = $10,
                pi_tokens_input = $11, pi_tokens_cache_read = $12, pi_tokens_output = $13, pi_tokens_cache_write = $14, pi_tokens_reasoning = $15,
@@ -5991,7 +6023,7 @@ export class PgReviewJobStore implements ReviewJobStore {
       rows = asRows<{ id: unknown }>(
         await this.sql.unsafe(
           `UPDATE review_jobs
-           SET error = $3, result_reason = $3, result_markdown = NULL, result_json = NULL, harness_mode = $4,
+           SET error = $3, result_reason = $3, result_markdown = NULL, result_json = NULL, recovery_outcome = NULL, harness_mode = $4,
                pi_profile = $5, pi_role = $6, pi_model = $7, pi_funding_pool = $8, pi_payer = $9, pi_outcome = $10,
                pi_tokens_input = $11, pi_tokens_cache_read = $12, pi_tokens_output = $13, pi_tokens_cache_write = $14, pi_tokens_reasoning = $15,
                updated_at = NOW()
@@ -6018,6 +6050,10 @@ export class PgReviewJobStore implements ReviewJobStore {
       );
     }
     if (rows.length === 0) throw new Error(`cannot save result for job ${id}`);
+  }
+
+  async saveRecoveryOutcome(id: number, leasedBy: string, outcome: PublishedReviewOutcome): Promise<void> {
+    await savePgRecoveryOutcome(this.sql, id, leasedBy, outcome);
   }
 
   async markPublished(
