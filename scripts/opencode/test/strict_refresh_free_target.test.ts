@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { GiteaAPI } from "../src/api.ts";
 import { GithubAPI } from "../src/github_api.ts";
 import type { Pull } from "../src/ports.ts";
+import { workerMailboxApi } from "../src/server_mailbox.ts";
 import { shouldEnqueueStrictRefreshOnPush } from "../src/strict_refresh.ts";
 import {
   admitNextBackoffMs,
@@ -443,6 +444,83 @@ describe("strict refresh retires free targets (#1475)", () => {
     expect(complete.deferred).toBeUndefined();
     expect(await fresh.listAdmitNextDue(Number.MAX_SAFE_INTEGER)).toHaveLength(0);
     expect(urls.some((u) => u.includes("page=21"))).toBe(true);
+  });
+
+  test("production GitHub push mailbox reads past the 2,000-entry cutoff and keeps the deferral for a late targeting PR", async () => {
+    const row = (number: number, base = "other") => ({
+      number,
+      title: `PR ${number}`,
+      body: "",
+      state: "open",
+      html_url: `https://github.com/o/r/pull/${number}`,
+      user: { login: "jumi" },
+      head: { ref: `branch-${number}`, sha: `h-${number}`, repo: { full_name: "o/r" } },
+      base: { ref: base, sha: "b" },
+      merged: false,
+      created_at: "2026-05-23T00:00:00Z",
+      updated_at: "2026-05-23T00:00:00Z",
+    });
+    const urls: string[] = [];
+    globalThis.fetch = (async (url: RequestInfo | URL) => {
+      const href = String(url);
+      urls.push(href);
+      if (href.includes("/pulls?state=open")) {
+        const u = new URL(href);
+        const page = Number(u.searchParams.get("page") ?? "1");
+        if (page === 21) return Response.json([row(2001), row(2002, "feature")]);
+        return Response.json(Array.from({ length: 100 }, (_, i) => row((page - 1) * 100 + i + 1)));
+      }
+      if (href.endsWith("/repos/o/r")) {
+        return Response.json({
+          name: "r",
+          full_name: "o/r",
+          html_url: "https://github.com/o/r",
+          clone_url: "https://github.com/o/r.git",
+          default_branch: "main",
+          owner: { login: "o" },
+        });
+      }
+      if (href.includes("/branches/feature/protection")) return new Response("unavailable", { status: 503 });
+      if (href.includes("/branches/feature")) return Response.json({ name: "feature", commit: { sha: "base-tip" } });
+      if (href.includes("/contents/")) return new Response("not found", { status: 404 });
+      throw new Error(`unexpected fetch ${href}`);
+    }) as unknown as typeof fetch;
+    const api = new GithubAPI({ token: "token-1" });
+    const mailbox = workerMailboxApi(api);
+    const slots = new MemoryStrictRefreshSlotStore();
+    const result = await shouldEnqueueStrictRefreshOnPush(
+      pushPayload("feature"),
+      { ...(policy as object), forgeKind: "github" } as never,
+      mailbox as never,
+      undefined,
+      slots,
+      1_000
+    );
+    expect(urls.some((u) => u.includes("page=21") && u.includes("per_page=100"))).toBe(true);
+    expect(result.deferred).toBe(true);
+    expect(await slots.listAdmitNextDue(1_000)).toHaveLength(1);
+  });
+
+  test("a GitHub API without the fully paged listing fails closed instead of trusting listOpenPulls", async () => {
+    const slots = new MemoryStrictRefreshSlotStore();
+    await slots.ensureAdmitNextDue("o", "r", "feature", 1_000);
+    const api = {
+      capabilities: { kind: "github" },
+      listOpenPulls: async () => [],
+      getRepo: async () => repoInfo,
+      getBranchHeadSha: async () => {
+        throw new Error("GitHub GET /repos/o/r/branches/feature → 502: Bad Gateway");
+      },
+      getBranch: async () => ({ protected: true, strict: true }),
+      listCommitStatuses: async () => [{ context: "jumi/opencode-review", state: "success" }],
+      listCheckRuns: async () => [],
+    } as never;
+    const logs: string[] = [];
+    const enqueued: IssueJob[] = [];
+    await tick(slots, api, 2_000, logs, enqueued);
+    expect(enqueued).toHaveLength(0);
+    expect(logs.some((m) => m.includes("admit-next retired"))).toBe(false);
+    expect(await slots.listAdmitNextDue(2_000 + admitNextBackoffMs(0))).toHaveLength(1);
   });
 
   test("Gitea PR-disabled repository is an established empty target and retires the free obligation", async () => {

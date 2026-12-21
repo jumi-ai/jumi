@@ -96,7 +96,10 @@ async function probeStrictRefreshBranch(opts: {
   return { status: "present", sha: sha.trim() };
 }
 
-function openPullsLister(api: unknown, gitea: boolean): ((owner: string, repo: string) => Promise<unknown>) | null {
+function openPullsLister(
+  api: unknown,
+  forge: { gitea: boolean; github: boolean }
+): ((owner: string, repo: string) => Promise<unknown>) | null {
   const candidate = api as
     | {
         listPulls?: unknown;
@@ -106,25 +109,36 @@ function openPullsLister(api: unknown, gitea: boolean): ((owner: string, repo: s
     | undefined;
   const capabilityKind =
     typeof candidate?.capabilities?.kind === "string" ? candidate.capabilities.kind.trim().toLowerCase() : "";
-  if (!gitea && capabilityKind !== "gitea" && typeof candidate?.listPulls === "function") {
-    const listPulls = candidate.listPulls as (
-      owner: string,
-      repo: string,
-      opts?: { state?: "open" | "closed" | "all" }
-    ) => Promise<unknown>;
-    return (owner, repo) => listPulls.call(api, owner, repo, { state: "open" });
+  const giteaLike = forge.gitea || capabilityKind === "gitea";
+  const githubLike = !giteaLike && (forge.github || capabilityKind === "github");
+  const listPulls = candidate?.listPulls;
+  const fullyPaged =
+    typeof listPulls === "function"
+      ? (owner: string, repo: string) =>
+          (listPulls as (o: string, r: string, opts?: { state?: "open" | "closed" | "all" }) => Promise<unknown>).call(
+            api,
+            owner,
+            repo,
+            { state: "open" }
+          )
+      : null;
+  // Gitea's `listOpenPulls` is complete and an established PR-disabled
+  // repository returns an empty list. On GitHub the same method is capped
+  // (`getPages` stops at 2,000 entries), so a complete negative result
+  // requires the fully paged `listPulls`; fail closed when only the capped
+  // listing is available.
+  if (giteaLike) {
+    if (typeof candidate?.listOpenPulls === "function") {
+      const listOpenPulls = candidate.listOpenPulls as (owner: string, repo: string) => Promise<unknown>;
+      return (owner, repo) => listOpenPulls.call(api, owner, repo);
+    }
+    return fullyPaged;
   }
+  if (githubLike) return fullyPaged;
+  if (fullyPaged) return fullyPaged;
   if (typeof candidate?.listOpenPulls === "function") {
     const listOpenPulls = candidate.listOpenPulls as (owner: string, repo: string) => Promise<unknown>;
     return (owner, repo) => listOpenPulls.call(api, owner, repo);
-  }
-  if (typeof candidate?.listPulls === "function") {
-    const listPulls = candidate.listPulls as (
-      owner: string,
-      repo: string,
-      opts?: { state?: "open" | "closed" | "all" }
-    ) => Promise<unknown>;
-    return (owner, repo) => listPulls.call(api, owner, repo, { state: "open" });
   }
   return null;
 }
@@ -135,8 +149,9 @@ export async function readStrictOpenPulls(opts: {
   repo: string;
   baseBranch: string;
   gitea: boolean;
+  github?: boolean;
 }): Promise<StrictOpenPullsRead> {
-  const list = openPullsLister(opts.api, opts.gitea);
+  const list = openPullsLister(opts.api, { gitea: opts.gitea, github: opts.github === true });
   if (!list) return { ok: false, detail: "open-pull listing unavailable" };
   let raw: unknown;
   try {
@@ -203,6 +218,7 @@ export async function collectStrictFreeTargetEvidence(opts: {
   repo: string;
   baseBranch: string;
   gitea: boolean;
+  github?: boolean;
   log?: (message: string) => void;
 }): Promise<StrictFreeTargetEvidence> {
   const { owner, repo, baseBranch, log } = opts;
@@ -238,6 +254,7 @@ export async function collectStrictFreeTargetEvidence(opts: {
     repo,
     baseBranch,
     gitea: opts.gitea,
+    ...(opts.github !== undefined ? { github: opts.github } : {}),
   });
   if (probe.status === "inconclusive") {
     if (listing.ok && listing.allBasesUsable && !listing.targetsBranch) {

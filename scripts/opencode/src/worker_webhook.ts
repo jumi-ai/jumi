@@ -197,7 +197,13 @@ type WorkerWebhookApi = Pick<IssueApi, "listOpenPulls" | "getIssue" | "getRepo">
   Partial<
     Pick<
       import("./ports.ts").Forge,
-      "getPRFiles" | "listIssueTimeline" | "createCommitStatus" | "compareCommits" | "getBranchHeadSha"
+      | "getPRFiles"
+      | "listIssueTimeline"
+      | "createCommitStatus"
+      | "compareCommits"
+      | "getBranchHeadSha"
+      | "listPulls"
+      | "capabilities"
     >
   > & {
     rememberInstallation?: (installationId: string, owner?: string, repo?: string) => void;

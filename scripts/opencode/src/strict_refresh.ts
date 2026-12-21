@@ -19,6 +19,7 @@ import {
 } from "./strict_refresh_deferral.ts";
 import {
   isGiteaStrictForge,
+  isGithubStrictForge,
   keepGiteaBehind,
   readGiteaBehindForPull,
   readGiteaScheduleArmed,
@@ -227,13 +228,14 @@ export async function shouldEnqueueStrictRefreshOnPush(
     return true;
   };
   const gitea = isGiteaStrictForge(api, policy as { forgeKind?: string });
+  const github = isGithubStrictForge(api, policy as { forgeKind?: string });
   let pulls: Pull[];
   let listing: { allBasesUsable: boolean; targetsBranch: boolean } | undefined;
   if (opts?.preloadedPulls) {
     pulls = opts.preloadedPulls;
     listing = analyzeStrictOpenPulls(pulls, branch);
   } else {
-    const read = await readStrictOpenPulls({ api, owner, repo, baseBranch: branch, gitea });
+    const read = await readStrictOpenPulls({ api, owner, repo, baseBranch: branch, gitea, github });
     if (!read.ok) {
       log?.(`strict refresh open-pull lookup failed: ${read.detail}`);
       const skipped = await skipFreeStrictPushDeferral({

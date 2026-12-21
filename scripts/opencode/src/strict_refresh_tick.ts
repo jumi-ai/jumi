@@ -5,7 +5,7 @@ import {
   type StrictRefreshTickDrainPreservation,
   type StrictRefreshTickDrainResult,
 } from "./strict_refresh_deferral.ts";
-import { isGiteaStrictForge } from "./strict_refresh_gitea.ts";
+import { isGiteaStrictForge, isGithubStrictForge } from "./strict_refresh_gitea.ts";
 import type { StrictRefreshSlotStore } from "./strict_refresh_queue.ts";
 import {
   collectStrictFreeTargetEvidence,
@@ -55,6 +55,7 @@ export async function drainDueStrictAdmitNextOnTick(opts: {
           repo: target.repo,
           baseBranch: target.baseBranch,
           gitea: isGiteaStrictForge(api, policy),
+          github: isGithubStrictForge(api, policy),
           ...(log ? { log } : {}),
         });
         if (evidence.kind === "retire") {

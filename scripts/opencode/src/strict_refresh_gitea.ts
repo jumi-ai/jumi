@@ -165,6 +165,11 @@ export function isGiteaStrictForge(api: unknown, policy: unknown): boolean {
   return detectStrictForgeKind(api, policy) === "gitea";
 }
 
+/** True when the strict-refresh policy explicitly selects GitHub. */
+export function isGithubStrictForge(api: unknown, policy: unknown): boolean {
+  return detectStrictForgeKind(api, policy) === "github";
+}
+
 /**
  * Enrich Gitea pulls with schedule state: armed pulls get
  * `autoMergeEnabled: true`, everything else `false`, so the shared
