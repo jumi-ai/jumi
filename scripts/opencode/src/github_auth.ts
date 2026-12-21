@@ -193,19 +193,19 @@ export class GithubAppAuth {
     if (info.installationId) this.rememberInstallation(info.installationId, info.owner, info.repo);
   }
 
-  async getInstallationToken(target: GithubTokenTarget = {}): Promise<string> {
-    const installationId = await this.resolveInstallationId(target);
+  async getInstallationToken(target: GithubTokenTarget = {}, signal?: AbortSignal): Promise<string> {
+    const installationId = await this.resolveInstallationId(target, signal);
     const cached = this.tokens.get(installationId);
     if (cached && cached.expiresAt > this.now()) return cached.token;
-    return this.mintInstallationToken(installationId);
+    return this.mintInstallationToken(installationId, signal);
   }
 
-  async refreshInstallationToken(target: GithubTokenTarget = {}): Promise<string> {
-    const installationId = await this.resolveInstallationId(target);
-    return this.mintInstallationToken(installationId);
+  async refreshInstallationToken(target: GithubTokenTarget = {}, signal?: AbortSignal): Promise<string> {
+    const installationId = await this.resolveInstallationId(target, signal);
+    return this.mintInstallationToken(installationId, signal);
   }
 
-  private async resolveInstallationId(target: GithubTokenTarget): Promise<string> {
+  private async resolveInstallationId(target: GithubTokenTarget, signal?: AbortSignal): Promise<string> {
     const explicit = installationIdText(target.installationId);
     if (explicit) {
       this.rememberInstallation(explicit, target.owner, target.repo);
@@ -214,7 +214,7 @@ export class GithubAppAuth {
     if (target.owner && target.repo) {
       const cached = this.repoInstallations.get(repoKey(target.owner, target.repo));
       if (cached) return cached;
-      const id = await this.fetchRepoInstallation(target.owner, target.repo);
+      const id = await this.fetchRepoInstallation(target.owner, target.repo, signal);
       this.rememberInstallation(id, target.owner, target.repo);
       return id;
     }
@@ -222,7 +222,7 @@ export class GithubAppAuth {
     throw new Error("Missing GitHub App installation ID");
   }
 
-  private async fetchRepoInstallation(owner: string, repo: string): Promise<string> {
+  private async fetchRepoInstallation(owner: string, repo: string, signal?: AbortSignal): Promise<string> {
     const url = `${this.apiUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/installation`;
     const jwt = this.createJwt();
     const res = await this.fetchImpl(url, {
@@ -231,6 +231,7 @@ export class GithubAppAuth {
         Accept: "application/vnd.github+json",
         Authorization: `Bearer ${jwt}`,
       },
+      ...(signal ? { signal } : {}),
     });
     this.recordRequest("GET", url, res);
     const text = await res.text().catch(() => "");
@@ -247,7 +248,7 @@ export class GithubAppAuth {
     return readRepositoryInstallationId(text);
   }
 
-  private async mintInstallationToken(installationId: string): Promise<string> {
+  private async mintInstallationToken(installationId: string, signal?: AbortSignal): Promise<string> {
     const url = `${this.apiUrl}/app/installations/${encodeURIComponent(installationId)}/access_tokens`;
     const jwt = this.createJwt();
     const res = await this.fetchImpl(url, {
@@ -256,6 +257,7 @@ export class GithubAppAuth {
         Accept: "application/vnd.github+json",
         Authorization: `Bearer ${jwt}`,
       },
+      ...(signal ? { signal } : {}),
     });
     this.recordRequest("POST", url, res);
     const text = await res.text().catch(() => "");

@@ -153,7 +153,9 @@ describe("operator board read API", () => {
     await store.sits.remember("kirmanak", "demo", 13, "implement-latch");
     await store.setIssueSkipReason("kirmanak", "demo", 13, "stuck: too many follow-up rounds");
 
-    const groups = await buildBoardGroups(store);
+    const groups = await buildBoardGroups(store, "github", null, {
+      capIssueFor: async (_owner, _repo, number) => ({ number, state: "open" }),
+    });
     const conflicted = groups.needs_kick.find((item) => item.number === 12);
     const followed = groups.needs_kick.find((item) => item.number === 13);
     expect(conflicted?.kick?.kick).toBe("stuck");

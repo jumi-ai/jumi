@@ -975,6 +975,30 @@ describe("GiteaAPI", () => {
     expect("label" in pull.head).toBe(false);
   });
 
+  test("getIssue forwards a caller abort signal to fetch", async () => {
+    let seen: AbortSignal | null | undefined;
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      seen = init?.signal;
+      return Response.json({
+        number: 12,
+        title: "Fix the thing",
+        state: "closed",
+        html_url: "https://gitea.example.test/owner/repo/issues/12",
+        user: { login: "alice" },
+      });
+    }) as unknown as typeof fetch;
+
+    const controller = new AbortController();
+    const task = await new GiteaAPI("https://gitea.example.test", "token-1").getIssue(
+      "owner",
+      "repo",
+      12,
+      controller.signal
+    );
+    expect(task.number).toBe(12);
+    expect(seen).toBe(controller.signal);
+  });
+
   test("gets collaborator permission for write gating", async () => {
     const urls: string[] = [];
     globalThis.fetch = (async (url: RequestInfo | URL) => {

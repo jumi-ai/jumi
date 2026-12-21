@@ -44,8 +44,8 @@ import {
 import { loginEqualsNonEmpty } from "./util/login.ts";
 
 export type GithubAuth = {
-  getInstallationToken(target?: GithubTokenTarget): Promise<string>;
-  refreshInstallationToken?(target?: GithubTokenTarget): Promise<string>;
+  getInstallationToken(target?: GithubTokenTarget, signal?: AbortSignal): Promise<string>;
+  refreshInstallationToken?(target?: GithubTokenTarget, signal?: AbortSignal): Promise<string>;
   rememberInstallation?(installationId: string, owner?: string, repo?: string): void;
 };
 
@@ -725,21 +725,24 @@ export class GithubAPI {
     this.auth?.rememberInstallation?.(installationId, owner, repo);
   }
 
-  async gitAccessToken(opts?: { refresh?: boolean } & GithubTokenTarget): Promise<string> {
+  async gitAccessToken(opts?: { refresh?: boolean; signal?: AbortSignal } & GithubTokenTarget): Promise<string> {
     if (this.auth) {
       const target: GithubTokenTarget = {
         ...(opts?.owner ? { owner: opts.owner } : {}),
         ...(opts?.repo ? { repo: opts.repo } : {}),
         ...(opts?.installationId ? { installationId: opts.installationId } : {}),
       };
-      if (opts?.refresh && this.auth.refreshInstallationToken) return this.auth.refreshInstallationToken(target);
-      return this.auth.getInstallationToken(target);
+      const signal = opts?.signal;
+      if (opts?.refresh && this.auth.refreshInstallationToken) {
+        return signal ? this.auth.refreshInstallationToken(target, signal) : this.auth.refreshInstallationToken(target);
+      }
+      return signal ? this.auth.getInstallationToken(target, signal) : this.auth.getInstallationToken(target);
     }
     return this.staticToken as string;
   }
 
-  private async accessToken(target?: GithubTokenTarget): Promise<string> {
-    return this.gitAccessToken(target);
+  private async accessToken(target?: GithubTokenTarget, signal?: AbortSignal): Promise<string> {
+    return this.gitAccessToken(signal ? { ...(target ?? {}), signal } : target);
   }
 
   private headerRecord(token: string): Record<string, string> {
@@ -752,19 +755,26 @@ export class GithubAPI {
     };
   }
 
-  private async request<T>(method: string, path: string, body?: unknown, target?: GithubTokenTarget): Promise<T> {
-    return (await this.requestFull<T>(method, path, body, target)).body;
+  private async request<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    target?: GithubTokenTarget,
+    signal?: AbortSignal
+  ): Promise<T> {
+    return (await this.requestFull<T>(method, path, body, target, signal)).body;
   }
 
   private async requestFull<T>(
     method: string,
     path: string,
     body?: unknown,
-    target?: GithubTokenTarget
+    target?: GithubTokenTarget,
+    signal?: AbortSignal
   ): Promise<{ body: T; headers: Headers }> {
     const url = `${this.base}${path}`;
     const resolvedTarget = target ?? repoTargetFromPath(path);
-    const token = await this.accessToken(resolvedTarget);
+    const token = await this.accessToken(resolvedTarget, signal);
     let res: Response;
     try {
       res = await this.fetchGithub(
@@ -774,19 +784,23 @@ export class GithubAPI {
           method,
           headers: this.headerRecord(token),
           body: body !== undefined ? JSON.stringify(body) : undefined,
-          // Only the PR-detail GET carries the bounded timeout signal:
-          // a stall then surfaces as a `TimeoutError` from this request
-          // (fetch and body read alike) that the PR-read deferral
-          // recognises. All other endpoints are unchanged.
-          ...(isGithubPrDetailGet(method, path) ? { signal: AbortSignal.timeout(this.prDetailTimeoutMs) } : {}),
+          // The PR-detail GET carries the bounded timeout signal; a caller may
+          // pass its own signal instead (bounded issue lookups). A stall then
+          // surfaces from this request (fetch and body read alike) as a
+          // timeout/abort error the caller recognises. Other endpoints carry
+          // no signal unless the caller supplies one.
+          ...(signal
+            ? { signal }
+            : isGithubPrDetailGet(method, path)
+              ? { signal: AbortSignal.timeout(this.prDetailTimeoutMs) }
+              : {}),
         },
         resolvedTarget
       );
     } catch (err) {
       // Only a typed/coded transport timeout from this request carries
-      // retryable evidence; token failures (above, before this request
-      // and its signal exist) and aborts keep their current handling
-      // with no attachment.
+      // retryable evidence; token failures (above, outside this try) and
+      // aborts keep their current handling with no attachment.
       if (isTypedOrCodedTimeout(err)) attachGithubPrReadEvidence(err, { method, timeout: true });
       throw err;
     }
@@ -894,8 +908,8 @@ export class GithubAPI {
     return decodeTail(new Uint8Array(await res.arrayBuffer()), maxBytes);
   }
 
-  private get<T>(path: string, target?: GithubTokenTarget) {
-    return this.request<T>("GET", path, undefined, target);
+  private get<T>(path: string, target?: GithubTokenTarget, signal?: AbortSignal) {
+    return this.request<T>("GET", path, undefined, target, signal);
   }
   private post<T>(path: string, body: unknown, target?: GithubTokenTarget) {
     return this.request<T>("POST", path, body, target);
@@ -1403,8 +1417,10 @@ export class GithubAPI {
     }
   }
 
-  async getIssue(owner: string, repo: string, index: number): Promise<Task> {
-    return toTask(await this.get<GithubIssue>(`/repos/${this.repoPath(owner, repo)}/issues/${index}`));
+  async getIssue(owner: string, repo: string, index: number, signal?: AbortSignal): Promise<Task> {
+    return toTask(
+      await this.get<GithubIssue>(`/repos/${this.repoPath(owner, repo)}/issues/${index}`, undefined, signal)
+    );
   }
 
   /**

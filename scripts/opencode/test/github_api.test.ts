@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { generateKeyPairSync } from "node:crypto";
 import {
   checkRunState,
   GithubAPI,
@@ -10,7 +11,7 @@ import {
   toPullFile,
   toPullReview,
 } from "../src/github_api.ts";
-import { GITHUB_API_URL } from "../src/github_auth.ts";
+import { GITHUB_API_URL, GithubAppAuth } from "../src/github_auth.ts";
 import { makeUser } from "./fixtures.ts";
 
 const originalFetch = globalThis.fetch;
@@ -1636,6 +1637,64 @@ describe("GithubAPI", () => {
       authorName: "kirmanak-jumi[bot]",
       authorEmail: "42+kirmanak-jumi[bot]@users.noreply.github.com",
     });
+  });
+
+  test("getIssue forwards a caller abort signal to fetch", async () => {
+    let seen: AbortSignal | null | undefined;
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      seen = init?.signal;
+      return Response.json({
+        number: 7,
+        title: "Fix the thing",
+        state: "open",
+        html_url: "https://github.com/owner/repo/issues/7",
+        user: { login: "alice" },
+      });
+    }) as unknown as typeof fetch;
+
+    const controller = new AbortController();
+    const task = await api().getIssue("owner", "repo", 7, controller.signal);
+    expect(task.number).toBe(7);
+    expect(seen).toBe(controller.signal);
+  });
+
+  test("getIssue forwards a caller abort signal to a hanging App token mint and rejects on abort", async () => {
+    const { privateKey } = generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      publicKeyEncoding: { type: "spki", format: "pem" },
+    });
+    let seen: AbortSignal | null | undefined;
+    let started!: () => void;
+    const fetchStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const client = new GithubAPI({
+      auth: new GithubAppAuth({
+        appId: "Iv1.0123456789abcdef",
+        privateKey,
+        installationId: "456",
+        fetchImpl: (_url, init) =>
+          new Promise<Response>((_resolve, reject) => {
+            seen = init?.signal;
+            started();
+            if (init?.signal?.aborted) {
+              reject(init.signal.reason);
+              return;
+            }
+            init?.signal?.addEventListener("abort", () =>
+              reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError"))
+            );
+          }),
+      }),
+    });
+
+    const controller = new AbortController();
+    const pending = client.getIssue("owner", "repo", 7, controller.signal);
+    await fetchStarted;
+    controller.abort();
+    await expect(pending).rejects.toBeDefined();
+    expect(seen).toBe(controller.signal);
   });
 
   test("gets collaborator permission for write gating", async () => {

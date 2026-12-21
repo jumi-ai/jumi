@@ -3769,6 +3769,31 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       // of a follow-up that would skip with `no unhandled feedback`.
       // Never opens a pull request, never unassigns, never labels.
       const generation = (latch.generation ?? 0) + 1;
+      const cellsKey = { owner: input.owner, repo: input.repo, issueNumber: input.issueNumber };
+      const previousCells = await this.skipLatches.get(cellsKey);
+      try {
+        // Worker kick clears only worker latch cells; review stuck lives in
+        // review_stuck on the same row and must survive.
+        await this.skipLatches.put(cellsKey, { followup: {}, conflict: {}, ci: {}, stuck: {} });
+      } catch (err) {
+        await this.skipLatches.put(cellsKey, previousCells).catch(() => {});
+        throw err;
+      }
+      try {
+        await this.sits.clear(input.owner, input.repo, input.issueNumber);
+      } catch (err) {
+        await this.skipLatches.put(cellsKey, previousCells).catch(() => {});
+        const current = await this.sits.get(input.owner, input.repo, input.issueNumber).catch(() => undefined);
+        if (!current) {
+          const memoryRows = (this.sits as unknown as { rows?: Map<string, typeof sit> }).rows;
+          if (memoryRows instanceof Map) {
+            memoryRows.set(`${sit.owner.toLowerCase()}/${sit.repo.toLowerCase()}#${sit.number}`, { ...sit });
+          } else {
+            await this.sits.remember(sit.owner, sit.repo, sit.number, sit.reason).catch(() => {});
+          }
+        }
+        throw err;
+      }
       const job: ReviewJobRecord = {
         id: this.nextId++,
         jobKey: key,
@@ -3797,13 +3822,6 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       };
       this.rows.push(job);
       this.issueSkipLatches.set(latchKey, { generation, skipReason: null });
-      // Worker kick clears only worker latch cells; review stuck lives in
-      // review_stuck on the same row and must survive.
-      await this.skipLatches.put(
-        { owner: input.owner, repo: input.repo, issueNumber: input.issueNumber },
-        { followup: {}, conflict: {}, ci: {}, stuck: {} }
-      );
-      await this.sits.clear(input.owner, input.repo, input.issueNumber);
       const entry = record(terminalLogId, job.id, "ok");
       return { status: "ok", job: { ...job }, terminalId: terminalLogId ?? 0, deduped: false, kickLogId: entry.id };
     });

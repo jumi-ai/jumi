@@ -394,12 +394,13 @@ export class GiteaAPI {
     };
   }
 
-  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  private async request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     const url = `${this.base}${path}`;
     const res = await fetch(url, {
       method,
       headers: this.headers(),
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      ...(signal ? { signal } : {}),
     });
     if (!res.ok) {
       const text = await res.text().catch(() => "");
@@ -439,8 +440,8 @@ export class GiteaAPI {
     return new TextDecoder().decode(slice);
   }
 
-  private get<T>(path: string) {
-    return this.request<T>("GET", path);
+  private get<T>(path: string, signal?: AbortSignal) {
+    return this.request<T>("GET", path, undefined, signal);
   }
   private post<T>(path: string, body: unknown) {
     return this.request<T>("POST", path, body);
@@ -767,8 +768,8 @@ export class GiteaAPI {
     }
   }
 
-  async getIssue(owner: string, repo: string, index: number): Promise<Task> {
-    return toTask(await this.get<GiteaIssue>(`/repos/${this.repoPath(owner, repo)}/issues/${index}`));
+  async getIssue(owner: string, repo: string, index: number, signal?: AbortSignal): Promise<Task> {
+    return toTask(await this.get<GiteaIssue>(`/repos/${this.repoPath(owner, repo)}/issues/${index}`, signal));
   }
 
   /**

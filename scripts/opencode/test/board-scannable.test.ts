@@ -144,6 +144,7 @@ describe("scannable board grouping (#774)", () => {
     // Stuck recovery + dismissal + answer-needed sits. The maintainer wait
     // carries explicit PR identity, so the board links it as answer-needed.
     await store.sits.remember("kirmanak", "demo", 12, "implement-latch");
+    await store.setIssueSkipReason("kirmanak", "demo", 12, "stuck: cannot resolve conflicts");
     await store.sits.remember("kirmanak", "demo", 21, "not-labeled");
     await store.sits.remember("kirmanak", "demo", 22, "waiting-maintainer");
     await store.sits.rememberMaintainerWait?.("kirmanak", "demo", 22, HEAD_SHA);
