@@ -485,7 +485,7 @@ jobs:
         # commented on again. Minting stays here, after the evals, so
         # the token's lifetime is not spent waiting on them.
         if: always() && (steps.gate.outputs.decision == 'inconclusive' || steps.gate.outputs.decision == 'hold' || steps.gate.outputs.decision == 'eval' || steps.gate.outputs.resumed-override-versions != '')
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         with:
           app-id: ${{ vars.JUMI_AI_RELEASES_APP_ID }}
           private-key: ${{ secrets.JUMI_AI_RELEASES_PRIVATE_KEY }}
