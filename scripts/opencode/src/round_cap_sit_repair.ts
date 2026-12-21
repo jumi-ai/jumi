@@ -1,4 +1,5 @@
 import { isBoardCandidateClosed } from "./board_recovery_closure.ts";
+import { pgRememberSitRowIfAbsent } from "./maintainer_wait_store.ts";
 import type { IssueSkipLatch, ReviewJobRecord } from "./review_jobs.ts";
 import { TOO_MANY_FOLLOWUP_ROUNDS_REASON } from "./skip_why_texts.ts";
 import type { SqlClient } from "./sql_client.ts";
@@ -117,18 +118,6 @@ export async function pgRepairRoundCapSit(sql: SqlClient, input: RoundCapSitRepa
       input.issueNumber
     );
     if (closed) return false;
-    const inserted = asRows<{ one: unknown }>(
-      await tx.unsafe(
-        `INSERT INTO router_sits (owner, repo, number, reason, decided_at, updated_at)
-         SELECT $1::text, $2::text, $3::integer, $4::text, NOW(), NOW()
-         WHERE NOT EXISTS (
-           SELECT 1 FROM router_sits WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3
-         )
-         ON CONFLICT (owner, repo, number) DO NOTHING
-         RETURNING 1 AS one`,
-        [input.owner, input.repo, input.issueNumber, "implement-latch"]
-      )
-    );
-    return inserted.length > 0;
+    return await pgRememberSitRowIfAbsent(tx, input.owner, input.repo, input.issueNumber, "implement-latch");
   });
 }

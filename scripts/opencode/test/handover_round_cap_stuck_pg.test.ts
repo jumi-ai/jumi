@@ -639,6 +639,71 @@ describePg("GitHub Pi round-cap settlement and kick against real postgres (#1420
     }
   });
 
+  test("sit repair restores a missing implement-latch sit and reports the restored record (#1461)", async () => {
+    await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+    expect(await store.listRoundCapLatchedIssues()).toEqual([
+      { owner: OWNER, repo: REPO, issueNumber: ISSUE, generation: 0, skipReason: TOO_MANY_FOLLOWUP_ROUNDS },
+    ]);
+
+    const restored = await repairBoardRoundCapSits(store, new Set());
+    expect(restored).toHaveLength(1);
+    expect(restored[0]).toMatchObject({
+      owner: OWNER,
+      repo: REPO,
+      number: ISSUE,
+      reason: "implement-latch",
+    });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({
+      owner: OWNER,
+      repo: REPO,
+      number: ISSUE,
+      reason: "implement-latch",
+    });
+    expect(await repairBoardRoundCapSits(store, new Set())).toEqual([]);
+  });
+
+  test("a reset after the planning latch read rejects 409 stale-kick at the locked check (#1461)", async () => {
+    await pgLatchedRow("pg-post-plan-reset");
+    const before = await store.readIssueSkipLatch(OWNER, REPO, ISSUE);
+    const state: ForgeState = { comments: [], statuses: [] };
+    const api = githubApi(state);
+    const originalIssue = api.getIssue;
+    if (!originalIssue) throw new Error("forge getIssue missing");
+    let raced = false;
+    const racing = {
+      ...api,
+      getIssue: async (owner: string, repo: string, number: number) => {
+        if (!raced) {
+          raced = true;
+          await store.clearIssueSkipLatch(OWNER, REPO, ISSUE);
+        }
+        return originalIssue(owner, repo, number);
+      },
+    };
+    const handler = pgBoardHandler(racing as ReturnType<typeof githubApi>);
+    const res = await handler(
+      pgBoardKick({
+        owner: OWNER,
+        repo: REPO,
+        number: ISSUE,
+        kick: "stuck",
+        idempotencyKey: "pg-post-plan-reset",
+        expectedGeneration: before.generation,
+        expectedSkipReason: TOO_MANY_FOLLOWUP_ROUNDS,
+      })
+    );
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.code).toBe("stale-kick");
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({
+      generation: before.generation + 1,
+      skipReason: null,
+    });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+    expect(await countKind("follow-up")).toBe(0);
+  });
+
   test("sit repair verifies the listed generation and cap reason in its transaction (#1461)", async () => {
     await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
     const original = store.listRoundCapLatchedIssues;
