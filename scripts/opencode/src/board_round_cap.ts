@@ -8,11 +8,22 @@ import { isRepoUnreadableMergedLoad, type RepoMode } from "./repo_settings.ts";
 import { resolveReviewFacts } from "./review_facts.ts";
 import type { IssueJobPayload, ReviewJobStore } from "./review_jobs.ts";
 import type { ReviewRecord } from "./review_verdict_store.ts";
+import type { BoardCapIssueOpts, BoardCapLatchRead } from "./round_cap_board.ts";
 import { type RoundCapCloserPull, roundCapCloserEligible } from "./round_cap_closer.ts";
+import {
+  CAP_ISSUE_STALE_ERROR,
+  capIssueRawLookup,
+  classifyCapIssue,
+  readCapIssue,
+  requireOpenCapIssue,
+} from "./round_cap_issue.ts";
 import type { RoundCapLatchedIssue } from "./round_cap_settlement.ts";
 import type { RoundCapSitRepairInput } from "./round_cap_sit_repair.ts";
 import type { RouterSitRecord } from "./router_sits.ts";
 
+export { createBoardCapIssueSession, prefetchCapSitIssues, verifyCapSitForRead } from "./round_cap_board.ts";
+export { capIssueRawLookup } from "./round_cap_issue.ts";
+export { repairBoardRoundCapSits } from "./round_cap_sit_repair_board.ts";
 export type { RoundCapLatchedIssue, RoundCapSitRepairInput };
 
 import { TOO_MANY_FOLLOWUP_ROUNDS_REASON } from "./skip_why_texts.ts";
@@ -20,15 +31,16 @@ import { errorMessage } from "./util/error.ts";
 
 /**
  * Board-side round-cap feedback reset (#1420): live ceiling resolution, the
- * authorized-confirmation recheck, and missing-sit repair. The recheck runs
- * only on the GitHub factory with a wired forge seam; absent seaming keeps
- * the pre-existing unchecked stuck-kick contract. A failed lookup disables
- * the action for the request (503) without resetting anything.
+ * authorized-confirmation recheck, and missing-sit repair. Every cap-sit
+ * read and click on both factories requires live issue-detail evidence
+ * (#1465); the full closer/policy recheck remains GitHub-only with a wired
+ * forge seam, while other latch reasons keep the legacy store path. A failed
+ * lookup disables the action for the request (503) without resetting anything.
  */
 
 export interface BoardRepoForge {
   getPR(owner: string, repo: string, index: number): Promise<Record<string, unknown>>;
-  getIssue?(owner: string, repo: string, index: number): Promise<Record<string, unknown>>;
+  getIssue?(owner: string, repo: string, index: number): Promise<unknown>;
   getRepo(owner: string, repo: string): Promise<{ default_branch?: string; clone_url?: string }>;
   getRepoFile?(owner: string, repo: string, path: string, ref: string): Promise<{ found: boolean; content?: string }>;
 }
@@ -160,12 +172,19 @@ export function makeBoardRoundCapEffectResolver(
   deploymentMaxFollowupRounds?: number,
   deploymentBlockingQuestionAuthors?: readonly string[],
   cacheTtlMs = BOARD_ROUND_CAP_EFFECT_CACHE_TTL_MS
-): ((owner: string, repo: string, issueNumber: number) => Promise<string | undefined>) | undefined {
+):
+  | ((
+      owner: string,
+      repo: string,
+      issueNumber: number,
+      prefetchedIssue?: Record<string, unknown>
+    ) => Promise<string | undefined>)
+  | undefined {
   const api = forgeApi as BoardRepoForge | undefined;
   if (!api || (forgeKind ?? "").trim().toLowerCase() !== "github") return undefined;
   const ttlMs = Number.isFinite(cacheTtlMs) && cacheTtlMs > 0 ? cacheTtlMs : 0;
   const cache = new Map<string, { expiresAt: number; pending: Promise<string | undefined> }>();
-  return (owner: string, repo: string, issueNumber: number) => {
+  return (owner: string, repo: string, issueNumber: number, prefetchedIssue?: Record<string, unknown>) => {
     const key = `${owner.toLowerCase()}/${repo.toLowerCase()}#${issueNumber}`;
     const now = Date.now();
     const hit = cache.get(key);
@@ -180,6 +199,7 @@ export function makeBoardRoundCapEffectResolver(
           owner,
           repo,
           issueNumber,
+          ...(prefetchedIssue ? { prefetchedIssue } : {}),
           ...(deploymentMaxFollowupRounds !== undefined ? { deploymentMaxFollowupRounds } : {}),
           ...(deploymentBlockingQuestionAuthors !== undefined ? { deploymentBlockingQuestionAuthors } : {}),
           logger: () => {},
@@ -229,7 +249,7 @@ function reviewBlockingWorkDecision(
 }
 
 /** Skip latch as the board read needs it: reason plus generation for the kick fence. */
-export interface BoardSkipLatch {
+export interface BoardSkipLatch extends BoardCapLatchRead {
   skipReason: string | null;
   generation?: number;
 }
@@ -239,19 +259,27 @@ export async function stuckLatchForSit(
   store: { readIssueSkipLatch?: (owner: string, repo: string, issueNumber: number) => Promise<BoardSkipLatch> },
   sit: RouterSitRecord
 ): Promise<BoardSkipLatch> {
-  if (sit.reason !== "implement-latch") return { skipReason: null };
+  if (sit.reason !== "implement-latch") return { skipReason: null, readable: true };
+  const reader = store.readIssueSkipLatch;
+  if (typeof reader !== "function") return { skipReason: null, readable: false };
   try {
-    const latch = await store.readIssueSkipLatch?.(sit.owner, sit.repo, sit.number);
-    return { skipReason: latch?.skipReason ?? null, generation: latch?.generation };
+    const latch = await reader.call(store, sit.owner, sit.repo, sit.number);
+    if (!latch || typeof latch !== "object") return { skipReason: null, readable: false };
+    return { skipReason: latch.skipReason ?? null, generation: latch.generation, readable: true };
   } catch {
-    return { skipReason: null };
+    return { skipReason: null, readable: false };
   }
 }
 
 /** Live board-display resolvers shared by the HTTP and MCP board reads. */
-export interface BoardDisplayResolvers {
+export interface BoardDisplayResolvers extends BoardCapIssueOpts {
   feedbackCeilingFor?: (owner: string, repo: string) => Promise<number | undefined>;
-  roundCapEffectFor?: (owner: string, repo: string, issueNumber: number) => Promise<string | undefined>;
+  roundCapEffectFor?: (
+    owner: string,
+    repo: string,
+    issueNumber: number,
+    prefetchedIssue?: Record<string, unknown>
+  ) => Promise<string | undefined>;
 }
 
 /**
@@ -261,7 +289,8 @@ export interface BoardDisplayResolvers {
 export async function resolveRoundCapSitDisplay(
   opts: BoardDisplayResolvers | undefined,
   sit: RouterSitRecord,
-  stuckReason: string | null | undefined
+  stuckReason: string | null | undefined,
+  prefetchedIssue?: Record<string, unknown>
 ): Promise<{ feedbackCeiling?: number; roundCapEffect?: string }> {
   if (sit.reason !== "implement-latch" || (stuckReason ?? "").trim() !== TOO_MANY_FOLLOWUP_ROUNDS_REASON) return {};
   const feedbackCeiling = opts?.feedbackCeilingFor
@@ -273,7 +302,7 @@ export async function resolveRoundCapSitDisplay(
   const ceilingLookupFailed = opts?.feedbackCeilingFor !== undefined && feedbackCeiling === undefined;
   const roundCapEffect =
     opts?.roundCapEffectFor && feedbackCeiling !== 0 && !ceilingLookupFailed
-      ? await opts.roundCapEffectFor(sit.owner, sit.repo, sit.number).catch(() => undefined)
+      ? await opts.roundCapEffectFor(sit.owner, sit.repo, sit.number, prefetchedIssue).catch(() => undefined)
       : undefined;
   return { feedbackCeiling, roundCapEffect };
 }
@@ -385,6 +414,8 @@ async function planRoundCapFeedbackKick(deps: {
   actor: string;
   /** First verified latch generation; the plan must not silently adopt a newer one. */
   verifiedGeneration?: number;
+  /** Issue detail already read and classified by the caller for this build/click. */
+  prefetchedIssue?: Record<string, unknown>;
 }): Promise<RoundCapKickPlanResult> {
   const { store, forgeApi, owner, repo, issueNumber } = deps;
   const unavailable = (err: unknown): RoundCapKickPlanResult => {
@@ -435,15 +466,19 @@ async function planRoundCapFeedbackKick(deps: {
       code: "not-kickable",
     };
   }
-  if (!forgeApi.getIssue) return unavailable(new Error("forge issue lookup unavailable"));
   let issue: Record<string, unknown>;
-  try {
-    issue = await forgeApi.getIssue(owner, repo, issueNumber);
-  } catch (err) {
-    return unavailable(err);
-  }
-  if (String(issue.state ?? "").toLowerCase() !== "open") {
-    return { ok: false, status: 409, error: "Kick is stale: the working issue is not open.", code: "stale-kick" };
+  if (deps.prefetchedIssue) {
+    const checked = classifyCapIssue(deps.prefetchedIssue, "github", issueNumber);
+    if (checked.state !== "open") {
+      return { ok: false, status: 409, error: CAP_ISSUE_STALE_ERROR, code: "stale-kick" };
+    }
+    issue = checked.issue;
+  } else {
+    const checked = await readCapIssue(capIssueRawLookup(forgeApi), "github", owner, repo, issueNumber);
+    if (checked.state === "open") issue = checked.issue;
+    else if (checked.why === "lookup-failed" || checked.why === "timeout" || checked.why === "missing-client") {
+      return unavailable(new Error(`forge issue lookup ${checked.why}`));
+    } else return { ok: false, status: 409, error: CAP_ISSUE_STALE_ERROR, code: "stale-kick" };
   }
   if (!hasLabel(issue as { labels?: Array<string | { name?: string }> | null }, policy.pickupLabel)) {
     return {
@@ -634,125 +669,9 @@ async function planRoundCapFeedbackKick(deps: {
   };
 }
 
-/**
- * Restore missing implement-latch sits for round-cap latched issues with no
- * competing in-flight work and no stronger sit. Existence is probed by key
- * (`sits.get`), never from the board's capped sits list: any sit already
- * stored for the issue — including one past the list cap — is left alone.
- * A failed probe or remember leaves the latch intact for the next board
- * read. Returns the restored records.
- */
-async function repairRoundCapSits(input: {
-  latched: readonly RoundCapLatchedIssue[];
-  busyKeys: ReadonlySet<string>;
-  /** Atomic store-side repair; preferred when the store implements it. */
-  repairSit?(entry: RoundCapLatchedIssue): Promise<boolean>;
-  getSit?(owner: string, repo: string, issueNumber: number): Promise<RouterSitRecord | undefined>;
-  remember?(owner: string, repo: string, issueNumber: number): Promise<void>;
-  /** Closed/suppressed latched issues are never resurrected (close handler cleared the sit deliberately). */
-  isClosed?(entry: RoundCapLatchedIssue): Promise<boolean>;
-}): Promise<RouterSitRecord[]> {
-  const handled = new Set<string>();
-  const restored: RouterSitRecord[] = [];
-  for (const entry of input.latched) {
-    const key = `${entry.owner.toLowerCase()}/${entry.repo.toLowerCase()}#${entry.issueNumber}`;
-    if (handled.has(key) || input.busyKeys.has(key)) continue;
-    try {
-      if (input.isClosed && (await input.isClosed(entry))) {
-        handled.add(key);
-        continue;
-      }
-      let restoredNow = false;
-      if (input.repairSit) {
-        restoredNow = await input.repairSit(entry);
-      } else if (input.getSit && input.remember) {
-        if (await input.getSit(entry.owner, entry.repo, entry.issueNumber)) {
-          handled.add(key);
-          continue;
-        }
-        await input.remember(entry.owner, entry.repo, entry.issueNumber);
-        restoredNow = true;
-      }
-      if (!restoredNow) {
-        handled.add(key);
-        continue;
-      }
-    } catch {
-      continue;
-    }
-    const now = Date.now();
-    restored.push({
-      owner: entry.owner,
-      repo: entry.repo,
-      number: entry.issueNumber,
-      reason: "implement-latch",
-      decidedAt: now,
-      updatedAt: now,
-    });
-    handled.add(key);
-  }
-  return restored;
-}
-
 /** Confirm texts naming the job a stuck kick actually queues. */
 export const STUCK_FOLLOWUP_EFFECT = "Clear the stuck latch and queue follow-up on the open closer";
 export const STUCK_CONFLICT_EFFECT = "Clear the stuck latch and queue conflict resolution on the open closer";
-
-/**
- * Board-read repair entry: restore missing round-cap sits for latched
- * issues with no competing in-flight work, probing each issue's sit by
- * key. Closed/suppressed issues are skipped (when the caller supplies
- * the board's closed-marker keys) so a close handler's sit clear is
- * never resurrected. Never throws to the caller.
- */
-export async function repairBoardRoundCapSits(
-  store: {
-    listRoundCapLatchedIssues?(limit?: number): Promise<RoundCapLatchedIssue[]>;
-    repairRoundCapSit?(input: RoundCapSitRepairInput): Promise<boolean>;
-    sits: {
-      get?(owner: string, repo: string, number: number): Promise<RouterSitRecord | undefined>;
-      remember?(owner: string, repo: string, number: number, reason: "implement-latch"): Promise<void>;
-    };
-  },
-  busyKeys: ReadonlySet<string>,
-  closedKeys?: ReadonlySet<string>
-): Promise<RouterSitRecord[]> {
-  try {
-    const latched = await store.listRoundCapLatchedIssues?.(200);
-    const atomicRepair = typeof store.repairRoundCapSit === "function";
-    if (!latched?.length || (!atomicRepair && (!store.sits.remember || typeof store.sits.get !== "function"))) {
-      return [];
-    }
-    const closedSet = closedKeys ? new Set(closedKeys) : undefined;
-    return await repairRoundCapSits({
-      latched,
-      busyKeys,
-      ...(closedSet
-        ? {
-            isClosed: (entry: RoundCapLatchedIssue) =>
-              isBoardCandidateClosed(store.sits, closedSet, entry.owner, entry.repo, entry.issueNumber),
-          }
-        : {}),
-      ...(atomicRepair
-        ? {
-            repairSit: (entry: RoundCapLatchedIssue) =>
-              store.repairRoundCapSit!({
-                owner: entry.owner,
-                repo: entry.repo,
-                issueNumber: entry.issueNumber,
-                generation: entry.generation,
-                skipReason: entry.skipReason,
-              }),
-          }
-        : {
-            getSit: (o: string, r: string, n: number) => store.sits.get!(o, r, n),
-            remember: (o: string, r: string, n: number) => store.sits.remember!(o, r, n, "implement-latch"),
-          }),
-    });
-  } catch {
-    return [];
-  }
-}
 
 export type RoundCapKickArgs = {
   closerPrNumber: number;
@@ -824,7 +743,8 @@ async function prepareRoundCapFeedbackKick(input: {
   logger: (message: string) => void;
   actor: string;
 }): Promise<RoundCapKickPreparation | undefined> {
-  if (!input.forgeApi || (input.forgeKind ?? "").trim().toLowerCase() !== "github") return undefined;
+  const forgeKind = (input.forgeKind ?? "").trim().toLowerCase();
+  const isGithub = forgeKind === "github";
   const { store, owner, repo, issueNumber } = input;
   let sit: Awaited<ReturnType<ReviewJobStore["sits"]["get"]>>;
   try {
@@ -845,69 +765,107 @@ async function prepareRoundCapFeedbackKick(input: {
   // generation from the board item) must still match the current latch:
   // a stale click never falls through to the unchecked legacy kick, which
   // would clear a different (e.g. conflict-cap) latch from terminal history.
-  if (
-    (input.expectedSkipReason !== undefined && latch.skipReason !== input.expectedSkipReason) ||
-    (input.expectedGeneration !== undefined && latch.generation !== input.expectedGeneration)
-  ) {
-    const error = "Kick is stale: the latch changed since confirmation; refresh and confirm again.";
-    input.logger(`stuck kick stale-kick actor=${input.actor} ${owner}/${repo}#${issueNumber}: ${error}`);
-    return { response: { status: 409, body: { error, code: "stale-kick" } } };
-  }
-  const verifiedGeneration = latch.generation;
-  if (latch.skipReason !== TOO_MANY_FOLLOWUP_ROUNDS_REASON) {
-    if (!latch.skipReason || latch.skipReason.trim() === "") return undefined;
-    // Another stuck latch on the GitHub factory: fence the legacy kick with
-    // the current latch so a race after this read cannot clear a latch the
-    // operator never confirmed, and refuse a confirmation whose effect no
-    // longer names the job this reason queues.
-    const determinedEffect =
-      parseSkipWhy(latch.skipReason).kickKind === "conflict" ? STUCK_CONFLICT_EFFECT : STUCK_FOLLOWUP_EFFECT;
+  const staleExpectation = (): RoundCapKickPreparation | undefined => {
+    if (
+      (input.expectedSkipReason !== undefined && latch.skipReason !== input.expectedSkipReason) ||
+      (input.expectedGeneration !== undefined && latch.generation !== input.expectedGeneration)
+    ) {
+      const error = "Kick is stale: the latch changed since confirmation; refresh and confirm again.";
+      input.logger(`stuck kick stale-kick actor=${input.actor} ${owner}/${repo}#${issueNumber}: ${error}`);
+      return { response: { status: 409, body: { error, code: "stale-kick" } } };
+    }
+    return undefined;
+  };
+  const verifiedGeneration = typeof latch.generation === "number" ? latch.generation : 0;
+  if (latch.skipReason === TOO_MANY_FOLLOWUP_ROUNDS_REASON) {
+    const stale = staleExpectation();
+    if (stale) return stale;
+    if (await isBoardCandidateClosed(store.sits, undefined, owner, repo, issueNumber)) {
+      input.logger(
+        `stuck kick stale-kick actor=${input.actor} ${owner}/${repo}#${issueNumber}: ${CAP_ISSUE_STALE_ERROR}`
+      );
+      return { response: { status: 409, body: { error: CAP_ISSUE_STALE_ERROR, code: "stale-kick" } } };
+    }
+    const issueCheck = await requireOpenCapIssue(input.forgeApi, input.forgeKind, owner, repo, issueNumber);
+    if (!issueCheck.ok) {
+      if (issueCheck.unavailable) {
+        input.logger(
+          `stuck kick forge unavailable actor=${input.actor} ${owner}/${repo}#${issueNumber}: issue lookup ${issueCheck.why}`
+        );
+        return { response: { status: 503, body: { error: "forge unavailable", code: "unavailable" } } };
+      }
+      input.logger(
+        `stuck kick stale-kick actor=${input.actor} ${owner}/${repo}#${issueNumber}: ${CAP_ISSUE_STALE_ERROR} (${issueCheck.why})`
+      );
+      return { response: { status: 409, body: { error: CAP_ISSUE_STALE_ERROR, code: "stale-kick" } } };
+    }
+    if (!isGithub || !input.forgeApi) {
+      return {
+        expectedLatch: {
+          expectedGeneration: verifiedGeneration,
+          expectedSkipReason: TOO_MANY_FOLLOWUP_ROUNDS_REASON,
+        },
+      };
+    }
+    const planned = await planRoundCapFeedbackKick({
+      store,
+      forgeApi: input.forgeApi,
+      owner,
+      repo,
+      issueNumber,
+      prefetchedIssue: issueCheck.issue,
+      ...(input.deploymentMaxFollowupRounds !== undefined
+        ? { deploymentMaxFollowupRounds: input.deploymentMaxFollowupRounds }
+        : {}),
+      ...(input.deploymentBlockingQuestionAuthors !== undefined
+        ? { deploymentBlockingQuestionAuthors: input.deploymentBlockingQuestionAuthors }
+        : {}),
+      logger: input.logger,
+      actor: input.actor,
+      verifiedGeneration,
+    });
+    if (!planned.ok) {
+      if (planned.status !== 503) {
+        input.logger(
+          `stuck kick ${planned.code} actor=${input.actor} ${owner}/${repo}#${issueNumber}: ${planned.error}`
+        );
+      }
+      return { response: { status: planned.status, body: { error: planned.error, code: planned.code } } };
+    }
+    const determinedEffect = planned.plan.kind === "conflict" ? STUCK_CONFLICT_EFFECT : STUCK_FOLLOWUP_EFFECT;
     if (input.confirmedEffect && input.confirmedEffect !== determinedEffect) {
-      const error = `Job kind changed: this reset now queues ${parseSkipWhy(latch.skipReason).kickKind} resolution. Refresh and confirm again.`;
+      const error = `Job kind changed: this reset now queues ${planned.plan.kind} resolution. Refresh and confirm again.`;
       input.logger(`stuck kick conflict actor=${input.actor} ${owner}/${repo}#${issueNumber}: ${error}`);
       return { response: { status: 409, body: { error, code: "conflict" } } };
     }
     return {
-      expectedLatch: { expectedGeneration: latch.generation, expectedSkipReason: latch.skipReason },
+      kickArgs: {
+        closerPrNumber: planned.plan.closerPrNumber,
+        headSha: planned.plan.headSha,
+        ...(planned.plan.kind === "conflict" ? { mergeable: false } : {}),
+        syntheticPayload: planned.plan.payload,
+        terminalReviewJobId: planned.plan.reviewJobId,
+        expectedGeneration: verifiedGeneration,
+        expectedSkipReason: TOO_MANY_FOLLOWUP_ROUNDS_REASON,
+      },
     };
   }
-  const planned = await planRoundCapFeedbackKick({
-    store,
-    forgeApi: input.forgeApi,
-    owner,
-    repo,
-    issueNumber,
-    ...(input.deploymentMaxFollowupRounds !== undefined
-      ? { deploymentMaxFollowupRounds: input.deploymentMaxFollowupRounds }
-      : {}),
-    ...(input.deploymentBlockingQuestionAuthors !== undefined
-      ? { deploymentBlockingQuestionAuthors: input.deploymentBlockingQuestionAuthors }
-      : {}),
-    logger: input.logger,
-    actor: input.actor,
-    verifiedGeneration,
-  });
-  if (!planned.ok) {
-    if (planned.status !== 503) {
-      input.logger(`stuck kick ${planned.code} actor=${input.actor} ${owner}/${repo}#${issueNumber}: ${planned.error}`);
-    }
-    return { response: { status: planned.status, body: { error: planned.error, code: planned.code } } };
-  }
-  const determinedEffect = planned.plan.kind === "conflict" ? STUCK_CONFLICT_EFFECT : STUCK_FOLLOWUP_EFFECT;
+  if (!isGithub || !input.forgeApi) return undefined;
+  const stale = staleExpectation();
+  if (stale) return stale;
+  if (!latch.skipReason || latch.skipReason.trim() === "") return undefined;
+  // Another stuck latch on the GitHub factory: fence the legacy kick with
+  // the current latch so a race after this read cannot clear a latch the
+  // operator never confirmed, and refuse a confirmation whose effect no
+  // longer names the job this reason queues.
+  const determinedEffect =
+    parseSkipWhy(latch.skipReason).kickKind === "conflict" ? STUCK_CONFLICT_EFFECT : STUCK_FOLLOWUP_EFFECT;
   if (input.confirmedEffect && input.confirmedEffect !== determinedEffect) {
-    const error = `Job kind changed: this reset now queues ${planned.plan.kind} resolution. Refresh and confirm again.`;
+    const error = `Job kind changed: this reset now queues ${parseSkipWhy(latch.skipReason).kickKind} resolution. Refresh and confirm again.`;
     input.logger(`stuck kick conflict actor=${input.actor} ${owner}/${repo}#${issueNumber}: ${error}`);
     return { response: { status: 409, body: { error, code: "conflict" } } };
   }
   return {
-    kickArgs: {
-      closerPrNumber: planned.plan.closerPrNumber,
-      headSha: planned.plan.headSha,
-      ...(planned.plan.kind === "conflict" ? { mergeable: false } : {}),
-      syntheticPayload: planned.plan.payload,
-      terminalReviewJobId: planned.plan.reviewJobId,
-      expectedGeneration: verifiedGeneration,
-      expectedSkipReason: TOO_MANY_FOLLOWUP_ROUNDS_REASON,
-    },
+    expectedLatch: { expectedGeneration: latch.generation, expectedSkipReason: latch.skipReason },
   };
 }

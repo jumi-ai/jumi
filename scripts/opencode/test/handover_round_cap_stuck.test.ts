@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { buildBoardGroups, createBoardFetchHandler } from "../src/board.ts";
+import { BOARD_NEEDS_KICK_PAGE_SIZE, buildBoardGroups, createBoardFetchHandler } from "../src/board.ts";
 import {
   makeBoardFeedbackCeilingResolver,
   makeBoardRoundCapEffectResolver,
@@ -32,6 +32,10 @@ import {
   makeRepo,
   makeUser,
 } from "./fixtures.ts";
+
+const openCapIssueFor = async (_owner: string, _repo: string, number: number) =>
+  makeIssue({ number, state: "open", labels: [{ name: "jumi" }] });
+const openCapIssueCheck = async () => true;
 
 const OWNER = "kirmanak";
 const REPO = "demo";
@@ -1164,7 +1168,10 @@ describe("board round-cap sit repair and zero display (#1420)", () => {
     const store = new MemoryReviewJobStore();
     await seedLatch(store, 3);
     await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
-    const groups = await buildBoardGroups(store, "github", null, { feedbackCeilingFor: async () => 3 });
+    const groups = await buildBoardGroups(store, "github", null, {
+      feedbackCeilingFor: async () => 3,
+      capIssueFor: openCapIssueFor,
+    });
     const item = groups.needs_kick.find((entry) => entry.number === ISSUE);
     expect(item?.reason).toBe("implement-latch");
     expect(item?.kick?.kick).toBe("stuck");
@@ -1174,7 +1181,10 @@ describe("board round-cap sit repair and zero display (#1420)", () => {
     const strong = new MemoryReviewJobStore();
     await strong.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
     await strong.sits.remember(OWNER, REPO, ISSUE, "no-changes");
-    await buildBoardGroups(strong, "github", null, { feedbackCeilingFor: async () => 3 });
+    await buildBoardGroups(strong, "github", null, {
+      feedbackCeilingFor: async () => 3,
+      capIssueFor: openCapIssueFor,
+    });
     expect(await strong.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "no-changes" });
   });
 
@@ -1187,7 +1197,10 @@ describe("board round-cap sit repair and zero display (#1420)", () => {
     // the sit the close handler just deleted.
     await store.sits.clear(OWNER, REPO, ISSUE);
     await store.sits.markPullClosed?.(OWNER, REPO, ISSUE);
-    const groups = await buildBoardGroups(store, "github", null, { feedbackCeilingFor: async () => 3 });
+    const groups = await buildBoardGroups(store, "github", null, {
+      feedbackCeilingFor: async () => 3,
+      capIssueFor: openCapIssueFor,
+    });
     expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
     expect(groups.needs_kick.some((entry) => entry.number === ISSUE)).toBe(false);
     expect(groups.sitting.some((entry) => entry.number === ISSUE)).toBe(false);
@@ -1204,13 +1217,19 @@ describe("board round-cap sit repair and zero display (#1420)", () => {
     sits.remember = async () => {
       throw new Error("sit store exploded");
     };
-    const first = await buildBoardGroups(store, "github", null, { feedbackCeilingFor: async () => 3 });
+    const first = await buildBoardGroups(store, "github", null, {
+      feedbackCeilingFor: async () => 3,
+      capIssueFor: openCapIssueFor,
+    });
     expect(first.needs_kick.some((entry) => entry.number === ISSUE)).toBe(false);
     expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({
       skipReason: TOO_MANY_FOLLOWUP_ROUNDS,
     });
     sits.remember = original as typeof sits.remember;
-    const second = await buildBoardGroups(store, "github", null, { feedbackCeilingFor: async () => 3 });
+    const second = await buildBoardGroups(store, "github", null, {
+      feedbackCeilingFor: async () => 3,
+      capIssueFor: openCapIssueFor,
+    });
     expect(second.needs_kick.some((entry) => entry.number === ISSUE)).toBe(true);
     expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
   });
@@ -1224,7 +1243,10 @@ describe("board round-cap sit repair and zero display (#1420)", () => {
     const leased = await store.lease("worker-7", 60_000, new Date(), ["conflict"]);
     if (!leased) throw new Error("conflict lease failed");
     await store.markPublished(leased.id, "worker-7", { state: "succeeded" });
-    const groups = await buildBoardGroups(store, "github", null, { feedbackCeilingFor: async () => 3 });
+    const groups = await buildBoardGroups(store, "github", null, {
+      feedbackCeilingFor: async () => 3,
+      capIssueFor: openCapIssueFor,
+    });
     expect(groups.needs_kick.some((entry) => entry.number === ISSUE && entry.kick?.kick === "stuck")).toBe(true);
     expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
     expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({
@@ -1236,7 +1258,10 @@ describe("board round-cap sit repair and zero display (#1420)", () => {
     const store = new MemoryReviewJobStore();
     await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
     await store.sits.remember(OWNER, REPO, ISSUE, "implement-latch");
-    const groups = await buildBoardGroups(store, "github", null, { feedbackCeilingFor: async () => 0 });
+    const groups = await buildBoardGroups(store, "github", null, {
+      feedbackCeilingFor: async () => 0,
+      capIssueFor: openCapIssueFor,
+    });
     expect(groups.needs_kick.some((entry) => entry.number === ISSUE)).toBe(false);
     const item = groups.sitting.find((entry) => entry.number === ISSUE);
     expect(item?.message).toContain("disabled (round limit 0)");
@@ -2079,7 +2104,7 @@ describe("round-cap fail-closed follow-ups (#1440 round 5)", () => {
         },
       },
     };
-    const restored = await repairBoardRoundCapSits(store as never, new Set());
+    const restored = await repairBoardRoundCapSits(store as never, new Set(), undefined, openCapIssueCheck);
     expect(restored).toEqual([]);
     expect(remembered).toBe(false);
   });
@@ -2095,7 +2120,12 @@ describe("round-cap fail-closed follow-ups (#1440 round 5)", () => {
         },
       },
     };
-    const restored = await repairBoardRoundCapSits(store as never, new Set(), new Set([`${OWNER}/${REPO}#${ISSUE}`]));
+    const restored = await repairBoardRoundCapSits(
+      store as never,
+      new Set(),
+      new Set([`${OWNER}/${REPO}#${ISSUE}`]),
+      openCapIssueCheck
+    );
     expect(restored).toEqual([]);
     expect(remembered).toBe(false);
   });
@@ -2111,7 +2141,7 @@ describe("round-cap fail-closed follow-ups (#1440 round 5)", () => {
         },
       },
     };
-    const restored = await repairBoardRoundCapSits(missing as never, new Set());
+    const restored = await repairBoardRoundCapSits(missing as never, new Set(), undefined, openCapIssueCheck);
     expect(remembered).toBe(1);
     expect(restored).toHaveLength(1);
     expect(restored[0]).toMatchObject({ owner: OWNER, repo: REPO, number: ISSUE, reason: "implement-latch" });
@@ -2128,7 +2158,7 @@ describe("round-cap fail-closed follow-ups (#1440 round 5)", () => {
         },
       },
     };
-    expect(await repairBoardRoundCapSits(failingProbe as never, new Set())).toEqual([]);
+    expect(await repairBoardRoundCapSits(failingProbe as never, new Set(), undefined, openCapIssueCheck)).toEqual([]);
     expect(rememberedOnFailure).toBe(false);
   });
 });
@@ -2266,7 +2296,7 @@ describe("round-cap sit repair atomicity and idempotence (#1461)", () => {
       await store.clearIssueSkipLatch(OWNER, REPO, ISSUE);
       return listed;
     };
-    expect(await repairBoardRoundCapSits(store, new Set())).toEqual([]);
+    expect(await repairBoardRoundCapSits(store, new Set(), undefined, openCapIssueCheck)).toEqual([]);
     expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
     expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({ generation: 1, skipReason: null });
   });
@@ -2283,7 +2313,7 @@ describe("round-cap sit repair atomicity and idempotence (#1461)", () => {
       }
       return original(owner, repo, number);
     };
-    expect(await repairBoardRoundCapSits(store, new Set())).toEqual([]);
+    expect(await repairBoardRoundCapSits(store, new Set(), undefined, openCapIssueCheck)).toEqual([]);
     expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "no-changes" });
   });
 
@@ -2293,13 +2323,596 @@ describe("round-cap sit repair atomicity and idempotence (#1461)", () => {
       makeIssueJob({ delivery: "repair-busy", mode: "follow-up", prNumber: PR, headSha: HEAD, issueNumber: ISSUE })
     );
     await busy.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
-    expect(await repairBoardRoundCapSits(busy, new Set())).toEqual([]);
+    expect(await repairBoardRoundCapSits(busy, new Set(), undefined, openCapIssueCheck)).toEqual([]);
     expect(await busy.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
 
     const closed = new MemoryReviewJobStore();
     await closed.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
     await closed.sits.markPullClosed?.(OWNER, REPO, ISSUE);
-    expect(await repairBoardRoundCapSits(closed, new Set())).toEqual([]);
+    expect(await repairBoardRoundCapSits(closed, new Set(), undefined, openCapIssueCheck)).toEqual([]);
     expect(await closed.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+  });
+});
+
+describe("round-cap cap sits require a live open issue (#1465)", () => {
+  type IssueForge = { getIssue: (owner: string, repo: string, number: number) => Promise<unknown> };
+
+  function issueForge(getIssue: IssueForge["getIssue"]): IssueForge {
+    return { getIssue };
+  }
+
+  function boardHandler(store: MemoryReviewJobStore, forge: "github" | "gitea", forgeApi: IssueForge, extra = {}) {
+    return createBoardFetchHandler({
+      store,
+      forge,
+      peerToken: "tok",
+      forgeApi: forgeApi as never,
+      getGrantNotice: () => undefined,
+      logger: () => {},
+      ...extra,
+    });
+  }
+
+  async function readBoard(
+    handler: (request: Request) => Promise<Response>,
+    headers: Record<string, string> = { "X-Forwarded-User": "operator", Authorization: "Bearer tok" }
+  ): Promise<{
+    needs_kick: Array<Record<string, unknown>>;
+    sitting: Array<Record<string, unknown>>;
+    needs_kick_overflow?: number;
+  }> {
+    const res = await handler(new Request("https://board.test/api/board", { headers }));
+    expect(res.status).toBe(200);
+    return (await res.json()) as {
+      needs_kick: Array<Record<string, unknown>>;
+      sitting: Array<Record<string, unknown>>;
+      needs_kick_overflow?: number;
+    };
+  }
+
+  function visible(
+    body: { needs_kick: Array<Record<string, unknown>>; sitting: Array<Record<string, unknown>> },
+    number = ISSUE
+  ) {
+    return [...body.needs_kick, ...body.sitting].some((item) => item.number === number);
+  }
+
+  async function seedConflictTerminal(store: MemoryReviewJobStore, number = ISSUE, prNumber = PR): Promise<void> {
+    await store.enqueueIssue(
+      makeIssueJob({ delivery: `d-term-${number}`, mode: "follow-up", prNumber, headSha: HEAD, issueNumber: number })
+    );
+    const leased = await store.lease("worker-g", 60_000, new Date(), ["follow-up"]);
+    if (!leased) throw new Error("terminal lease failed");
+    await store.saveResult(leased.id, "worker-g", { kind: "skip", reason: TOO_MANY_FOLLOWUP_ROUNDS });
+    await store.markPublished(leased.id, "worker-g", { state: "skipped", reason: TOO_MANY_FOLLOWUP_ROUNDS });
+    await store.setIssueSkipReason(OWNER, REPO, number, TOO_MANY_FOLLOWUP_ROUNDS);
+    await store.sits.remember(OWNER, REPO, number, "implement-latch");
+  }
+
+  test("closed issues create nothing and stay hidden on HTTP, peer and MCP for both forges", async () => {
+    for (const forge of ["github", "gitea"] as const) {
+      for (const marker of ["none", "pr-only"] as const) {
+        const store = new MemoryReviewJobStore();
+        await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
+        if (marker === "pr-only") await store.sits.markPullClosed?.(OWNER, REPO, PR);
+        const closedForge = issueForge(async (_o, _r, number) => ({ number, state: "closed" }));
+        const handler = boardHandler(store, forge, closedForge);
+        const first = await readBoard(handler);
+        const second = await readBoard(handler);
+        for (const body of [first, second]) {
+          expect(visible(body)).toBe(false);
+          expect(body.needs_kick_overflow).toBeUndefined();
+        }
+        expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+
+        await store.sits.remember(OWNER, REPO, ISSUE, "implement-latch");
+        const seeded = await readBoard(handler);
+        expect(visible(seeded)).toBe(false);
+        expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
+      }
+    }
+
+    // HTTP, peer and MCP visibility on a closed issue with a seeded sit.
+    const githubStore = new MemoryReviewJobStore();
+    await githubStore.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
+    await githubStore.sits.remember(OWNER, REPO, ISSUE, "implement-latch");
+    const closedGithub = issueForge(async (_o, _r, number) => ({ number, state: "closed" }));
+    const github = boardHandler(githubStore, "github", closedGithub);
+    const local = await readBoard(github);
+    expect(visible(local)).toBe(false);
+
+    const homelab = createBoardFetchHandler({
+      store: new MemoryReviewJobStore(),
+      peerUrl: "https://peer.internal",
+      peerToken: "tok",
+      fetchFn: (async (url: string, init?: RequestInit) => github(new Request(url, init))) as unknown as typeof fetch,
+      getGrantNotice: () => undefined,
+      logger: () => {},
+    });
+    const hostRead = await homelab(
+      new Request("https://board.test/api/board", { headers: { "X-Forwarded-User": "operator" } })
+    );
+    expect(hostRead.status).toBe(200);
+    const hostBody = (await hostRead.json()) as {
+      peers?: Record<string, { needs_kick?: Array<Record<string, unknown>>; sitting?: Array<Record<string, unknown>> }>;
+    };
+    const peer = hostBody.peers?.github ?? {};
+    expect(visible({ needs_kick: peer.needs_kick ?? [], sitting: peer.sitting ?? [] })).toBe(false);
+
+    const mcpHandler = boardHandler(githubStore, "github", closedGithub, { mcpToken: "mcp-read-token" });
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: mcpHandler });
+    const client = new Client({ name: "cap-mcp-test", version: "1.0.0" });
+    try {
+      const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${server.port}/mcp`), {
+        requestInit: { headers: { Authorization: "Bearer mcp-read-token" } },
+      });
+      await client.connect(transport);
+      const result = (await client.callTool({ name: "board", arguments: {} })) as {
+        content?: Array<{ text?: string }>;
+      };
+      const body = JSON.parse(result.content?.[0]?.text ?? "{}") as {
+        needs_kick?: Array<Record<string, unknown>>;
+        sitting?: Array<Record<string, unknown>>;
+      };
+      expect(visible({ needs_kick: body.needs_kick ?? [], sitting: body.sitting ?? [] })).toBe(false);
+      await client.close();
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("persisted cap sits outside the repair batch still require open issue evidence", async () => {
+    for (const state of ["open", "closed"] as const) {
+      const store = new MemoryReviewJobStore();
+      await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
+      await store.sits.remember(OWNER, REPO, ISSUE, "implement-latch");
+      store.listRoundCapLatchedIssues = async () => [];
+      let calls = 0;
+      const forge = issueForge(async (_o, _r, number) => {
+        calls += 1;
+        return { number, state };
+      });
+      const body = await readBoard(boardHandler(store, "github", forge));
+      expect({ state, shown: visible(body) }).toEqual({ state, shown: state === "open" });
+      expect(calls).toBe(1);
+      expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
+    }
+  });
+
+  test("hidden cap sits stay out of the needs-kick overflow count", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
+    await store.sits.remember(OWNER, REPO, ISSUE, "implement-latch");
+    for (let n = 1000; n < 1000 + BOARD_NEEDS_KICK_PAGE_SIZE; n++) {
+      await store.sits.remember(OWNER, REPO, n, "not-labeled");
+    }
+    const groups = await buildBoardGroups(store, "gitea", null, {
+      capIssueFor: async (_o, _r, number) => ({ number, state: "closed" }),
+    });
+    expect(groups.needs_kick.some((item) => item.number === ISSUE)).toBe(false);
+    expect(groups.needs_kick).toHaveLength(BOARD_NEEDS_KICK_PAGE_SIZE);
+    expect(groups.needs_kick_overflow).toBeUndefined();
+  });
+
+  test("empty, mismatched, missing-state, failed, throwing and PR lookups hide reads and refuse clicks", async () => {
+    const variants: Array<{
+      name: string;
+      response: (owner: string, repo: string, number: number) => Promise<unknown>;
+    }> = [
+      { name: "empty object", response: async () => ({}) },
+      { name: "null", response: async () => null },
+      { name: "undefined", response: async () => undefined },
+      { name: "mismatch", response: async (_o, _r, n) => ({ number: n + 1, state: "open" }) },
+      { name: "missing state", response: async (_o, _r, n) => ({ number: n }) },
+      { name: "failed result", response: async () => ({ error: "boom" }) },
+      {
+        name: "threw",
+        response: async () => {
+          throw new Error("forge exploded");
+        },
+      },
+    ];
+    for (const forge of ["github", "gitea"] as const) {
+      for (const variant of variants) {
+        const store = new MemoryReviewJobStore();
+        await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
+        await store.sits.remember(OWNER, REPO, ISSUE, "implement-latch");
+        const read = await readBoard(boardHandler(store, forge, issueForge(variant.response as never)));
+        expect({ forge, variant: variant.name, shown: visible(read) }).toEqual({
+          forge,
+          variant: variant.name,
+          shown: false,
+        });
+
+        const clickStore = new MemoryReviewJobStore();
+        await seedConflictTerminal(clickStore);
+        const beforeLatch = await clickStore.readIssueSkipLatch(OWNER, REPO, ISSUE);
+        const beforeCells = await clickStore.skipLatches.get({ owner: OWNER, repo: REPO, issueNumber: ISSUE });
+        const clickHandler = boardHandler(clickStore, forge, issueForge(variant.response as never));
+        const res = await clickHandler(
+          new Request("https://board.test/api/board/kick", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Forwarded-User": "operator",
+              Authorization: "Bearer tok",
+            },
+            body: JSON.stringify({ owner: OWNER, repo: REPO, number: ISSUE, kick: "stuck" }),
+          })
+        );
+        expect({ forge, variant: variant.name, refused: res.status >= 400 }).toEqual({
+          forge,
+          variant: variant.name,
+          refused: true,
+        });
+        expect(await clickStore.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual(beforeLatch);
+        expect(await clickStore.skipLatches.get({ owner: OWNER, repo: REPO, issueNumber: ISSUE })).toEqual(beforeCells);
+        expect(await clickStore.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
+        expect(clickStore.rows.some((row) => row.state === "queued")).toBe(false);
+      }
+    }
+  });
+
+  test("PR objects are rejected; Gitea null pull_request is accepted; open issues restore and show", async () => {
+    for (const forge of ["github", "gitea"] as const) {
+      const store = new MemoryReviewJobStore();
+      await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
+      const prObject = await readBoard(
+        boardHandler(
+          store,
+          forge,
+          issueForge(async (_o, _r, n) => ({ number: n, state: "open", pull_request: {} }))
+        )
+      );
+      expect(visible(prObject)).toBe(false);
+      expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+
+      const nullPull = await readBoard(
+        boardHandler(
+          store,
+          forge,
+          issueForge(async (_o, _r, n) => ({ number: n, state: "open", pull_request: null }))
+        )
+      );
+      const allowed = forge === "gitea";
+      expect(visible(nullPull)).toBe(allowed);
+      if (allowed) expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
+      await store.sits.clear(OWNER, REPO, ISSUE);
+    }
+    const flagged = new MemoryReviewJobStore();
+    await flagged.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
+    const isPull = await readBoard(
+      boardHandler(
+        flagged,
+        "gitea",
+        issueForge(async (_o, _r, n) => ({ number: n, state: "open", pull_request: null, is_pull: true }))
+      )
+    );
+    expect(visible(isPull)).toBe(false);
+  });
+
+  test("a local closure veto still hides and refuses even when the live issue is open", async () => {
+    const store = new MemoryReviewJobStore();
+    await seedConflictTerminal(store);
+    await store.sits.markPullClosed?.(OWNER, REPO, ISSUE);
+    const handler = boardHandler(
+      store,
+      "gitea",
+      issueForge(async (_o, _r, n) => ({ number: n, state: "open" }))
+    );
+    const body = await readBoard(handler);
+    expect(visible(body)).toBe(false);
+    const res = await handler(
+      new Request("https://board.test/api/board/kick", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Forwarded-User": "operator",
+          Authorization: "Bearer tok",
+        },
+        body: JSON.stringify({ owner: OWNER, repo: REPO, number: ISSUE, kick: "stuck" }),
+      })
+    );
+    expect(res.status).toBe(409);
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
+    expect(store.rows.some((row) => row.state === "queued")).toBe(false);
+  });
+
+  test("missing or unreadable latch evidence omits an implement-latch card and refuses a kick", async () => {
+    const store = new MemoryReviewJobStore();
+    await seedConflictTerminal(store);
+    await store.setIssueSkipReason(OWNER, REPO, ISSUE, "stuck: cannot resolve conflicts");
+    const handler = boardHandler(
+      store,
+      "gitea",
+      issueForge(async (_o, _r, n) => ({ number: n, state: "open" }))
+    );
+    const otherReason = await readBoard(handler);
+    expect(visible(otherReason)).toBe(true);
+
+    const original = store.readIssueSkipLatch.bind(store);
+    store.readIssueSkipLatch = async () => {
+      throw new Error("latch unreadable");
+    };
+    try {
+      const unreadable = await readBoard(handler);
+      expect(visible(unreadable)).toBe(false);
+      const refused = await handler(
+        new Request("https://board.test/api/board/kick", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Forwarded-User": "operator" },
+          body: JSON.stringify({ owner: OWNER, repo: REPO, number: ISSUE, kick: "stuck" }),
+        })
+      );
+      expect(refused.status).toBe(503);
+      expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
+      expect(store.rows.some((row) => row.state === "queued")).toBe(false);
+    } finally {
+      store.readIssueSkipLatch = original;
+    }
+
+    await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
+    await store.sits.clear(OWNER, REPO, ISSUE);
+    const missingStore = new MemoryReviewJobStore();
+    await missingStore.sits.remember(OWNER, REPO, ISSUE, "implement-latch");
+    const missingHandler = boardHandler(
+      missingStore,
+      "gitea",
+      issueForge(async (_o, _r, n) => ({ number: n, state: "open" }))
+    );
+    expect(visible(await readBoard(missingHandler))).toBe(false);
+  });
+
+  test("an empty sit lookup permits restoration only and never authorizes a kick", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
+    const handler = boardHandler(
+      store,
+      "gitea",
+      issueForge(async (_o, _r, n) => ({ number: n, state: "open" }))
+    );
+    const body = await readBoard(handler);
+    expect(visible(body)).toBe(true);
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
+    await store.sits.clear(OWNER, REPO, ISSUE);
+    const before = await store.readIssueSkipLatch(OWNER, REPO, ISSUE);
+    const refused = await handler(
+      new Request("https://board.test/api/board/kick", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Forwarded-User": "operator" },
+        body: JSON.stringify({ owner: OWNER, repo: REPO, number: ISSUE, kick: "stuck" }),
+      })
+    );
+    expect(refused.status).toBeGreaterThanOrEqual(400);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual(before);
+    expect(store.rows.some((row) => row.state === "queued")).toBe(false);
+  });
+
+  test("failed and unacknowledged repair inserts omit the row and recover next read without duplicates", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
+    const original = store.repairRoundCapSit.bind(store);
+    const opts = { capIssueFor: openCapIssueFor };
+
+    store.repairRoundCapSit = async () => false;
+    const failed = await buildBoardGroups(store, "github", null, opts);
+    expect(failed.needs_kick.some((item) => item.number === ISSUE)).toBe(false);
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+
+    store.repairRoundCapSit = async (input) => {
+      await original(input);
+      throw new Error("lost ack");
+    };
+    const unacked = await buildBoardGroups(store, "github", null, opts);
+    expect(unacked.needs_kick.some((item) => item.number === ISSUE)).toBe(false);
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
+
+    store.repairRoundCapSit = original;
+    const healthy = await buildBoardGroups(store, "github", null, opts);
+    expect(healthy.needs_kick.filter((item) => item.number === ISSUE)).toHaveLength(1);
+    expect((await store.sits.list()).filter((sit) => sit.number === ISSUE)).toHaveLength(1);
+  });
+
+  test("one issue lookup per distinct candidate per build and next build reevaluates", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
+    await store.sits.remember(OWNER, REPO, ISSUE, "implement-latch");
+    await store.setIssueSkipReason(OWNER, REPO, ISSUE + 1, TOO_MANY_FOLLOWUP_ROUNDS);
+    const calls: number[] = [];
+    const opts = {
+      capIssueFor: async (_o: string, _r: string, number: number) => {
+        calls.push(number);
+        return { number, state: "open" };
+      },
+    };
+    const first = await buildBoardGroups(store, "gitea", null, opts);
+    expect(first.needs_kick.some((item) => item.number === ISSUE)).toBe(true);
+    expect(first.needs_kick.some((item) => item.number === ISSUE + 1)).toBe(true);
+    expect(calls.sort((a, b) => a - b)).toEqual([ISSUE, ISSUE + 1]);
+    calls.length = 0;
+    await buildBoardGroups(store, "gitea", null, opts);
+    expect(calls.sort((a, b) => a - b)).toEqual([ISSUE, ISSUE + 1]);
+  });
+
+  test("issue lookups are time-bounded and concurrency-bounded while healthy rows stay visible", async () => {
+    const store = new MemoryReviewJobStore();
+    for (const number of [ISSUE, ISSUE + 1, ISSUE + 2, ISSUE + 3]) {
+      await store.setIssueSkipReason(OWNER, REPO, number, TOO_MANY_FOLLOWUP_ROUNDS);
+      await store.sits.remember(OWNER, REPO, number, "implement-latch");
+    }
+    let active = 0;
+    let peak = 0;
+    const opts = {
+      capIssueTimeoutMs: 80,
+      capIssueConcurrency: 2,
+      capIssueFor: async (_o: string, _r: string, number: number) => {
+        if (number === ISSUE) return await new Promise<never>(() => {});
+        active += 1;
+        peak = Math.max(peak, active);
+        await Bun.sleep(10);
+        active -= 1;
+        return { number, state: "open" };
+      },
+    };
+    const started = Date.now();
+    const groups = await buildBoardGroups(store, "gitea", null, opts);
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(peak).toBeLessThanOrEqual(2);
+    expect(groups.needs_kick.some((item) => item.number === ISSUE)).toBe(false);
+    expect(groups.needs_kick.some((item) => item.number === ISSUE + 1)).toBe(true);
+  });
+
+  test("Gitea: eligible open sit at generation zero kicks once; close after display refuses without expectations", async () => {
+    const store = new MemoryReviewJobStore();
+    await seedConflictTerminal(store);
+    await store.skipLatches.put(
+      { owner: OWNER, repo: REPO, issueNumber: ISSUE },
+      {
+        followup: { prNumber: PR, round: 3, lastHeadSha: HEAD },
+        conflict: { round: 1 },
+        ci: { marker: "x" },
+        stuck: { marker: "y" },
+        reviewStuck: { fingerprints: [{ kind: "action", hash: "keep" }] },
+      }
+    );
+    let state: "open" | "closed" = "open";
+    const forge = issueForge(async (_o, _r, n) => ({ number: n, state, pull_request: null }));
+    const handler = boardHandler(store, "gitea", forge);
+    const item = await readBoard(handler);
+    const row = item.needs_kick.find((entry) => entry.number === ISSUE);
+    expect(row).toBeDefined();
+    expect((row?.kick as { expectedGeneration?: number })?.expectedGeneration).toBe(0);
+
+    state = "closed";
+    const beforeLatch = await store.readIssueSkipLatch(OWNER, REPO, ISSUE);
+    const beforeCells = await store.skipLatches.get({ owner: OWNER, repo: REPO, issueNumber: ISSUE });
+    const closedClick = await handler(
+      new Request("https://board.test/api/board/kick", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Forwarded-User": "operator",
+          Authorization: "Bearer tok",
+        },
+        body: JSON.stringify({ owner: OWNER, repo: REPO, number: ISSUE, kick: "stuck" }),
+      })
+    );
+    expect(closedClick.status).toBe(409);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual(beforeLatch);
+    expect(await store.skipLatches.get({ owner: OWNER, repo: REPO, issueNumber: ISSUE })).toEqual(beforeCells);
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
+    expect(store.rows.some((entry) => entry.state === "queued")).toBe(false);
+
+    state = "open";
+    const ok = await handler(
+      new Request("https://board.test/api/board/kick", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Forwarded-User": "operator",
+          Authorization: "Bearer tok",
+        },
+        body: JSON.stringify({ owner: OWNER, repo: REPO, number: ISSUE, kick: "stuck" }),
+      })
+    );
+    expect(ok.status).toBe(200);
+    expect(store.rows.filter((entry) => entry.state === "queued")).toHaveLength(1);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({ generation: 1, skipReason: null });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+    const cells = await store.skipLatches.get({ owner: OWNER, repo: REPO, issueNumber: ISSUE });
+    expect(cells.followup).toEqual({});
+    expect(cells.conflict).toEqual({});
+    expect(cells.ci).toEqual({});
+    expect(cells.stuck).toEqual({});
+    expect(cells.reviewStuck).toEqual({ fingerprints: [{ kind: "action", hash: "keep" }] });
+  });
+
+  test("an uncertain commit resolves by the same idempotency key without a duplicate", async () => {
+    const store = new MemoryReviewJobStore();
+    await seedConflictTerminal(store);
+    const handler = boardHandler(
+      store,
+      "gitea",
+      issueForge(async (_o, _r, n) => ({ number: n, state: "open" }))
+    );
+    const original = store.stuckKick.bind(store);
+    let dropped = false;
+    store.stuckKick = async (input) => {
+      const outcome = await original(input);
+      if (!dropped) {
+        dropped = true;
+        throw new Error("lost acknowledgement");
+      }
+      return outcome;
+    };
+    const request = (idempotencyKey?: string) =>
+      handler(
+        new Request("https://board.test/api/board/kick", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Forwarded-User": "operator" },
+          body: JSON.stringify({
+            owner: OWNER,
+            repo: REPO,
+            number: ISSUE,
+            kick: "stuck",
+            ...(idempotencyKey ? { idempotencyKey } : {}),
+          }),
+        })
+      );
+    try {
+      const first = await request("uncertain-1");
+      expect(first.status).toBe(503);
+      expect(store.rows.filter((entry) => entry.state === "queued")).toHaveLength(1);
+      const replay = await request("uncertain-1");
+      expect(replay.status).toBe(200);
+      const body = (await replay.json()) as Record<string, unknown>;
+      expect(body.deduped).toBe(true);
+      expect(store.rows.filter((entry) => entry.state === "queued")).toHaveLength(1);
+      expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({ generation: 1, skipReason: null });
+      expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+    } finally {
+      store.stuckKick = original;
+    }
+  });
+
+  test("memory write failure reports 503 without a partial reset of latch, sit, cells or queue", async () => {
+    const store = new MemoryReviewJobStore();
+    await seedConflictTerminal(store);
+    await store.skipLatches.put(
+      { owner: OWNER, repo: REPO, issueNumber: ISSUE },
+      { followup: { round: 3, prNumber: PR }, reviewStuck: { fingerprints: [] } }
+    );
+    const handler = boardHandler(
+      store,
+      "gitea",
+      issueForge(async (_o, _r, n) => ({ number: n, state: "open" }))
+    );
+    const beforeLatch = await store.readIssueSkipLatch(OWNER, REPO, ISSUE);
+    const beforeCells = await store.skipLatches.get({ owner: OWNER, repo: REPO, issueNumber: ISSUE });
+    const originalClear = store.sits.clear.bind(store.sits);
+    store.sits.clear = async () => {
+      throw new Error("sit clear failed");
+    };
+    try {
+      const res = await handler(
+        new Request("https://board.test/api/board/kick", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Forwarded-User": "operator",
+            Authorization: "Bearer tok",
+          },
+          body: JSON.stringify({ owner: OWNER, repo: REPO, number: ISSUE, kick: "stuck" }),
+        })
+      );
+      expect(res.status).toBe(503);
+      expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual(beforeLatch);
+      expect(await store.skipLatches.get({ owner: OWNER, repo: REPO, issueNumber: ISSUE })).toEqual(beforeCells);
+      expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
+      expect(store.rows.some((entry) => entry.state === "queued")).toBe(false);
+      expect((await store.listKickLog(500)).some((entry) => entry.result === "ok")).toBe(false);
+    } finally {
+      store.sits.clear = originalClear;
+    }
   });
 });

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
-import { createBoardFetchHandler } from "../src/board.ts";
+import { buildBoardGroups, createBoardFetchHandler } from "../src/board.ts";
 import { repairBoardRoundCapSits } from "../src/board_round_cap.ts";
 import { FORGE_CAPABILITIES } from "../src/forge_capabilities.ts";
 import { TOO_MANY_FOLLOWUP_ROUNDS } from "../src/handover.ts";
@@ -646,7 +646,8 @@ describePg("GitHub Pi round-cap settlement and kick against real postgres (#1420
       { owner: OWNER, repo: REPO, issueNumber: ISSUE, generation: 0, skipReason: TOO_MANY_FOLLOWUP_ROUNDS },
     ]);
 
-    const restored = await repairBoardRoundCapSits(store, new Set());
+    const openCheck = async () => true;
+    const restored = await repairBoardRoundCapSits(store, new Set(), undefined, openCheck);
     expect(restored).toHaveLength(1);
     expect(restored[0]).toMatchObject({
       owner: OWNER,
@@ -660,7 +661,7 @@ describePg("GitHub Pi round-cap settlement and kick against real postgres (#1420
       number: ISSUE,
       reason: "implement-latch",
     });
-    expect(await repairBoardRoundCapSits(store, new Set())).toEqual([]);
+    expect(await repairBoardRoundCapSits(store, new Set(), undefined, openCheck)).toEqual([]);
   });
 
   test("a reset after the planning latch read rejects 409 stale-kick at the locked check (#1461)", async () => {
@@ -713,7 +714,7 @@ describePg("GitHub Pi round-cap settlement and kick against real postgres (#1420
       return listed;
     };
     try {
-      expect(await repairBoardRoundCapSits(store, new Set())).toEqual([]);
+      expect(await repairBoardRoundCapSits(store, new Set(), undefined, async () => true)).toEqual([]);
     } finally {
       store.listRoundCapLatchedIssues = original;
     }
@@ -730,7 +731,7 @@ describePg("GitHub Pi round-cap settlement and kick against real postgres (#1420
       return listed;
     };
     try {
-      expect(await repairBoardRoundCapSits(store, new Set())).toEqual([]);
+      expect(await repairBoardRoundCapSits(store, new Set(), undefined, async () => true)).toEqual([]);
     } finally {
       store.listRoundCapLatchedIssues = original;
     }
@@ -749,7 +750,7 @@ describePg("GitHub Pi round-cap settlement and kick against real postgres (#1420
       makeIssueJob({ delivery: "pg-repair-busy", mode: "follow-up", prNumber: PR, headSha: HEAD, issueNumber: ISSUE })
     );
     await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
-    expect(await repairBoardRoundCapSits(store, new Set())).toEqual([]);
+    expect(await repairBoardRoundCapSits(store, new Set(), undefined, async () => true)).toEqual([]);
     expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
 
     await sql.unsafe(
@@ -757,8 +758,154 @@ describePg("GitHub Pi round-cap settlement and kick against real postgres (#1420
     );
     await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
     await store.sits.markPullClosed?.(OWNER, REPO, ISSUE);
-    expect(await repairBoardRoundCapSits(store, new Set())).toEqual([]);
+    expect(await repairBoardRoundCapSits(store, new Set(), undefined, async () => true)).toEqual([]);
     expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
     await store.sits.clearPullClosed?.(OWNER, REPO, ISSUE);
+  });
+
+  test("closed issues create nothing and hide seeded sits; open issues restore once (#1465)", async () => {
+    const openIssueFor = async (_o: string, _r: string, number: number) =>
+      makeIssue({ number, state: "open", labels: [{ name: "jumi" }] });
+    const closedIssueFor = async (_o: string, _r: string, number: number) => makeIssue({ number, state: "closed" });
+
+    const base = githubApi({ comments: [], statuses: [] });
+    const closed = { ...base, getIssue: closedIssueFor };
+    const closedHandler = createBoardFetchHandler({
+      store,
+      forge: "github",
+      peerToken: "tok",
+      forgeApi: closed as never,
+      maxFollowupRounds: 3,
+      blockingQuestionAuthors: [],
+      getGrantNotice: () => undefined,
+      logger: () => {},
+    });
+    const read = () =>
+      closedHandler(new Request("https://board.test/api/board", { headers: { Authorization: "Bearer tok" } }));
+    await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
+    for (const marker of [false, true]) {
+      if (marker) await store.sits.markPullClosed?.(OWNER, REPO, PR);
+      expect((await read()).status).toBe(200);
+      expect((await read()).status).toBe(200);
+      expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+    }
+    await store.sits.remember(OWNER, REPO, ISSUE, "implement-latch");
+    const seeded = (await (await read()).json()) as {
+      needs_kick: Array<{ number: number }>;
+      sitting: Array<{ number: number }>;
+    };
+    expect([...seeded.needs_kick, ...seeded.sitting].some((item) => item.number === ISSUE)).toBe(false);
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
+    await store.sits.clear(OWNER, REPO, ISSUE);
+    await store.sits.clearPullClosed?.(OWNER, REPO, PR);
+
+    const openHandler = createBoardFetchHandler({
+      store,
+      forge: "github",
+      peerToken: "tok",
+      forgeApi: { ...base, getIssue: openIssueFor } as never,
+      maxFollowupRounds: 3,
+      blockingQuestionAuthors: [],
+      getGrantNotice: () => undefined,
+      logger: () => {},
+    });
+    for (let i = 0; i < 2; i++) {
+      const res = await openHandler(
+        new Request("https://board.test/api/board", { headers: { Authorization: "Bearer tok" } })
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { needs_kick: Array<{ number: number }> };
+      expect(body.needs_kick.some((item) => item.number === ISSUE)).toBe(true);
+    }
+    const sitRows = asRows<{ one: unknown }>(
+      await sql.unsafe(`SELECT 1 AS one FROM router_sits WHERE number = $1`, [ISSUE])
+    );
+    expect(sitRows).toHaveLength(1);
+  });
+
+  test("unacknowledged repair inserts omit the row and recover once (#1465)", async () => {
+    await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
+    const original = store.repairRoundCapSit.bind(store);
+    const opts = {
+      capIssueFor: async (_o: string, _r: string, number: number) => ({ number, state: "open" }),
+    };
+    store.repairRoundCapSit = async (input) => {
+      await original(input);
+      throw new Error("lost ack");
+    };
+    try {
+      const first = await buildBoardGroups(store, "gitea", null, opts);
+      expect(first.needs_kick.some((item) => item.number === ISSUE)).toBe(false);
+      expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
+    } finally {
+      store.repairRoundCapSit = original;
+    }
+    const second = await buildBoardGroups(store, "gitea", null, opts);
+    expect(second.needs_kick.filter((item) => item.number === ISSUE)).toHaveLength(1);
+    const sitRows = asRows<{ one: unknown }>(
+      await sql.unsafe(`SELECT 1 AS one FROM router_sits WHERE number = $1`, [ISSUE])
+    );
+    expect(sitRows).toHaveLength(1);
+  });
+
+  test("Gitea confirmation rechecks the live open issue without expected fields (#1465)", async () => {
+    await store.enqueueIssue(
+      makeIssueJob({ delivery: "pg-gitea-term", mode: "follow-up", prNumber: PR, headSha: HEAD, issueNumber: ISSUE })
+    );
+    const leased = await store.lease("worker-g", 60_000, new Date(), ["follow-up"]);
+    if (!leased) throw new Error("gitea terminal lease failed");
+    await store.saveResult(leased.id, "worker-g", { kind: "skip", reason: TOO_MANY_FOLLOWUP_ROUNDS });
+    await store.markPublished(leased.id, "worker-g", { state: "skipped", reason: TOO_MANY_FOLLOWUP_ROUNDS });
+    await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
+    await store.sits.remember(OWNER, REPO, ISSUE, "implement-latch");
+    await store.skipLatches.put(
+      { owner: OWNER, repo: REPO, issueNumber: ISSUE },
+      {
+        followup: { prNumber: PR, round: 3, lastHeadSha: HEAD },
+        reviewStuck: { fingerprints: [{ kind: "action", hash: "keep" }] },
+      }
+    );
+    let state: "open" | "closed" = "open";
+    const forge = {
+      getIssue: async (_o: string, _r: string, n: number) => makeIssue({ number: n, state, pull_request: null }),
+    };
+    const handler = createBoardFetchHandler({
+      store,
+      forge: "gitea",
+      peerToken: "tok",
+      forgeApi: forge as never,
+      getGrantNotice: () => undefined,
+      logger: () => {},
+    });
+    const kick = (body: Record<string, unknown>) =>
+      handler(
+        new Request("https://board.test/api/board/kick", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Forwarded-User": "operator" },
+          body: JSON.stringify(body),
+        })
+      );
+    const item = { owner: OWNER, repo: REPO, number: ISSUE, kick: "stuck" };
+    state = "closed";
+    const beforeLatch = await store.readIssueSkipLatch(OWNER, REPO, ISSUE);
+    const beforeCells = await store.skipLatches.get({ owner: OWNER, repo: REPO, issueNumber: ISSUE });
+    const refused = await kick(item);
+    expect(refused.status).toBe(409);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual(beforeLatch);
+    expect(await store.skipLatches.get({ owner: OWNER, repo: REPO, issueNumber: ISSUE })).toEqual(beforeCells);
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
+    expect(await countKind("follow-up")).toBe(1);
+    state = "open";
+    const ok = await kick(item);
+    expect(ok.status).toBe(200);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({
+      generation: beforeLatch.generation + 1,
+      skipReason: null,
+    });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+    expect(await countKind("follow-up")).toBe(2);
+    const cells = await store.skipLatches.get({ owner: OWNER, repo: REPO, issueNumber: ISSUE });
+    expect(cells.followup).toEqual({});
+    expect(cells.reviewStuck).toEqual({ fingerprints: [{ kind: "action", hash: "keep" }] });
   });
 });

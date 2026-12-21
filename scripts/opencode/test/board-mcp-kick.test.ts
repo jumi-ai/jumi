@@ -5,7 +5,14 @@ import { type BoardPullForge, createBoardFetchHandler } from "../src/board.ts";
 import { BOARD_MCP_KICK_ACTOR, BOARD_MCP_KICK_TOKEN_ENV } from "../src/board_mcp.ts";
 import { reviewJobKey } from "../src/review.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
-import { makeIssueJob, makeJob, makeLinkedIssue } from "./fixtures.ts";
+import { makeIssue, makeIssueJob, makeJob, makeLinkedIssue } from "./fixtures.ts";
+
+function openIssueForge() {
+  return {
+    getIssue: async (_owner: string, _repo: string, number: number) =>
+      makeIssue({ number, state: "open", labels: [{ name: "jumi" }] }),
+  } as never;
+}
 
 const READ_TOKEN = "mcp-read-token";
 const KICK_TOKEN = "mcp-kick-token";
@@ -457,6 +464,7 @@ describe("board MCP kick tool (#669)", () => {
     const httpTerminal = await seedStuck(httpStore);
     const httpHandler = createBoardFetchHandler({
       store: httpStore,
+      forgeApi: openIssueForge(),
       getGrantNotice: () => undefined,
       logger: () => {},
     });
@@ -469,7 +477,7 @@ describe("board MCP kick tool (#669)", () => {
     const mcpTerminal = await seedStuck(mcpStore);
     expect(mcpTerminal).toBe(httpTerminal);
     const logs: string[] = [];
-    const mcpHandler = makeHandler(mcpStore, logs);
+    const mcpHandler = makeHandler(mcpStore, logs, { forgeApi: openIssueForge() });
     const { result } = await mcpCall(mcpHandler, KICK_TOKEN, "kick", { ...item });
     expect(isErrorResult(result)).toBe(false);
     const mcpBody = JSON.parse(mcpText(result)) as Record<string, unknown>;

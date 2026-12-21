@@ -678,6 +678,7 @@ export async function buildBoardGroups(
   const closedKeys = new Set(
     closedPulls.map((pull) => `${pull.owner.toLowerCase()}/${pull.repo.toLowerCase()}#${pull.number}`)
   );
+  const capIssues = roundCap.createBoardCapIssueSession(opts, forge);
   // A closed pull never shows as in progress: the close webhook cancels its
   // review rows, and this read-time filter is the backstop for a missed
   // webhook (e.g. a ci-wait-pending row parked until its 24h fallback).
@@ -832,13 +833,25 @@ export async function buildBoardGroups(
     // Best-effort: a strict-slot read never fails the board.
   }
   const sitting: BoardItem[] = [];
-  // Repair missing round-cap sits; failures retry on the next read.
-  sits.push(...(await roundCap.repairBoardRoundCapSits(store, inflightKeys, closedKeys)));
   // Resolve stuck reasons up front so an implement-latch sit on a
   // conflict-capped latch names conflict resolution in its kick effect.
-  const stuckReasons = new Map<string, { skipReason: string | null; generation?: number }>();
+  const stuckReasons = new Map<string, roundCap.BoardSkipLatch>();
   await Promise.all(
     sits.map(async (sit) => {
+      stuckReasons.set(
+        `${sit.owner.toLowerCase()}/${sit.repo.toLowerCase()}#${sit.number}`,
+        await roundCap.stuckLatchForSit(store, sit)
+      );
+    })
+  );
+  // Start display issue checks and missing-sit repair on one bounded session:
+  // a slow candidate never serializes an unrelated healthy row behind it.
+  const displayIssueChecks = roundCap.prefetchCapSitIssues(sits, stuckReasons, inflightKeys, capIssues);
+  const restored = await roundCap.repairBoardRoundCapSits(store, inflightKeys, closedKeys, capIssues);
+  await displayIssueChecks;
+  sits.push(...restored);
+  await Promise.all(
+    restored.map(async (sit) => {
       stuckReasons.set(
         `${sit.owner.toLowerCase()}/${sit.repo.toLowerCase()}#${sit.number}`,
         await roundCap.stuckLatchForSit(store, sit)
@@ -858,11 +871,14 @@ export async function buildBoardGroups(
     if (await shouldSuppressBoardSit(sitCtx, sit, key)) continue;
     if (await isBoardCandidateClosed(store.sits, closedKeys, sit.owner, sit.repo, sit.number, key)) continue;
     const detail = sit.reason === "waiting-maintainer" ? maintainerByKey.get(key) : undefined;
-    const stuckLatch = stuckReasons.get(key) ?? { skipReason: null };
+    const stuckLatch = stuckReasons.get(key) ?? { skipReason: null, readable: false };
+    const capRead = await roundCap.verifyCapSitForRead(sit, stuckLatch, capIssues);
+    if (capRead.omit) continue;
     const { feedbackCeiling, roundCapEffect } = await roundCap.resolveRoundCapSitDisplay(
       opts,
       sit,
-      stuckLatch.skipReason
+      stuckLatch.skipReason,
+      capRead.issue
     );
     const { item, kickable } = sitItem(
       sit,
@@ -2484,8 +2500,13 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
     deps.maxFollowupRounds,
     deps.blockingQuestionAuthors
   ); // handler-lived TTL cache, shared across polls
+  const capIssueFor = roundCap.capIssueRawLookup(deps.forgeApi);
   return async function fetch(request: Request): Promise<Response> {
-    const boardOpts: BuildBoardGroupsOpts = { feedbackCeilingFor, roundCapEffectFor };
+    const boardOpts: BuildBoardGroupsOpts = {
+      feedbackCeilingFor,
+      roundCapEffectFor,
+      ...(capIssueFor ? { capIssueFor } : {}),
+    };
     const url = new URL(request.url);
     if (url.pathname === "/healthz") return json(200, { ok: true });
     const pathname = normalizePathname(url.pathname);
@@ -2514,6 +2535,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
         canKick,
         feedbackCeilingFor,
         roundCapEffectFor,
+        ...(capIssueFor ? { capIssueFor } : {}),
         ...(deps.githubAppWarnings !== undefined ? { githubAppWarnings: [...deps.githubAppWarnings] } : {}),
         runKick: async (body: unknown, idempotencyKey: string) => {
           // Inner kick logs echo the refusal `why`, which can carry a

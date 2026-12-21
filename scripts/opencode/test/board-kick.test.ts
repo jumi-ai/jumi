@@ -2,7 +2,14 @@ import { describe, expect, test } from "bun:test";
 import { createBoardFetchHandler } from "../src/board.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { QueueUnavailableError } from "../src/sql_client.ts";
-import { makeIssueJob, makeJob } from "./fixtures.ts";
+import { makeIssue, makeIssueJob, makeJob } from "./fixtures.ts";
+
+function openIssueForge() {
+  return {
+    getIssue: async (_owner: string, _repo: string, number: number) =>
+      makeIssue({ number, state: "open", labels: [{ name: "jumi" }] }),
+  } as never;
+}
 
 const EDGE_HEADERS = { "X-Forwarded-User": "operator" };
 
@@ -835,7 +842,12 @@ describe("board stuck-latch kick contract (#208)", () => {
   test("board kick names the queued kind and honors an unmergeable pull", async () => {
     const store = new MemoryReviewJobStore();
     const terminalId = await seedStuck(store);
-    const handler = createBoardFetchHandler({ store, getGrantNotice: () => undefined, logger: () => {} });
+    const handler = createBoardFetchHandler({
+      store,
+      forgeApi: openIssueForge(),
+      getGrantNotice: () => undefined,
+      logger: () => {},
+    });
 
     const ok = await handler(
       kickRequest({
@@ -860,6 +872,7 @@ describe("board stuck-latch kick contract (#208)", () => {
     const followTerminal = await seedStuck(followStore);
     const followHandler = createBoardFetchHandler({
       store: followStore,
+      forgeApi: openIssueForge(),
       getGrantNotice: () => undefined,
       logger: () => {},
     });
@@ -876,7 +889,12 @@ describe("board stuck-latch kick contract (#208)", () => {
   test("owner-only payload never confirms implement-latch; stuck kick id does", async () => {
     const store = new MemoryReviewJobStore();
     const terminalId = await seedStuck(store);
-    const handler = createBoardFetchHandler({ store, getGrantNotice: () => undefined, logger: () => {} });
+    const handler = createBoardFetchHandler({
+      store,
+      forgeApi: openIssueForge(),
+      getGrantNotice: () => undefined,
+      logger: () => {},
+    });
 
     const sitClear = await handler(kickRequest({ owner: "kirmanak", repo: "demo", number: 12 }));
     expect(sitClear.status).toBe(400);
