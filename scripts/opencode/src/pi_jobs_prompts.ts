@@ -5,6 +5,19 @@ import { buildPiWorkerTaskBlock } from "./pi_task_brief.ts";
 import type { Pull } from "./ports.ts";
 import { REVIEW_RUBRIC } from "./prompt.ts";
 
+/**
+ * Pi-only grounding addition (jumi#1470): a live Pi reviewer explains the
+ * basis of each bug/risk and does not object to explicitly requested
+ * wording on preference alone. Deliberately outside the shared
+ * `REVIEW_RUBRIC`, so legacy prompts and the comparison eval keep the
+ * ordinary rubric; it rides every live Pi review prompt (first and
+ * re-review, both forges) alongside that rubric.
+ */
+const PI_REVIEW_GROUNDING_GUIDANCE = `Ground each 🔴 bug or 🟡 risk in the finding itself: name what the change violates or puts at risk — the applicable requirement, invariant, required test, or repository review rule — or describe a concrete adverse outcome reachable through an actual caller. Keep the real-trigger rule above: name the source in this deployment that produces the failing input or state and why it can occur, in the existing finding format and typed proof fields.
+Do not raise an objection based solely on a preference, or on ambiguity in wording or behavior, when the change implements that wording or behavior as explicitly requested in the available task context (PR title, PR body, or supplied working-issue scope). Assess other uses of the same change independently, including correctness, security, rollout, and data-loss risks through other callers, and follow each applicable repository review rule at its stated evidence threshold, including an upstream-cited security-boundary doubt on a covered dependency update.
+Check each supplied, PR-verifiable acceptance item against the whole PR: a demonstrably missing required test still warrants an ordinary 🟡 quoting that item and explaining the omission, subject to the existing explicit-deferral and maintainer-only exceptions. When progress needs a genuine maintainer decision, present the options through the existing question tool with needs_maintainer: true.
+Apply this with whatever context is available. Missing PR body, unavailable working-issue scope, or absent base rules create no new error, retry, or inferred requirement; independently reachable defects can still qualify.`;
+
 export function piReviewPrompt(
   pr: Pull,
   headSha: string,
@@ -20,7 +33,8 @@ export function piReviewPrompt(
     (noCiNote ? `${noCiNote}\n` : "") +
     `Record one finding per issue through jumi_add_finding (path must be a changed file, line in the diff hunks) ` +
     `and exactly one verdict through jumi_set_verdict. Do not write files to record the verdict.\n` +
-    `<review-rubric>\n${REVIEW_RUBRIC}\n</review-rubric>`
+    `<review-rubric>\n${REVIEW_RUBRIC}\n</review-rubric>\n` +
+    `<pi-review-grounding>\n${PI_REVIEW_GROUNDING_GUIDANCE}\n</pi-review-grounding>`
   );
 }
 
