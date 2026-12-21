@@ -27,8 +27,6 @@ export interface PiClaudeParsedStream {
   refusal?: ClaudeRefusal;
   /** A non-refusal error result on an otherwise zero exit still never succeeds. */
   errorResult: boolean;
-  /** True when the requested model was an alias, so the Opus usage check was skipped. */
-  aliasSkipped: boolean;
 }
 
 function nonNegative(value: unknown): number | undefined {
@@ -126,6 +124,5 @@ export function parsePiClaudeHelperStream(stdout: string, requestedModel: string
     ...(usage ? { usage } : {}),
     ...(refusalCheck.refusal ? { refusal: refusalCheck.refusal } : {}),
     errorResult: inspection.errorResult,
-    aliasSkipped: refusalCheck.aliasSkipped,
   };
 }

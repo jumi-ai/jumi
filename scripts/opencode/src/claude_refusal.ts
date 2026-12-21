@@ -206,6 +206,13 @@ function isFullOpusModelId(model: string | null | undefined): boolean {
   return typeof model === "string" && parseOpusTokens(model) !== undefined;
 }
 
+const MODEL_ALIAS_RE = /^[a-z][a-z0-9]*$/i;
+
+/** True for a model alias (for example `opus`, `sonnet`), never a full id like `claude-sonnet-5`. */
+function isModelAlias(model: string | null | undefined): boolean {
+  return typeof model === "string" && MODEL_ALIAS_RE.test(model.trim().replace(/\[[^\]]+\]$/, ""));
+}
+
 /** Normalized Opus version (`major.minor`), or undefined for aliases/non-Opus ids. */
 function claudeOpusVersion(model: string | null | undefined): string | undefined {
   if (typeof model !== "string") return undefined;
@@ -235,7 +242,8 @@ export interface ClaudeRefusalCheck {
  * Decide whether one finished Claude run is refused. A structured stream
  * refusal wins as the reason; otherwise a full requested Opus id whose usage
  * names a different Opus version is refused (Sonnet/Haiku auxiliary entries
- * are recorded, never failure). An alias requested model skips the model check.
+ * are recorded, never failure). An alias requested model skips the model check
+ * and reports `aliasSkipped`; a full non-Opus id has no Opus version to check.
  */
 export function checkClaudeRefusal(input: {
   requestedModel: string;
@@ -253,11 +261,12 @@ export function checkClaudeRefusal(input: {
   const fullOpus = isFullOpusModelId(requested);
   const mismatchModels = fullOpus ? differentOpusModels(requested, observedModels) : [];
   const structuredRefusal = input.inspection.refused === true;
+  const aliasSkipped = isModelAlias(requested);
   if (!structuredRefusal && mismatchModels.length === 0) {
-    return { aliasSkipped: !fullOpus };
+    return { aliasSkipped };
   }
   return {
-    aliasSkipped: !fullOpus,
+    aliasSkipped,
     refusal: {
       reason: structuredRefusal ? "refusal" : "model-mismatch",
       ...(input.inspection.category ? { category: input.inspection.category } : {}),

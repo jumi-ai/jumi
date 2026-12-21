@@ -28,7 +28,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
 import { createAgentSession, ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
-import { judgeSwitchModelsOff, probeRefusalSseText } from "./claude_switch_probe.ts";
+import {
+  judgeSwitchModelsOff,
+  judgeSwitchModelsOffReported,
+  probeRefusalSseText,
+  SWITCH_PROBE_SETTINGS_REQUEST,
+  switchSettingsQueryArgv,
+} from "./claude_switch_probe.ts";
 import {
   buildPiClaudeArgv,
   buildPiClaudeEnv,
@@ -125,10 +131,15 @@ interface HelperRun {
   timedOut: boolean;
 }
 
-async function runHelper(argv: readonly string[], env: Record<string, string>, cwd: string): Promise<HelperRun> {
+async function runHelper(
+  argv: readonly string[],
+  env: Record<string, string>,
+  cwd: string,
+  stdinText?: string
+): Promise<HelperRun> {
   const proc = Bun.spawn([...argv], {
     cwd,
-    stdin: new Response(`Reply with exactly ${PROBE_MARKER} and nothing else.`),
+    stdin: new Response(stdinText ?? `Reply with exactly ${PROBE_MARKER} and nothing else.`),
     stdout: "pipe",
     stderr: "pipe",
     env,
@@ -379,6 +390,13 @@ async function main(): Promise<number> {
         ANTHROPIC_BASE_URL: `http://127.0.0.1:${refusalServer.port}`,
         ANTHROPIC_API_KEY: PROBE_KEY,
       };
+      const settingsRun = await runHelper(
+        switchSettingsQueryArgv(argv),
+        refusalEnv,
+        workdir,
+        SWITCH_PROBE_SETTINGS_REQUEST
+      );
+      results.push(judgeSwitchModelsOffReported(settingsRun));
       const refusalRun = await runHelper(argv, refusalEnv, workdir);
       results.push(judgeSwitchModelsOff(refusalRun, refusalModels, PI_CLAUDE_MODEL));
     } finally {

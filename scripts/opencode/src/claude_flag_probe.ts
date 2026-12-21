@@ -66,7 +66,13 @@ import {
   inspectClaudeReviewSandboxHookFailure,
   stripAnsi,
 } from "./claude.ts";
-import { judgeSwitchModelsOff, probeRefusalSseText } from "./claude_switch_probe.ts";
+import {
+  judgeSwitchModelsOff,
+  judgeSwitchModelsOffReported,
+  probeRefusalSseText,
+  SWITCH_PROBE_SETTINGS_REQUEST,
+  switchSettingsQueryArgv,
+} from "./claude_switch_probe.ts";
 import { claudeTracingEnv } from "./claude_tracing.ts";
 import { ClaudeStreamParser } from "./claude_usage.ts";
 import { CLAUDE_EFFORT_LEVELS } from "./runners.ts";
@@ -605,11 +611,11 @@ async function runClaudeArgv(
   home: string,
   workdir: string,
   extraEnv: Record<string, string> = {},
-  opts: { toolSearch?: "off" | "on" } = {}
+  opts: { toolSearch?: "off" | "on"; stdinText?: string } = {}
 ) {
   const proc = Bun.spawn([...argv], {
     cwd: workdir,
-    stdin: new Response(`Reply with exactly ${PROBE_MARKER} and nothing else.`),
+    stdin: new Response(opts.stdinText ?? `Reply with exactly ${PROBE_MARKER} and nothing else.`),
     stdout: "pipe",
     stderr: "pipe",
     env: {
@@ -975,13 +981,31 @@ async function main(): Promise<number> {
     }
 
     // Hostile checkout + HOME settings set switchModelsOnFlag true above; the
-    // production --settings value must still end a flagged response as an
-    // error with no fallback model request.
+    // production --settings value must still win. Ask the CLI itself for the
+    // effective settings, then confirm a flagged response ends as an error.
+    const settingsRun = await runClaudeArgv(
+      switchSettingsQueryArgv(argv),
+      origin,
+      home,
+      workdir,
+      {},
+      {
+        stdinText: SWITCH_PROBE_SETTINGS_REQUEST,
+      }
+    );
+    results.push(judgeSwitchModelsOffReported(settingsRun, "hostile checkout + HOME settings switchModelsOnFlag=true"));
     state.refusal = true;
     state.requestModels = [];
     const refusalRun = await runClaudeArgv(argv, origin, home, workdir);
     state.refusal = false;
-    results.push(judgeSwitchModelsOff(refusalRun, state.requestModels, PROBE_MODEL));
+    results.push(
+      judgeSwitchModelsOff(
+        refusalRun,
+        state.requestModels,
+        PROBE_MODEL,
+        "hostile checkout + HOME settings switchModelsOnFlag=true"
+      )
+    );
 
     // Review case: the head must not configure its reviewer. The review
     // checkout carries a head marker, a head skill, and a head Stop hook;

@@ -7,7 +7,12 @@ import {
   createClaudeStreamInspection,
   inspectClaudeStreamEvent,
 } from "../src/claude_refusal.ts";
-import { judgeSwitchModelsOff } from "../src/claude_switch_probe.ts";
+import {
+  judgeSwitchModelsOff,
+  judgeSwitchModelsOffReported,
+  parseSwitchSettingsReport,
+  switchSettingsQueryArgv,
+} from "../src/claude_switch_probe.ts";
 import { makeIssueApi, makeReviewApi } from "../src/forge_fake.ts";
 import { implementIssue } from "../src/implement.ts";
 import {
@@ -566,6 +571,17 @@ describe("legacy Claude safety-flag refusal", () => {
     ).toBe(true);
   });
 
+  test("full non-Opus model id is not logged as an alias skip", async () => {
+    const sonnetChain: NamedRunner[] = [{ name: "claude-a", type: "claude", model: "claude-sonnet-5", effort: "high" }];
+    const outcome = await runLegacyReview({
+      first: successReviewBranch(["claude-sonnet-5"]),
+      chain: sonnetChain,
+    });
+    expect(outcome.error).toBeUndefined();
+    expect(outcome.result?.status).toBe("posted");
+    expect(outcome.logs.some((line) => line.includes("skipped") && line.includes("alias"))).toBe(false);
+  });
+
   test("worker job never pushes or opens a pull request on refusal", async () => {
     await withCountedClaude(refusalBranch(1, false), async ({ home, workdir }) => {
       const api = makeIssueApi({
@@ -604,6 +620,13 @@ describe("legacy Claude safety-flag refusal", () => {
 });
 
 describe("Claude refusal stream classification", () => {
+  test("aliasSkipped is true only for alias-shaped requested models, not full non-Opus ids", () => {
+    const inspection = createClaudeStreamInspection();
+    expect(checkClaudeRefusal({ requestedModel: "opus", inspection }).aliasSkipped).toBe(true);
+    expect(checkClaudeRefusal({ requestedModel: "claude-sonnet-5", inspection }).aliasSkipped).toBe(false);
+    expect(checkClaudeRefusal({ requestedModel: "claude-opus-5-5", inspection }).aliasSkipped).toBe(false);
+  });
+
   test("bare error results set errorResult without being classified as safety refusals", () => {
     const state = createClaudeStreamInspection();
     inspectClaudeStreamEvent(
@@ -641,6 +664,18 @@ describe("Claude refusal stream classification", () => {
 describe("switchModelsOnFlag probe judge", () => {
   const run = (code: number, stdout: string) => ({ code, stdout, stderr: "", timedOut: false });
   const refusalOutput = `${JSON.stringify({ type: "system", subtype: "model_refusal_no_fallback", api_refusal_category: "cyber" })}\n${JSON.stringify({ type: "result", is_error: true, stop_reason: "refusal" })}\n`;
+  const settingsOutput = (effective: unknown, sources: unknown[]) =>
+    `${JSON.stringify({
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: "jumi-switch-models-probe",
+        response: { effective: { switchModelsOnFlag: effective }, sources },
+      },
+    })}\n`;
+  const hostile = { source: "projectSettings", settings: { switchModelsOnFlag: true } };
+  const flagOff = { source: "flagSettings", settings: { switchModelsOnFlag: false } };
+  const policyOff = { source: "policySettings", settings: { switchModelsOnFlag: false } };
 
   test("passes only when the flagged response ends as an error with no fallback model request", () => {
     expect(judgeSwitchModelsOff(run(1, refusalOutput), ["m", "m"], "m").ok).toBe(true);
@@ -651,6 +686,31 @@ describe("switchModelsOnFlag probe judge", () => {
     );
     expect(judgeSwitchModelsOff(run(0, ""), ["m"], "m").ok).toBe(false);
     expect(judgeSwitchModelsOff(run(1, refusalOutput), [], "m").ok).toBe(false);
+  });
+
+  test("passes only when the CLI reports command-line false over the hostile true source", () => {
+    expect(judgeSwitchModelsOffReported(run(0, settingsOutput(false, [hostile, flagOff]))).ok).toBe(true);
+    expect(judgeSwitchModelsOffReported(run(0, settingsOutput(false, [hostile, flagOff, policyOff]))).ok).toBe(true);
+    expect(judgeSwitchModelsOffReported(run(0, settingsOutput(true, [hostile, flagOff]))).ok).toBe(false);
+    expect(judgeSwitchModelsOffReported(run(0, settingsOutput(false, [hostile, policyOff]))).ok).toBe(false);
+    expect(judgeSwitchModelsOffReported(run(0, settingsOutput(false, [flagOff]))).ok).toBe(false);
+    expect(judgeSwitchModelsOffReported(run(1, settingsOutput(false, [hostile, flagOff]))).ok).toBe(false);
+    expect(judgeSwitchModelsOffReported(run(0, "")).ok).toBe(false);
+  });
+
+  test("settings query argv adds stream-json input and parses the CLI control response", () => {
+    expect(switchSettingsQueryArgv(["claude", "-p", "--model", "opus"])).toEqual([
+      "claude",
+      "-p",
+      "--input-format",
+      "stream-json",
+      "--model",
+      "opus",
+    ]);
+    expect(parseSwitchSettingsReport(settingsOutput(false, [hostile, flagOff]))).toEqual({
+      effective: { switchModelsOnFlag: false },
+      sources: [hostile, flagOff],
+    });
   });
 });
 
