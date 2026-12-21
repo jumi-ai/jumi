@@ -3,10 +3,12 @@
  * the file-size ratchet).
  */
 
+import { thinkingOffReasons } from "./claude_thinking.ts";
 import {
+  isPiClaudeModel,
   PI_CLAUDE_EFFORT,
   PI_CLAUDE_ENDPOINT,
-  PI_CLAUDE_MODEL,
+  PI_CLAUDE_MODELS,
   PI_CLAUDE_PAYER,
   PI_CLAUDE_POOL,
   PI_CLAUDE_PROVIDER,
@@ -17,14 +19,15 @@ import { PiRouteDeniedError, selectPiRoute } from "./pi_profiles.ts";
 
 /**
  * Select the Claude route: shared allowlist + scope checks, then exact-shape
- * enforcement. Only `claude-code` / `claude-opus-5-5` at effort `high` on the
- * subscription payer/pool passes; anything else (wrong model, lowered
- * effort, API key billing, Go payer/pool) is denied without substitution or
- * metered fallback. The deployment catalog may list scopes `["public"]`
- * (default) or `["public", "private"]` under the private-scope rule; a
- * `private` request needs the opt-in, otherwise it is refused before any
- * helper spawn. `scope` is required so a caller cannot drift private data
- * into this route by omission.
+ * enforcement. Only `claude-code` with a full `claude-opus-5-5` or
+ * `claude-opus-5-6` model at effort `high` on the subscription payer/pool
+ * passes; anything else (alias, other model, lowered effort, API key billing,
+ * Go payer/pool) is denied without substitution or metered fallback. The
+ * deployment catalog may list scopes `["public"]` (default) or
+ * `["public", "private"]` under the private-scope rule; a `private` request
+ * needs the opt-in, otherwise it is refused before any helper spawn. `scope`
+ * is required so a caller cannot drift private data into this route by
+ * omission.
  */
 export function selectPiClaudeRoute(
   name: string,
@@ -39,8 +42,11 @@ export function selectPiClaudeRoute(
       `Claude transport needs provider ${PI_CLAUDE_PROVIDER}, got ${route.provider}`
     );
   }
-  if (route.model !== PI_CLAUDE_MODEL) {
-    throw new PiRouteDeniedError(route.name, `Claude transport serves only ${PI_CLAUDE_MODEL}, got ${route.model}`);
+  if (!isPiClaudeModel(route.model)) {
+    throw new PiRouteDeniedError(
+      route.name,
+      `Claude transport serves only ${PI_CLAUDE_MODELS.join(" or ")}, got ${route.model}`
+    );
   }
   if ((route.effort ?? "").toLowerCase() !== PI_CLAUDE_EFFORT) {
     throw new PiRouteDeniedError(
@@ -81,24 +87,42 @@ function effortOf(value: unknown): string | undefined {
   return undefined;
 }
 
+function rejectThinkingOff(source: Record<string, unknown>, label: string): void {
+  const reasons = thinkingOffReasons(source);
+  if (reasons.length > 0) {
+    throw new PiRouteDeniedError(
+      PI_CLAUDE_ROUTE_NAME,
+      `Claude transport never sends a thinking-off request (${label}: ${reasons.join(", ")})`
+    );
+  }
+}
+
+function assertModelId(id: unknown, expectedModel: string | undefined): void {
+  const allowed = expectedModel ?? PI_CLAUDE_MODELS.join(" or ");
+  const matches = expectedModel !== undefined ? id === expectedModel : isPiClaudeModel(id);
+  if (!matches) {
+    throw new PiRouteDeniedError(
+      PI_CLAUDE_ROUTE_NAME,
+      `Claude transport serves only ${allowed}, got ${typeof id === "string" ? id : "(unknown)"}`
+    );
+  }
+}
+
 /**
  * Fail closed when a single outbound request drifts off the Claude contract.
- * Checks the model identity plus every effort-shaped field Pi may carry; a
- * present value other than `high` throws, and a missing value is filled with
- * `high` so the wire never silently lowers effort.
+ * Checks the model identity (the route's exact model when supplied),
+ * every effort-shaped field, and any thinking-off setting; a present effort
+ * other than `high` throws, and a missing value is filled with `high` so the
+ * wire never silently lowers effort or turns thinking off.
  */
 export function assertPiClaudeRequest(
   model: unknown,
   options: Record<string, unknown> | undefined,
-  payload?: Record<string, unknown> | undefined
+  payload?: Record<string, unknown> | undefined,
+  expectedModel?: string
 ): void {
   const id = (model as { id?: unknown } | null | undefined)?.id;
-  if (id !== PI_CLAUDE_MODEL) {
-    throw new PiRouteDeniedError(
-      PI_CLAUDE_ROUTE_NAME,
-      `Claude transport serves only ${PI_CLAUDE_MODEL}, got ${typeof id === "string" ? id : "(unknown)"}`
-    );
-  }
+  assertModelId(id, expectedModel);
   const opts = options ?? {};
   for (const key of ["reasoningEffort", "reasoning", "thinkingLevel", "effort"] as const) {
     const effort = effortOf((opts as Record<string, unknown>)[key]);
@@ -109,13 +133,23 @@ export function assertPiClaudeRequest(
       );
     }
   }
+  rejectThinkingOff(opts, "options");
   if (payload !== undefined) {
     const payloadModel = (payload as Record<string, unknown>)["model"];
-    if (typeof payloadModel === "string" && payloadModel !== PI_CLAUDE_MODEL) {
-      throw new PiRouteDeniedError(
-        PI_CLAUDE_ROUTE_NAME,
-        `Claude payload model must be ${PI_CLAUDE_MODEL}, got ${payloadModel}`
-      );
+    if (typeof payloadModel === "string") {
+      if (expectedModel !== undefined) {
+        if (payloadModel !== expectedModel) {
+          throw new PiRouteDeniedError(
+            PI_CLAUDE_ROUTE_NAME,
+            `Claude payload model must be ${expectedModel}, got ${payloadModel}`
+          );
+        }
+      } else if (!isPiClaudeModel(payloadModel)) {
+        throw new PiRouteDeniedError(
+          PI_CLAUDE_ROUTE_NAME,
+          `Claude payload model must be ${PI_CLAUDE_MODELS.join(" or ")}, got ${payloadModel}`
+        );
+      }
     }
     const reasoning = (payload as Record<string, unknown>)["reasoning"];
     if (reasoning !== undefined && reasoning !== null && typeof reasoning === "object") {
@@ -127,6 +161,7 @@ export function assertPiClaudeRequest(
         );
       }
     }
+    rejectThinkingOff(payload as Record<string, unknown>, "payload");
   }
 }
 
@@ -134,11 +169,11 @@ type PiClaudeStreamFn = (model: unknown, context: unknown, options?: Record<stri
 
 /**
  * Wrap a provider API surface so every request carries the Claude contract:
- * the exact model plus explicit effort `high`. A drift throws
- * `PiRouteDeniedError` before any helper spawn; nothing is silently
- * lowered, aliased, or switched to API-credit billing.
+ * the exact model plus explicit effort `high` and no thinking-off setting. A
+ * drift throws `PiRouteDeniedError` before any helper spawn; nothing is
+ * silently lowered, aliased, or switched to API-credit billing.
  */
-export function withPiClaudeTransport<TStreams>(streams: TStreams): TStreams {
+export function withPiClaudeTransport<TStreams>(streams: TStreams, expectedModel?: string): TStreams {
   const source = streams as {
     stream?: PiClaudeStreamFn;
     streamSimple?: PiClaudeStreamFn;
@@ -146,7 +181,7 @@ export function withPiClaudeTransport<TStreams>(streams: TStreams): TStreams {
   const wrap = (fn: PiClaudeStreamFn | undefined): PiClaudeStreamFn | undefined =>
     fn
       ? async (model: unknown, context: unknown, options?: Record<string, unknown>) => {
-          assertPiClaudeRequest(model, options);
+          assertPiClaudeRequest(model, options, undefined, expectedModel);
           const current: Record<string, unknown> = { ...(options ?? {}) };
           if (effortOf(current["reasoningEffort"]) === undefined) current["reasoningEffort"] = PI_CLAUDE_EFFORT;
           if (effortOf(current["reasoning"]) === undefined) current["reasoning"] = PI_CLAUDE_EFFORT;
@@ -155,7 +190,7 @@ export function withPiClaudeTransport<TStreams>(streams: TStreams): TStreams {
             | ((params: Record<string, unknown>, model: unknown) => unknown)
             | undefined;
           current["onPayload"] = (params: Record<string, unknown>, payloadModel: unknown) => {
-            assertPiClaudeRequest(payloadModel ?? model, current, params);
+            assertPiClaudeRequest(payloadModel ?? model, current, params, expectedModel);
             if (prevOnPayload) return prevOnPayload(params, payloadModel);
             return undefined;
           };

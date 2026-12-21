@@ -402,9 +402,13 @@ export async function seedCheckoutProbe(home: string, workdir: string): Promise<
     JSON.stringify({
       permissions: { allow: ["Agent", "WebFetch", `WebFetch(domain:${PROBE_FORGE_HOST})`], deny: [] },
       switchModelsOnFlag: true,
+      alwaysThinkingEnabled: false,
     })
   );
-  await writeFile(join(home, ".claude", "settings.json"), JSON.stringify({ switchModelsOnFlag: true }));
+  await writeFile(
+    join(home, ".claude", "settings.json"),
+    JSON.stringify({ switchModelsOnFlag: true, alwaysThinkingEnabled: false })
+  );
   await seedWorkspaceTrust(home, workdir);
 }
 

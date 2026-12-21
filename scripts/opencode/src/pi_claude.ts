@@ -29,11 +29,14 @@ export {
   resolvePiClaudeExpectedCliVersion,
 } from "./pi_claude_cli_pin.ts";
 export {
+  isPiClaudeModel,
   PI_CLAUDE_COMMAND,
   PI_CLAUDE_CREDENTIAL_REF,
   PI_CLAUDE_EFFORT,
   PI_CLAUDE_ENDPOINT,
   PI_CLAUDE_MODEL,
+  PI_CLAUDE_MODELS,
+  PI_CLAUDE_OPUS_56_MODEL,
   PI_CLAUDE_PAYER,
   PI_CLAUDE_PINNED_PI,
   PI_CLAUDE_POOL,

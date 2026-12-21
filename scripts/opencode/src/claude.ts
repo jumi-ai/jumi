@@ -79,6 +79,8 @@ export const CLAUDE_OUTPUT_FORMAT = "stream-json";
 export const CLAUDE_ENABLE_TOOL_SEARCH = "false";
 
 const CLAUDE_STDERR_MAX_BYTES = 64_000;
+/** A thinking-off env knob: Opus 5.6 errors on a thinking-off request, so no child inherits it. */
+const CLAUDE_THINKING_OFF_ENV = "MAX_THINKING_TOKENS";
 const SCRUB_ENV_PREFIXES = ["GITEA_", "GITHUB_APP_"] as const;
 const SCRUB_ENV_KEYS = new Set([
   "GITHUB_WEBHOOK_SECRET",
@@ -353,6 +355,7 @@ export function buildClaudeEnv(opts: EngineRunOptions, tempRoot: string, proxyUr
     // credential (Claude Code's precedence would silently rebill the run).
     const env = { ...process.env, TMPDIR: scratchDir, ...tracing } as Record<string, string>;
     delete env.XDG_CONFIG_HOME;
+    delete env[CLAUDE_THINKING_OFF_ENV];
     applyClaudeCredentialRule(env, opts, apiKeyMode, keyVarNames);
     // Tool search stays off even when the parent set it otherwise: WebFetch
     // (and the searxng tool when configured) must load upfront.
@@ -385,6 +388,7 @@ export function buildClaudeEnv(opts: EngineRunOptions, tempRoot: string, proxyUr
       // variable; a subscription child must not see either), and neither
       // does the operator's key variable under its own name.
       if (key === ANTHROPIC_API_KEY_ENV || key === ANTHROPIC_AUTH_TOKEN_ENV) continue;
+      if (key === CLAUDE_THINKING_OFF_ENV) continue;
       if (keyVarNames.has(key)) continue;
       env[key] = value;
     }
@@ -435,7 +439,8 @@ export function claudeArgv(
     "--setting-sources",
     isReview ? CLAUDE_REVIEW_SETTING_SOURCES : CLAUDE_SETTING_SOURCES,
     // Command-line settings outrank HOME and checkout `.claude/settings.json`:
-    // a safety-flagged request must end as an error, never switch models.
+    // a safety-flagged request must end as an error, never switch models,
+    // and thinking stays on for an Opus 5.6 route.
     "--settings",
     CLAUDE_SWITCH_MODELS_OFF_SETTINGS_JSON,
     "--permission-mode",

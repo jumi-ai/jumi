@@ -11,8 +11,16 @@ import type { PiDataScope, PiProfileDefinition } from "./pi_profiles.ts";
 
 /** Pi route name. Allowlist it to opt in; unset means off. */
 export const PI_CLAUDE_ROUTE_NAME = "pi-claude-opus-subscription" as const;
-/** Subscription model operators check. */
+/** Default subscription model and the helper's default with no input. */
 export const PI_CLAUDE_MODEL = "claude-opus-5-5" as const;
+/** Second full Opus model ID admitted on the Claude subscription route. */
+export const PI_CLAUDE_OPUS_56_MODEL = "claude-opus-5-6" as const;
+/** Full model IDs the Claude subscription route admits; aliases are rejected. */
+export const PI_CLAUDE_MODELS = [PI_CLAUDE_MODEL, PI_CLAUDE_OPUS_56_MODEL] as const;
+type PiClaudeModel = (typeof PI_CLAUDE_MODELS)[number];
+export function isPiClaudeModel(value: unknown): value is PiClaudeModel {
+  return typeof value === "string" && (PI_CLAUDE_MODELS as readonly string[]).includes(value);
+}
 /** Pi provider id for the Claude Code subscription extension shape. */
 export const PI_CLAUDE_PROVIDER = "claude-code" as const;
 /** Local helper endpoint: inference is a `claude -p` spawn, not HTTPS. */

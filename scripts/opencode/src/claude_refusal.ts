@@ -15,18 +15,25 @@
  *
  * Upstream docs: https://code.claude.com/docs/en/settings-reference#switchmodelsonflag
  * and https://code.claude.com/docs/en/model-config#automatic-model-fallback.
- * Captured live against the pinned claude 2.1.352 by the loopback probes:
- * flagged responses emit `system` `model_refusal_fallback` (with a second
- * model request and `modelUsage` entry) unless command-line `--settings`
- * sets `switchModelsOnFlag: false`, which emits `model_refusal_no_fallback`,
- * an assistant `stop_reason: "refusal"` + `stop_details.category`, and a
- * `result` event with `is_error: true` and `stop_reason: "refusal"`.
+ * Captured live against claude 2.1.352 by the loopback probes (the pinned
+ * binary is re-checked by those probes): flagged responses emit `system`
+ * `model_refusal_fallback` (with a second model request and `modelUsage`
+ * entry) unless command-line `--settings` sets `switchModelsOnFlag: false`,
+ * which emits `model_refusal_no_fallback`, an assistant
+ * `stop_reason: "refusal"` + `stop_details.category`, and a `result` event
+ * with `is_error: true` and `stop_reason: "refusal"`. The same command-line
+ * settings set `alwaysThinkingEnabled: true`: a checkout
+ * `.claude/settings.json` with `alwaysThinkingEnabled: false` omitted the
+ * `thinking` request field, and Opus 5.6 errors on a thinking-off request.
  */
 
 import { isRecord } from "./util/object.ts";
 
 /** Command-line settings JSON every Claude spawn passes; outranks HOME and checkout files. */
-export const CLAUDE_SWITCH_MODELS_OFF_SETTINGS_JSON = JSON.stringify({ switchModelsOnFlag: false });
+export const CLAUDE_SWITCH_MODELS_OFF_SETTINGS_JSON = JSON.stringify({
+  switchModelsOnFlag: false,
+  alwaysThinkingEnabled: true,
+});
 
 type ClaudeRefusalReason = "refusal" | "model-mismatch";
 
