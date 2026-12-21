@@ -133,8 +133,70 @@ describe("reconcileReleases ordering and holds", () => {
     expect(finished).toEqual([]);
     if (outcome.kind !== "hold") throw new Error("expected hold");
     expect(outcome.heldVersion).toBe("v1.0.1");
+    expect(outcome.heldReviewerDigest).toBe(reviewerDigest);
+    expect(outcome.heldWorkerDigest).toBe(workerDigest);
     expect(outcome.detail).toContain("unproven");
     expect(outcome.resumed).toEqual([]);
+  });
+
+  test("a hold without a candidate tuple reports empty digest fields, never another candidate's digests", async () => {
+    const noTuple: ReleaseCandidateInfo = { ...candidateFor("v1.0.1", "42"), tuple: null };
+    const { deps, finished } = stubDeps({
+      enumeration: {
+        kind: "ok",
+        candidates: [noTuple, candidateFor("v1.0.2", "43")],
+        newestPublishedRelease: null,
+        highestPublished: null,
+      },
+    });
+    const outcome = await reconcileReleases(deps);
+    expect(outcome.kind).toBe("hold");
+    expect(finished).toEqual([]);
+    if (outcome.kind !== "hold") throw new Error("expected hold");
+    expect(outcome.heldVersion).toBe("v1.0.1");
+    expect(outcome.heldReviewerDigest).toBe("");
+    expect(outcome.heldWorkerDigest).toBe("");
+  });
+
+  test("a hold validates each held digest independently and never echoes an invalid one", async () => {
+    const badReviewer: ReleaseTagTuple = {
+      ...tupleFor("v1.0.1", "42"),
+      reviewerDigest: "<reviewer>@evil",
+    };
+    const { deps } = stubDeps({
+      enumeration: {
+        kind: "ok",
+        candidates: [{ ...candidateFor("v1.0.1", "42"), tuple: badReviewer }],
+        newestPublishedRelease: null,
+        highestPublished: null,
+      },
+      verdicts: new Map([["v1.0.1", null]]),
+    });
+    const outcome = await reconcileReleases(deps);
+    expect(outcome.kind).toBe("hold");
+    if (outcome.kind !== "hold") throw new Error("expected hold");
+    expect(outcome.heldReviewerDigest).toBe("");
+    expect(outcome.heldWorkerDigest).toBe(workerDigest);
+    expect(outcome.detail).not.toContain("<reviewer>");
+    expect(outcome.detail).not.toContain("@evil");
+  });
+
+  test("a legacy stale-latest hold carries no digests because its candidate has no tuple", async () => {
+    const { deps } = stubDeps({
+      enumeration: {
+        kind: "ok",
+        candidates: [],
+        newestPublishedRelease: "v1.0.1",
+        highestPublished: { version: "v1.0.1", sha: "d".repeat(40), tuple: null },
+      },
+      legacy: { kind: "hold", detail: "reviewer image has no v1.0.1 version ref" },
+    });
+    const outcome = await reconcileReleases(deps);
+    expect(outcome.kind).toBe("hold");
+    if (outcome.kind !== "hold") throw new Error("expected hold");
+    expect(outcome.heldVersion).toBe("v1.0.1");
+    expect(outcome.heldReviewerDigest).toBe("");
+    expect(outcome.heldWorkerDigest).toBe("");
   });
 
   test("an earlier finish is reported when a later candidate holds", async () => {

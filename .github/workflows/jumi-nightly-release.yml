@@ -228,6 +228,8 @@ jobs:
             TARGET_SHA="$(printf '%s' "${RECONCILE_JSON}" | jq -r '.heldSha')"
             gout "target-sha=${TARGET_SHA}"
             gout "version=${VERSION}"
+            gout "reviewer-digest=$(printf '%s' "${RECONCILE_JSON}" | jq -r '.heldReviewerDigest // ""')"
+            gout "worker-digest=$(printf '%s' "${RECONCILE_JSON}" | jq -r '.heldWorkerDigest // ""')"
             gout "partial-report=$(printf '%s' "${RECONCILE_JSON}" | jq -r '.detail')"
             REASON="partial-release: $(printf '%s' "${RECONCILE_JSON}" | jq -r '.detail')"
             gout "decision=hold"
