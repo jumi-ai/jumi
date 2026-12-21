@@ -2132,3 +2132,174 @@ describe("round-cap fail-closed follow-ups (#1440 round 5)", () => {
     expect(rememberedOnFailure).toBe(false);
   });
 });
+
+describe("round-cap confirmation keeps the first verified generation (#1461)", () => {
+  function planningRaceForge(race: () => Promise<void>, opts: ApiOpts = {}): ReturnType<typeof liveForge> {
+    const forge = liveForge(opts);
+    const original = forge.getRepoFile;
+    let raced = false;
+    return {
+      ...forge,
+      getRepoFile: async (owner: string, repo: string, path: string) => {
+        if (!raced) {
+          raced = true;
+          await race();
+        }
+        return original(owner, repo, path);
+      },
+    };
+  }
+
+  async function raceDuringPlanning(mode: "reset" | "relatch"): Promise<void> {
+    const { store, row } = await latchedStore(3);
+    const before = await store.readIssueSkipLatch(OWNER, REPO, ISSUE);
+    const handler = githubHandler(
+      store,
+      planningRaceForge(async () => {
+        const b = await store.stuckKick({
+          owner: OWNER,
+          repo: REPO,
+          issueNumber: ISSUE,
+          kick: "stuck",
+          actor: "operator-b",
+          idempotencyKey: `race-b-${mode}`,
+          delivery: `race-b-${mode}`,
+          closerPrNumber: PR,
+          headSha: HEAD,
+          syntheticPayload: syntheticPayload(),
+          terminalReviewJobId: row.id,
+          expectedGeneration: before.generation,
+          expectedSkipReason: TOO_MANY_FOLLOWUP_ROUNDS,
+        });
+        expect(b.status).toBe("ok");
+        const leased = await store.lease("worker-b", 60_000, new Date(), ["follow-up"]);
+        if (!leased) throw new Error("rival follow-up lease failed");
+        await store.markCancelled(leased.id, "worker-b");
+        if (mode === "relatch") {
+          await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
+          await store.sits.remember(OWNER, REPO, ISSUE, "implement-latch");
+        }
+      })
+    );
+    const res = await handler(
+      boardKickRequest({
+        owner: OWNER,
+        repo: REPO,
+        number: ISSUE,
+        kick: "stuck",
+        idempotencyKey: `race-a-${mode}`,
+        expectedGeneration: before.generation,
+        expectedSkipReason: TOO_MANY_FOLLOWUP_ROUNDS,
+      })
+    );
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.code).toBe("stale-kick");
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({
+      generation: before.generation + 1,
+      skipReason: mode === "relatch" ? TOO_MANY_FOLLOWUP_ROUNDS : null,
+    });
+    expect(store.rows.filter((entry) => entry.kind === "follow-up")).toHaveLength(1);
+    expect(store.rows.filter((entry) => entry.kind === "follow-up" && entry.state === "queued")).toHaveLength(0);
+    if (mode === "relatch") {
+      expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
+    } else {
+      expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+    }
+  }
+
+  test("a reset during planning rejects 409 without a second job or second reset", async () => {
+    await raceDuringPlanning("reset");
+  });
+
+  test("a same-reason re-latch during planning rejects 409 without a second job or second reset", async () => {
+    await raceDuringPlanning("relatch");
+  });
+
+  test("a reset after the planning latch read still rejects 409 at the locked check", async () => {
+    const { store } = await latchedStore(3);
+    const before = await store.readIssueSkipLatch(OWNER, REPO, ISSUE);
+    const forge = liveForge();
+    const originalIssue = forge.getIssue;
+    let raced = false;
+    const racing = {
+      ...forge,
+      getIssue: async () => {
+        if (!raced) {
+          raced = true;
+          await store.clearIssueSkipLatch(OWNER, REPO, ISSUE);
+        }
+        return originalIssue();
+      },
+    };
+    const handler = githubHandler(store, racing as ReturnType<typeof liveForge>);
+    const res = await handler(
+      boardKickRequest({
+        owner: OWNER,
+        repo: REPO,
+        number: ISSUE,
+        kick: "stuck",
+        idempotencyKey: "race-after-plan",
+        expectedGeneration: before.generation,
+        expectedSkipReason: TOO_MANY_FOLLOWUP_ROUNDS,
+      })
+    );
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.code).toBe("stale-kick");
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({
+      generation: before.generation + 1,
+      skipReason: null,
+    });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+    expect(store.rows.some((entry) => entry.kind === "follow-up" && entry.state === "queued")).toBe(false);
+  });
+});
+
+describe("round-cap sit repair atomicity and idempotence (#1461)", () => {
+  test("mem: a reset after the board list leaves no phantom implement-latch sit", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
+    const original = store.listRoundCapLatchedIssues.bind(store);
+    store.listRoundCapLatchedIssues = async (limit?: number) => {
+      const listed = await original(limit);
+      await store.clearIssueSkipLatch(OWNER, REPO, ISSUE);
+      return listed;
+    };
+    expect(await repairBoardRoundCapSits(store, new Set())).toEqual([]);
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({ generation: 1, skipReason: null });
+  });
+
+  test("mem: a concurrent no-changes sit is preserved by repair", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
+    const original = store.sits.isPullClosed!.bind(store.sits);
+    let injected = false;
+    store.sits.isPullClosed = async (owner: string, repo: string, number: number) => {
+      if (!injected) {
+        injected = true;
+        await store.sits.remember(OWNER.toUpperCase(), REPO.toUpperCase(), ISSUE, "no-changes");
+      }
+      return original(owner, repo, number);
+    };
+    expect(await repairBoardRoundCapSits(store, new Set())).toEqual([]);
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "no-changes" });
+  });
+
+  test("mem: repair rechecks busy and closed state under the lock", async () => {
+    const busy = new MemoryReviewJobStore();
+    await busy.enqueueIssue(
+      makeIssueJob({ delivery: "repair-busy", mode: "follow-up", prNumber: PR, headSha: HEAD, issueNumber: ISSUE })
+    );
+    await busy.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
+    expect(await repairBoardRoundCapSits(busy, new Set())).toEqual([]);
+    expect(await busy.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+
+    const closed = new MemoryReviewJobStore();
+    await closed.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
+    await closed.sits.markPullClosed?.(OWNER, REPO, ISSUE);
+    expect(await repairBoardRoundCapSits(closed, new Set())).toEqual([]);
+    expect(await closed.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+  });
+});
