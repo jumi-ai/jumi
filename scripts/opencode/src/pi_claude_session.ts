@@ -12,9 +12,11 @@ import { createAssistantMessageEventStream, createProvider } from "@earendil-wor
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { claudeRefusalMessage } from "./claude_refusal.ts";
 import {
+  isPiClaudeModel,
   PI_CLAUDE_EFFORT,
   PI_CLAUDE_ENDPOINT,
   PI_CLAUDE_MODEL,
+  PI_CLAUDE_MODELS,
   PI_CLAUDE_PROVIDER,
   PI_CLAUDE_TOKEN_ENV,
 } from "./pi_claude_constants.ts";
@@ -53,23 +55,35 @@ function messageUsage(usage: PiClaudeStreamUsage | undefined): Record<string, nu
   };
 }
 
+function piClaudeModelLabel(model: string): string {
+  return `Claude Opus ${model.replace(/^claude-opus-/, "").replace(/-/g, ".")} subscription`;
+}
+
 /**
  * Build one Claude inference session: the operator's static subscription
  * token from the Job parent env, a fresh empty per-attempt
  * `HOME`/`CLAUDE_CONFIG_DIR`, and a `ModelRuntime` with the `claude-code`
- * helper provider wrapped so every request carries the exact
- * `claude-opus-5-5` model plus explicit effort `high`. Missing token fails
- * closed as provider auth death before any spawn; the token never appears
- * in the error text (redacted). Helper stdout, stderr and failure text are
- * redacted for the token value before they reach any log or record. There
- * is no API-credit substitution and no metered fallback.
+ * helper provider wrapped so every request carries the profile's full Opus
+ * model ID plus explicit effort `high` and no thinking-off setting. Missing
+ * token fails closed as provider auth death before any spawn; the token
+ * never appears in the error text (redacted). Helper stdout, stderr and
+ * failure text are redacted for the token value before they reach any log
+ * or record. There is no API-credit substitution and no metered fallback.
  */
 export async function createPiClaudeSessionDeps(opts: {
   env?: Record<string, string | undefined>;
   sessionId?: string;
   homeDir?: string;
   anthropicBaseUrl?: string;
+  model?: string;
 }): Promise<PiClaudeSessionDeps> {
+  const requestedModel = opts.model?.trim() || PI_CLAUDE_MODEL;
+  if (!isPiClaudeModel(requestedModel)) {
+    throw new Error(
+      `refusing the Claude request: model ${PI_CLAUDE_PROVIDER}/${requestedModel} is not one of ` +
+        PI_CLAUDE_MODELS.join(", ")
+    );
+  }
   const env = opts.env ?? process.env;
   if ((env["JUMI_ALLOW_UNSANDBOXED_REVIEWS"] ?? "").trim() === "1") {
     throw new Error(
@@ -95,7 +109,7 @@ export async function createPiClaudeSessionDeps(opts: {
     const stream = createAssistantMessageEventStream();
     queueMicrotask(async () => {
       try {
-        assertPiClaudeRequest(model, streamOptions);
+        assertPiClaudeRequest(model, streamOptions, undefined, requestedModel);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         stream.push({
@@ -117,7 +131,7 @@ export async function createPiClaudeSessionDeps(opts: {
           }
         })
         .join("\n\n");
-      const argv = buildPiClaudeArgv({ model: PI_CLAUDE_MODEL, effort: PI_CLAUDE_EFFORT });
+      const argv = buildPiClaudeArgv({ model: requestedModel, effort: PI_CLAUDE_EFFORT });
       let proc:
         | { stdout: ReadableStream; stderr: ReadableStream; exited: Promise<number>; kill: () => void }
         | undefined;
@@ -138,7 +152,7 @@ export async function createPiClaudeSessionDeps(opts: {
           new Response(proc.stderr).text(),
         ]);
         const code = await proc.exited;
-        const parsed = parsePiClaudeHelperStream(stdoutRaw, PI_CLAUDE_MODEL);
+        const parsed = parsePiClaudeHelperStream(stdoutRaw, requestedModel);
         if (parsed.refusal) {
           const message = redactPiClaudeText(claudeRefusalMessage(parsed.refusal), token);
           stream.push({
@@ -193,7 +207,7 @@ export async function createPiClaudeSessionDeps(opts: {
           content: [{ type: "text", text }],
           api: (model as { api: string }).api,
           provider: (model as { provider: string }).provider,
-          model: (model as { id: string }).id,
+          model: requestedModel,
           usage: {
             ...messageUsage(parsed.usage),
             cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
@@ -231,14 +245,14 @@ export async function createPiClaudeSessionDeps(opts: {
       options?: Record<string, unknown>
     ) => streamSimple(model, context, options),
   };
-  const wrapped = withPiClaudeTransport(api);
+  const wrapped = withPiClaudeTransport(api, requestedModel);
   const provider = createProvider({
     id: PI_CLAUDE_PROVIDER,
     name: "claude-code-subscription",
     models: [
       {
-        id: PI_CLAUDE_MODEL,
-        name: "Claude Opus 5.5 subscription",
+        id: requestedModel,
+        name: piClaudeModelLabel(requestedModel),
         api: "claude-code",
         provider: PI_CLAUDE_PROVIDER,
         baseUrl: PI_CLAUDE_ENDPOINT,
@@ -261,10 +275,10 @@ export async function createPiClaudeSessionDeps(opts: {
   (runtime as unknown as { registerNativeProvider: (provider: unknown) => void }).registerNativeProvider(provider);
   const model = (runtime as unknown as { getModel: (provider: string, model: string) => unknown }).getModel(
     PI_CLAUDE_PROVIDER,
-    PI_CLAUDE_MODEL
+    requestedModel
   );
   if (!model) {
-    throw new Error(`refusing the Claude request: model ${PI_CLAUDE_PROVIDER}/${PI_CLAUDE_MODEL} is not registered`);
+    throw new Error(`refusing the Claude request: model ${PI_CLAUDE_PROVIDER}/${requestedModel} is not registered`);
   }
   // Local helper inference performs no fetches; nothing is allowlisted.
   return { modelRuntime: runtime, model, sessionId, tokenRef: PI_CLAUDE_TOKEN_ENV, allowedFetchHosts: [], homeDir };

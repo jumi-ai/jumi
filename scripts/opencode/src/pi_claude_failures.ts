@@ -3,12 +3,14 @@
  * for the file-size ratchet).
  */
 
+import { PI_CLAUDE_MODELS } from "./pi_claude_constants.ts";
+
 export type PiClaudeFailureKind = "auth-expired" | "quota" | "cancelled" | "provider-failure";
 
 /** Operator-only checks (no registration, sign-in, or spend happens here). */
 export const PI_CLAUDE_OPERATOR_CHECKS: readonly string[] = [
   "Sign in with `claude auth login` in a browser and confirm `/status` names the subscription",
-  "Smoke the subscription meter with `claude --model claude-opus-5-5 -p` and watch the 5-hour/weekly usage",
+  `Smoke the subscription meter with \`claude --model <model> -p\` for the profile's model (${PI_CLAUDE_MODELS.join(" or ")}) and watch the 5-hour/weekly usage`,
   "Extra Usage spends console balance and stays off unless you turn it on; subscription limits block as rate-limited",
   "Run `/logout` to revoke; an expired login stops instead of refreshing itself",
 ];
