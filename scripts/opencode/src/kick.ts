@@ -444,6 +444,10 @@ export interface StuckKickRequest {
   kick: string;
   /** Idempotency key from header or body. Empty means no dedupe. */
   idempotencyKey: string;
+  /** Skip-latch reason the board item showed at confirmation time, when sent. */
+  expectedSkipReason?: string;
+  /** Skip-latch generation the board item showed at confirmation time, when sent. */
+  expectedGeneration?: number;
 }
 
 /**
@@ -473,5 +477,17 @@ export function parseStuckKickBody(body: unknown, headerIdempotencyKey: string):
   if (number == null || !Number.isFinite(number) || number <= 0) return { error: "missing number" };
   if (!kick) return { error: "missing kick" };
   if (!isStuckKickId(kick)) return { error: "not a stuck kick" };
-  return { owner, repo, number, kick, idempotencyKey };
+  const expectedSkipReason = strField(rec.expectedSkipReason).trim() || strField(rec.expected_skip_reason).trim();
+  const expectedGenerationRaw = numField(rec.expectedGeneration) ?? numField(rec.expected_generation);
+  return {
+    owner,
+    repo,
+    number,
+    kick,
+    idempotencyKey,
+    ...(expectedSkipReason !== "" ? { expectedSkipReason } : {}),
+    ...(expectedGenerationRaw !== undefined && expectedGenerationRaw >= 0
+      ? { expectedGeneration: expectedGenerationRaw }
+      : {}),
+  };
 }

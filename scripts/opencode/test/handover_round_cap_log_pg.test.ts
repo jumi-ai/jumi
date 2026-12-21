@@ -284,10 +284,16 @@ describePg("GitHub Pi handover round-cap operator report against real postgres",
     );
   }
 
-  async function assertNoRefusalSideState(): Promise<void> {
-    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({ generation: 0, skipReason: null });
+  // #1420 supersedes #1406's no-latch/no-sit assertion for still-current
+  // blocking GitHub Pi cap refusals: the exact reason latches (generation
+  // preserved) and the issue sits implement-latch; no worker is queued.
+  async function assertRoundCapLatchedSideState(): Promise<void> {
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({
+      generation: 0,
+      skipReason: TOO_MANY_FOLLOWUP_ROUNDS,
+    });
     expect(await store.sits.get(OWNER, REPO, PR)).toBeUndefined();
-    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
     expect(await countKind("follow-up")).toBe(0);
   }
 
@@ -330,7 +336,7 @@ describePg("GitHub Pi handover round-cap operator report against real postgres",
             expect(state.statuses.at(-1)).toMatchObject({ state: "success" });
             expect(state.statuses.at(-1)?.description).toContain("follow-up skipped: round cap");
           }
-          await assertNoRefusalSideState();
+          await assertRoundCapLatchedSideState();
           expect(await pendingCount()).toBe(0);
           const drain = await resumePendingHandoffs(
             store,
@@ -390,7 +396,7 @@ describePg("GitHub Pi handover round-cap operator report against real postgres",
           expect(logs).toContain("persist-insert skipped: round cap");
           expect(parseDiag(logs, "handover_round_cap")).toEqual(expectedFields(row.id, capCase, "saved-result"));
           expect(stuckNoticePosted(state)).toBe(true);
-          await assertNoRefusalSideState();
+          await assertRoundCapLatchedSideState();
           expect(await pendingCount()).toBe(0);
           const second = await resumePendingHandoffs(otherStore, api as never, otherConfig, () => undefined);
           expect(second).toEqual({ completed: 0, failed: 0 });
@@ -431,7 +437,7 @@ describePg("GitHub Pi handover round-cap operator report against real postgres",
             expect(state.statuses.at(-1)).toMatchObject({ state: "success" });
             expect(state.statuses.at(-1)?.description).toContain("follow-up skipped: round cap");
           }
-          await assertNoRefusalSideState();
+          await assertRoundCapLatchedSideState();
           expect(await pendingCount()).toBe(0);
           const secondLogs: string[] = [];
           const second = await resumePendingHandoffs(otherStore, api as never, otherConfig, (message) =>

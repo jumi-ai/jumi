@@ -173,6 +173,13 @@ describe("GitHub Pi handover round-cap operator report", () => {
         effective_ceiling: String(capCase.effective),
       });
       expect(api.comments).toEqual([`${stuckMarker(OWNER, REPO, PR)}\n${TOO_MANY_FOLLOWUP_ROUNDS}`]);
+      // #1420 supersedes #1406's no-latch/no-sit outcome for this refusal.
+      expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({
+        generation: 0,
+        skipReason: TOO_MANY_FOLLOWUP_ROUNDS,
+      });
+      expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
+      expect(await store.sits.get(OWNER, REPO, PR)).toBeUndefined();
     });
   }
 
@@ -202,6 +209,10 @@ describe("GitHub Pi handover round-cap operator report", () => {
     expect(api.comments).toEqual([`${stuckMarker(OWNER, REPO, PR)}\n${TOO_MANY_FOLLOWUP_ROUNDS}`]);
     expect(api.statuses.at(-1)).toMatchObject({ state: "success" });
     expect(api.statuses.at(-1)?.description).toContain("follow-up skipped: round cap");
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({
+      skipReason: TOO_MANY_FOLLOWUP_ROUNDS,
+    });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
   });
 
   test("does not report for green suggestions at the cap", async () => {
@@ -226,6 +237,9 @@ describe("GitHub Pi handover round-cap operator report", () => {
     expect(result).toBeUndefined();
     expect(logs).toContain("persist-insert skipped: round cap");
     expect(parseDiag(logs, "handover_round_cap")).toBeUndefined();
+    // Green suggestions keep the #1406 sticky+skip only: no latch, no sit.
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({ generation: 0, skipReason: null });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
   });
 
   test("does not report for moved head, lost pickup or invalid head settings", async () => {

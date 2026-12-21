@@ -118,6 +118,7 @@ import {
 import { applyMemoryRecoveryOutcome, recoveryOutcomeField, savePgRecoveryOutcome } from "./review_recovery_store.ts";
 import type { ReviewSuggestionCounts, ReviewSuggestionTotalsRow } from "./review_suggestions.ts";
 import type { ReviewRecord } from "./review_verdict_store.ts";
+import * as roundCapSettlement from "./round_cap_settlement.ts";
 import {
   CLOSED_PULLS_SCHEMA_SQL,
   MAINTAINER_WAITS_SCHEMA_SQL,
@@ -158,6 +159,7 @@ import {
   type StrictRefreshSlotStore,
 } from "./strict_refresh_queue.ts";
 import { deleteReviewStuckLatch } from "./stuck.ts";
+import * as stuckKickTargetModule from "./stuck_kick_target.ts";
 import { isExternalIssueJob } from "./tracker.ts";
 import type { IssueJob, IssueJobTrigger, ReviewJob } from "./types.ts";
 import { assertValidIssueJobForEnqueue } from "./worker_intent.ts";
@@ -232,7 +234,7 @@ export function isMarkPublishedRefusedError(err: unknown): err is MarkPublishedR
   return err instanceof MarkPublishedRefusedError;
 }
 
-interface IssueJobPayload {
+export interface IssueJobPayload {
   issueNumber: number;
   title: string;
   body: string;
@@ -788,6 +790,10 @@ export interface ReviewJobStore {
   readIssueSkipLatch(owner: string, repo: string, issueNumber: number): Promise<IssueSkipLatch>;
   clearIssueSkipLatch(owner: string, repo: string, issueNumber: number): Promise<IssueSkipLatch>;
   setIssueSkipReason(owner: string, repo: string, issueNumber: number, reason: string): Promise<void>;
+  settleBlockingRoundCapHandover(
+    input: roundCapSettlement.RoundCapHandoverSettlementInput
+  ): Promise<roundCapSettlement.RoundCapHandoverSettlementOutcome>;
+  listRoundCapLatchedIssues(limit?: number): Promise<roundCapSettlement.RoundCapLatchedIssue[]>;
   /** Targeted recovery clear: only `skip_reason` cleared, no generation bump. */
   clearMergeDefaultStuckLatchIfUnchanged(
     opts: import("./merge_default_clear.ts").MergeDefaultClearOpts
@@ -1010,6 +1016,11 @@ export interface StuckKickInput {
    * Empty/omitted falls back to the terminal row's head SHA for the job key.
    */
   headSha?: string;
+  closerPrNumber?: number;
+  syntheticPayload?: IssueJobPayload | null;
+  terminalReviewJobId?: number | null;
+  expectedGeneration?: number;
+  expectedSkipReason?: string;
 }
 
 export type StuckKickOutcome = RequeueKickOutcome;
@@ -3648,6 +3659,19 @@ export class MemoryReviewJobStore implements ReviewJobStore {
           kickLogId: entry.id,
         };
       }
+      const feedbackReset = stuckKickTargetModule.isRoundCapFeedbackReset(latch.skipReason);
+      const staleWhy = stuckKickTargetModule.feedbackResetStaleWhy(input, latch.generation ?? 0, latch.skipReason);
+      if (staleWhy) {
+        const entry = record(null, null, "stale-kick");
+        return {
+          status: "rejected",
+          code: "stale-kick",
+          why: staleWhy,
+          terminalId: null,
+          newJobId: null,
+          kickLogId: entry.id,
+        };
+      }
       const candidates = this.rows.filter(
         (row) =>
           row.owner === input.owner &&
@@ -3659,42 +3683,27 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         .filter((row) => row.state === "succeeded" || row.state === "skipped" || row.state === "failed")
         .sort((a, b) => a.id - b.id);
       const terminal = terminals.length > 0 ? terminals[terminals.length - 1] : undefined;
-      if (!terminal) {
-        const entry = record(null, null, "not-found");
+      const target = stuckKickTargetModule.resolveStuckKickTarget({
+        issueNumber: input.issueNumber,
+        headSha: input.headSha,
+        closerPrNumber: input.closerPrNumber,
+        syntheticPayload: input.syntheticPayload,
+        terminalReviewJobId: input.terminalReviewJobId,
+        feedbackReset,
+        terminal,
+      });
+      if (!target.ok) {
+        const entry = record(target.terminalId, null, target.code);
         return {
           status: "rejected",
-          code: "not-found",
-          why: `No terminal work for ${input.owner}/${input.repo}#${input.issueNumber}.`,
-          terminalId: null,
+          code: target.code,
+          why: stuckKickTargetModule.stuckKickTargetRejectWhy(target, input.owner, input.repo, input.issueNumber),
+          terminalId: target.terminalId,
           newJobId: null,
           kickLogId: entry.id,
         };
       }
-      const closer = terminal.prNumber;
-      const headSha = input.headSha?.trim() ? input.headSha.trim() : (terminal.headSha ?? "");
-      if (!closer || closer <= 0) {
-        const entry = record(terminal.id, null, "not-kickable");
-        return {
-          status: "rejected",
-          code: "not-kickable",
-          why: "No kick: no open closer to queue on; not opening a second pull.",
-          terminalId: terminal.id,
-          newJobId: null,
-          kickLogId: entry.id,
-        };
-      }
-      const basePayload = terminal.payload;
-      if (!basePayload) {
-        const entry = record(terminal.id, null, "not-kickable");
-        return {
-          status: "rejected",
-          code: "not-kickable",
-          why: "No kick: terminal row has no payload to queue.",
-          terminalId: terminal.id,
-          newJobId: null,
-          kickLogId: entry.id,
-        };
-      }
+      const { closer, headSha, payload: basePayload, terminalId: terminalLogId } = target;
       if (
         this.rows.some(
           (row) =>
@@ -3705,12 +3714,23 @@ export class MemoryReviewJobStore implements ReviewJobStore {
             (row.state === "queued" || row.state === "leased")
         )
       ) {
-        const entry = record(terminal.id, null, "conflict");
+        const entry = record(terminalLogId, null, "conflict");
         return {
           status: "rejected",
           code: "conflict",
           why: `A job for ${input.owner}/${input.repo}#${input.issueNumber} is already queued or leased; not a second queued row.`,
-          terminalId: terminal.id,
+          terminalId: terminalLogId,
+          newJobId: null,
+          kickLogId: entry.id,
+        };
+      }
+      if (feedbackReset && stuckKickTargetModule.memoryReviewInflight(this.rows, input.owner, input.repo, closer)) {
+        const entry = record(terminalLogId, null, "conflict");
+        return {
+          status: "rejected",
+          code: "conflict",
+          why: `A review for ${input.owner}/${input.repo}#${closer} is already queued or leased; not resetting the latch.`,
+          terminalId: terminalLogId,
           newJobId: null,
           kickLogId: entry.id,
         };
@@ -3718,12 +3738,12 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       const kind = stuckKickJobKind(input, latch.skipReason);
       const key = `${kind}:${input.owner}/${input.repo}#${closer}:${headSha}`;
       if (this.rows.some((row) => row.jobKey === key && (row.state === "queued" || row.state === "leased"))) {
-        const entry = record(terminal.id, null, "conflict");
+        const entry = record(terminalLogId, null, "conflict");
         return {
           status: "rejected",
           code: "conflict",
           why: `A job for ${key} is already queued or leased; not a second queued row.`,
-          terminalId: terminal.id,
+          terminalId: terminalLogId,
           newJobId: null,
           kickLogId: entry.id,
         };
@@ -3739,8 +3759,8 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         id: this.nextId++,
         jobKey: key,
         kind,
-        owner: terminal.owner,
-        repo: terminal.repo,
+        owner: input.owner,
+        repo: input.repo,
         prNumber: closer,
         headSha,
         issueNumber: input.issueNumber,
@@ -3770,8 +3790,8 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         { followup: {}, conflict: {}, ci: {}, stuck: {} }
       );
       await this.sits.clear(input.owner, input.repo, input.issueNumber);
-      const entry = record(terminal.id, job.id, "ok");
-      return { status: "ok", job: { ...job }, terminalId: terminal.id, deduped: false, kickLogId: entry.id };
+      const entry = record(terminalLogId, job.id, "ok");
+      return { status: "ok", job: { ...job }, terminalId: terminalLogId ?? 0, deduped: false, kickLogId: entry.id };
     });
   }
 
@@ -4047,6 +4067,14 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       const current = this.issueSkipLatches.get(key);
       this.issueSkipLatches.set(key, { generation: current?.generation ?? 0, skipReason: reason });
     });
+  }
+  settleBlockingRoundCapHandover(
+    input: roundCapSettlement.RoundCapHandoverSettlementInput
+  ): Promise<roundCapSettlement.RoundCapHandoverSettlementOutcome> {
+    return roundCapSettlement.memorySettleRoundCapHandover(this, input);
+  }
+  listRoundCapLatchedIssues(limit?: number): Promise<roundCapSettlement.RoundCapLatchedIssue[]> {
+    return this.locked(() => roundCapSettlement.listRoundCapLatchedMemory(this, limit));
   }
 
   clearMergeDefaultStuckLatchIfUnchanged(
@@ -7081,6 +7109,14 @@ export class PgReviewJobStore implements ReviewJobStore {
       [owner, repo, issueNumber, reason]
     );
   }
+  async settleBlockingRoundCapHandover(
+    input: roundCapSettlement.RoundCapHandoverSettlementInput
+  ): Promise<roundCapSettlement.RoundCapHandoverSettlementOutcome> {
+    return roundCapSettlement.pgSettleRoundCapHandover(this.sql, input);
+  }
+  async listRoundCapLatchedIssues(limit?: number): Promise<roundCapSettlement.RoundCapLatchedIssue[]> {
+    return roundCapSettlement.pgListRoundCapLatchedIssues(this.sql, limit);
+  }
 
   async clearMergeDefaultStuckLatchIfUnchanged(
     opts: import("./merge_default_clear.ts").MergeDefaultClearOpts
@@ -7951,8 +7987,16 @@ export class PgReviewJobStore implements ReviewJobStore {
           const prior = await this.findKickByIdempotency(tx, input.idempotencyKey);
           if (prior) return replayPrior(tx, prior);
         }
+        // Lock latch, then sit (the settlement's update order) before the
+        // expected-latch fence so a concurrent reset cannot slip between.
+        const latchRows = asRows<{ generation: unknown; skip_reason: unknown }>(
+          await tx.unsafe(
+            `SELECT generation, skip_reason FROM issue_skip_latches WHERE owner = $1 AND repo = $2 AND issue_number = $3 FOR UPDATE`,
+            [input.owner, input.repo, input.issueNumber]
+          )
+        );
         const sitRows = asRows<{ reason: unknown }>(
-          await tx.unsafe(`SELECT reason FROM router_sits WHERE owner = $1 AND repo = $2 AND number = $3`, [
+          await tx.unsafe(`SELECT reason FROM router_sits WHERE owner = $1 AND repo = $2 AND number = $3 FOR UPDATE`, [
             input.owner,
             input.repo,
             input.issueNumber,
@@ -7991,12 +8035,6 @@ export class PgReviewJobStore implements ReviewJobStore {
             kickLogId: logged.id,
           } as StuckKickOutcome;
         }
-        const latchRows = asRows<{ generation: unknown; skip_reason: unknown }>(
-          await tx.unsafe(
-            `SELECT generation, skip_reason FROM issue_skip_latches WHERE owner = $1 AND repo = $2 AND issue_number = $3`,
-            [input.owner, input.repo, input.issueNumber]
-          )
-        );
         const skipReason = latchRows[0] ? strOrNull(latchRows[0].skip_reason) : null;
         if (!parseSkipWhy(skipReason).latches) {
           const logged = await this.insertImplementKickLog(tx, input, "not-kickable", null, null);
@@ -8004,6 +8042,23 @@ export class PgReviewJobStore implements ReviewJobStore {
             status: "rejected",
             code: "not-kickable",
             why: "No kick: no stuck latch for this issue; sitting on purpose until the owning job finishes.",
+            terminalId: null,
+            newJobId: null,
+            kickLogId: logged.id,
+          } as StuckKickOutcome;
+        }
+        const feedbackReset = stuckKickTargetModule.isRoundCapFeedbackReset(skipReason);
+        const staleWhy = stuckKickTargetModule.feedbackResetStaleWhy(
+          input,
+          latchRows[0] ? num(latchRows[0].generation) : 0,
+          skipReason
+        );
+        if (staleWhy) {
+          const logged = await this.insertImplementKickLog(tx, input, "stale-kick", null, null);
+          return {
+            status: "rejected",
+            code: "stale-kick",
+            why: staleWhy,
             terminalId: null,
             newJobId: null,
             kickLogId: logged.id,
@@ -8020,41 +8075,27 @@ export class PgReviewJobStore implements ReviewJobStore {
           )
         );
         const terminal = terminals[0] ? mapRow(terminals[0]) : undefined;
-        if (!terminal) {
-          const logged = await this.insertImplementKickLog(tx, input, "not-found", null, null);
+        const target = stuckKickTargetModule.resolveStuckKickTarget({
+          issueNumber: input.issueNumber,
+          headSha: input.headSha,
+          closerPrNumber: input.closerPrNumber,
+          syntheticPayload: input.syntheticPayload,
+          terminalReviewJobId: input.terminalReviewJobId,
+          feedbackReset,
+          terminal,
+        });
+        if (!target.ok) {
+          const logged = await this.insertImplementKickLog(tx, input, target.code, target.terminalId, null);
           return {
             status: "rejected",
-            code: "not-found",
-            why: `No terminal work for ${input.owner}/${input.repo}#${input.issueNumber}.`,
-            terminalId: null,
+            code: target.code,
+            why: stuckKickTargetModule.stuckKickTargetRejectWhy(target, input.owner, input.repo, input.issueNumber),
+            terminalId: target.terminalId,
             newJobId: null,
             kickLogId: logged.id,
           } as StuckKickOutcome;
         }
-        const closer = terminal.prNumber;
-        const headSha = input.headSha?.trim() ? input.headSha.trim() : (terminal.headSha ?? "");
-        if (!closer || closer <= 0) {
-          const logged = await this.insertImplementKickLog(tx, input, "not-kickable", terminal.id, null);
-          return {
-            status: "rejected",
-            code: "not-kickable",
-            why: "No kick: no open closer to queue on; not opening a second pull.",
-            terminalId: terminal.id,
-            newJobId: null,
-            kickLogId: logged.id,
-          } as StuckKickOutcome;
-        }
-        if (!terminal.payload) {
-          const logged = await this.insertImplementKickLog(tx, input, "not-kickable", terminal.id, null);
-          return {
-            status: "rejected",
-            code: "not-kickable",
-            why: "No kick: terminal row has no payload to queue.",
-            terminalId: terminal.id,
-            newJobId: null,
-            kickLogId: logged.id,
-          } as StuckKickOutcome;
-        }
+        const { closer, headSha, payload: basePayload, terminalId: terminalLogId } = target;
         const inflight = asRows<{ id: unknown }>(
           await tx.unsafe(
             `SELECT id FROM review_jobs
@@ -8065,28 +8106,37 @@ export class PgReviewJobStore implements ReviewJobStore {
           )
         );
         if (inflight.length > 0) {
-          const logged = await this.insertImplementKickLog(tx, input, "conflict", terminal.id, null);
+          const logged = await this.insertImplementKickLog(tx, input, "conflict", terminalLogId, null);
           return {
             status: "rejected",
             code: "conflict",
             why: `A job for ${input.owner}/${input.repo}#${input.issueNumber} is already queued or leased; not a second queued row.`,
-            terminalId: terminal.id,
+            terminalId: terminalLogId,
+            newJobId: null,
+            kickLogId: logged.id,
+          } as StuckKickOutcome;
+        }
+        if (feedbackReset && (await stuckKickTargetModule.pgReviewInflight(tx, input.owner, input.repo, closer))) {
+          const logged = await this.insertImplementKickLog(tx, input, "conflict", terminalLogId, null);
+          return {
+            status: "rejected",
+            code: "conflict",
+            why: `A review for ${input.owner}/${input.repo}#${closer} is already queued or leased; not resetting the latch.`,
+            terminalId: terminalLogId,
             newJobId: null,
             kickLogId: logged.id,
           } as StuckKickOutcome;
         }
         const kind = stuckKickJobKind(input, skipReason);
         const key = `${kind}:${input.owner}/${input.repo}#${closer}:${headSha}`;
-        // Clear the issue skip latch and insert the worker job in one
-        // transaction; the sit row goes away because this enqueue landed.
-        // Conflict-capped latches (and unmergeable pulls) queue conflict
-        // resolution so the click does merge-of-default work instead of a
-        // follow-up that would skip with `no unhandled feedback`.
-        // Never opens a pull request, never unassigns, never labels.
-        // The latch is only mutated after the insert succeeds: a job_key
-        // conflict must leave the latch (and the sit) untouched.
+        // Clear the latch and insert the job in one transaction; the sit
+        // goes away because this enqueue landed. Conflict-capped latches
+        // (and unmergeable pulls) queue conflict resolution instead of a
+        // follow-up that would skip with `no unhandled feedback`. The latch
+        // mutates only after the insert succeeds, so a job_key conflict
+        // leaves the latch and sit untouched.
         const nextGeneration = (latchRows[0] ? num(latchRows[0].generation) : 0) + 1;
-        const payload = { ...terminal.payload, generation: nextGeneration };
+        const payload = { ...basePayload, generation: nextGeneration };
         const inserted = asRows<ReviewJobRow>(
           await tx.unsafe(
             `INSERT INTO review_jobs (job_key, kind, owner, repo, pr_number, head_sha, issue_number, payload, delivery, state, attempt)
@@ -8094,16 +8144,16 @@ export class PgReviewJobStore implements ReviewJobStore {
              ON CONFLICT (job_key) WHERE state IN ('queued', 'leased')
              DO NOTHING
              RETURNING *`,
-            [key, kind, terminal.owner, terminal.repo, closer, headSha, input.issueNumber, payload, input.delivery]
+            [key, kind, input.owner, input.repo, closer, headSha, input.issueNumber, payload, input.delivery]
           )
         );
         if (inserted.length === 0) {
-          const logged = await this.insertImplementKickLog(tx, input, "conflict", terminal.id, null);
+          const logged = await this.insertImplementKickLog(tx, input, "conflict", terminalLogId, null);
           return {
             status: "rejected",
             code: "conflict",
             why: `A job for ${key} is already queued or leased; not a second queued row.`,
-            terminalId: terminal.id,
+            terminalId: terminalLogId,
             newJobId: null,
             kickLogId: logged.id,
           } as StuckKickOutcome;
@@ -8120,11 +8170,11 @@ export class PgReviewJobStore implements ReviewJobStore {
           [input.owner, input.repo, input.issueNumber, nextGeneration]
         );
         await this.clearSitTx(tx, input.owner, input.repo, input.issueNumber);
-        const logged = await this.insertImplementKickLog(tx, input, "ok", terminal.id, job.id);
+        const logged = await this.insertImplementKickLog(tx, input, "ok", terminalLogId, job.id);
         return {
           status: "ok",
           job,
-          terminalId: terminal.id,
+          terminalId: terminalLogId ?? 0,
           deduped: false,
           kickLogId: logged.id,
         } as StuckKickOutcome;
