@@ -1638,6 +1638,25 @@ describe("GithubAPI", () => {
     });
   });
 
+  test("getIssue forwards a caller abort signal to fetch", async () => {
+    let seen: AbortSignal | null | undefined;
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      seen = init?.signal;
+      return Response.json({
+        number: 7,
+        title: "Fix the thing",
+        state: "open",
+        html_url: "https://github.com/owner/repo/issues/7",
+        user: { login: "alice" },
+      });
+    }) as unknown as typeof fetch;
+
+    const controller = new AbortController();
+    const task = await api().getIssue("owner", "repo", 7, controller.signal);
+    expect(task.number).toBe(7);
+    expect(seen).toBe(controller.signal);
+  });
+
   test("gets collaborator permission for write gating", async () => {
     const urls: string[] = [];
     globalThis.fetch = (async (url: RequestInfo | URL) => {

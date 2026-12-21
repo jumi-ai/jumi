@@ -6,11 +6,8 @@ import { TOO_MANY_FOLLOWUP_ROUNDS_REASON } from "./skip_why_texts.ts";
 export interface BoardCapIssueOpts {
   /** Raw forge issue-detail lookup for the serving factory. */
   capIssueFor?: CapIssueRawLookup;
-  /** Alias kept next to the sibling `roundCapEffectFor` resolver name. */
-  roundCapIssueFor?: CapIssueRawLookup;
   /** Optional lookup budget overrides for tests/embedders. */
   capIssueTimeoutMs?: number;
-  issueLookupTimeoutMs?: number;
   capIssueConcurrency?: number;
 }
 
@@ -24,8 +21,8 @@ export function createBoardCapIssueSession(
   opts: BoardCapIssueOpts | undefined,
   forgeKind: string | undefined
 ): CapIssueSession {
-  const lookup = opts?.capIssueFor ?? opts?.roundCapIssueFor;
-  const timeoutMs = opts?.capIssueTimeoutMs ?? opts?.issueLookupTimeoutMs;
+  const lookup = opts?.capIssueFor;
+  const timeoutMs = opts?.capIssueTimeoutMs;
   return createCapIssueSession({
     ...(lookup ? { lookup } : {}),
     ...(forgeKind !== undefined ? { forgeKind } : {}),

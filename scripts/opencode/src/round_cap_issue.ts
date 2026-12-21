@@ -10,6 +10,8 @@
  */
 
 const CAP_ISSUE_LOOKUP_TIMEOUT_MS = 1_000;
+/** Confirmation clicks wait longer than display lookups, still under the 5s peer-kick hop. */
+const CAP_ISSUE_CONFIRM_TIMEOUT_MS = 4_000;
 const CAP_ISSUE_LOOKUP_CONCURRENCY = 4;
 
 export const CAP_ISSUE_STALE_ERROR = "Kick is stale: the working issue is not open.";
@@ -32,15 +34,26 @@ export type CapIssueResult =
   | { state: "closed"; issue: Record<string, unknown>; why: "closed" }
   | { state: "unknown"; why: Exclude<CapIssueLookupWhy, "closed">; issue?: Record<string, unknown> };
 
-export type CapIssueRawLookup = (owner: string, repo: string, issueNumber: number) => Promise<unknown>;
+export type CapIssueRawLookup = (
+  owner: string,
+  repo: string,
+  issueNumber: number,
+  signal?: AbortSignal
+) => Promise<unknown>;
 
 /** Raw issue-detail lookup from a forge client, or undefined when the client cannot answer. */
 export function capIssueRawLookup(forgeApi: unknown): CapIssueRawLookup | undefined {
   if (!forgeApi || typeof forgeApi !== "object") return undefined;
   const getIssue = (forgeApi as { getIssue?: unknown }).getIssue;
   if (typeof getIssue !== "function") return undefined;
-  return async (owner: string, repo: string, issueNumber: number): Promise<unknown> =>
-    await (getIssue as (o: string, r: string, n: number) => Promise<unknown>).call(forgeApi, owner, repo, issueNumber);
+  return async (owner: string, repo: string, issueNumber: number, signal?: AbortSignal): Promise<unknown> =>
+    await (getIssue as (o: string, r: string, n: number, signal?: AbortSignal) => Promise<unknown>).call(
+      forgeApi,
+      owner,
+      repo,
+      issueNumber,
+      signal
+    );
 }
 
 function issueIsPull(rec: Record<string, unknown>, forgeKind: string | undefined): boolean {
@@ -75,15 +88,21 @@ export function classifyCapIssue(raw: unknown, forgeKind: string | undefined, ex
 
 type TimeoutRace<T> = { timedOut: false; value: T } | { timedOut: true };
 
-async function raceTimeout<T>(run: () => Promise<T>, timeoutMs: number): Promise<TimeoutRace<T>> {
+async function raceTimeout<T>(run: (signal: AbortSignal) => Promise<T>, timeoutMs: number): Promise<TimeoutRace<T>> {
+  const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race<TimeoutRace<T>>([
       Promise.resolve()
-        .then(run)
+        .then(() => run(controller.signal))
         .then((value) => ({ timedOut: false as const, value })),
       new Promise<TimeoutRace<T>>((resolve) => {
-        timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs);
+        timer = setTimeout(() => {
+          // Settle the timeout first so cancellation cannot turn the timeout
+          // into a lookup failure, then abort the in-flight forge request.
+          resolve({ timedOut: true });
+          controller.abort();
+        }, timeoutMs);
       }),
     ]);
   } finally {
@@ -104,7 +123,7 @@ export async function readCapIssue(
   const budget = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : CAP_ISSUE_LOOKUP_TIMEOUT_MS;
   let raw: unknown;
   try {
-    const raced = await raceTimeout(() => lookup(owner, repo, issueNumber), budget);
+    const raced = await raceTimeout((signal) => lookup(owner, repo, issueNumber, signal), budget);
     if (raced.timedOut) return { state: "unknown", why: "timeout" };
     raw = raced.value;
   } catch {
@@ -123,7 +142,7 @@ export async function requireOpenCapIssue(
   owner: string,
   repo: string,
   issueNumber: number,
-  timeoutMs: number = CAP_ISSUE_LOOKUP_TIMEOUT_MS
+  timeoutMs: number = CAP_ISSUE_CONFIRM_TIMEOUT_MS
 ): Promise<CapIssueConfirmationCheck> {
   const lookup = capIssueRawLookup(forgeApi);
   if (!lookup) return { ok: false, unavailable: true, why: "missing-client" };
@@ -135,7 +154,6 @@ export async function requireOpenCapIssue(
 
 export interface CapIssueSession {
   check(owner: string, repo: string, issueNumber: number): Promise<CapIssueResult>;
-  isOpen(owner: string, repo: string, issueNumber: number): Promise<boolean>;
 }
 
 class CapIssueSemaphore {
@@ -213,8 +231,5 @@ export function createCapIssueSession(opts: {
     cache.set(key, pending);
     return pending;
   };
-  return {
-    check,
-    isOpen: async (owner, repo, issueNumber) => (await check(owner, repo, issueNumber)).state === "open",
-  };
+  return { check };
 }

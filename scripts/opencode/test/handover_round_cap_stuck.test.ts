@@ -18,7 +18,7 @@ import { kickReasonOf } from "../src/kick.ts";
 import { ownerUnreadableError } from "../src/repo_settings_owner.ts";
 import { recordPendingHandover, resumePendingHandoffs } from "../src/review_handover_pending.ts";
 import { MemoryReviewJobStore, type ReviewJobRecord } from "../src/review_jobs.ts";
-import { createCapIssueSession } from "../src/round_cap_issue.ts";
+import { createCapIssueSession, requireOpenCapIssue } from "../src/round_cap_issue.ts";
 import { stuckMarker } from "../src/stuck.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
 import {
@@ -2373,7 +2373,9 @@ describe("round-cap sit repair atomicity and idempotence (#1461)", () => {
 });
 
 describe("round-cap cap sits require a live open issue (#1465)", () => {
-  type IssueForge = { getIssue: (owner: string, repo: string, number: number) => Promise<unknown> };
+  type IssueForge = {
+    getIssue: (owner: string, repo: string, number: number, signal?: AbortSignal) => Promise<unknown>;
+  };
 
   function issueForge(getIssue: IssueForge["getIssue"]): IssueForge {
     return { getIssue };
@@ -2809,6 +2811,68 @@ describe("round-cap cap sits require a live open issue (#1465)", () => {
     expect(peak).toBeLessThanOrEqual(2);
     expect(groups.needs_kick.some((item) => item.number === ISSUE)).toBe(false);
     expect(groups.needs_kick.some((item) => item.number === ISSUE + 1)).toBe(true);
+  });
+
+  test("timed-out issue lookups receive an abort signal and cancellation stays a timeout", async () => {
+    let seen: AbortSignal | undefined;
+    const session = createCapIssueSession({
+      lookup: async (_owner, _repo, _number, signal) => {
+        seen = signal;
+        return await new Promise<never>((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+        });
+      },
+      timeoutMs: 30,
+    });
+    expect(await session.check(OWNER, REPO, ISSUE)).toEqual({ state: "unknown", why: "timeout" });
+    expect(seen).toBeInstanceOf(AbortSignal);
+    expect(seen?.aborted).toBe(true);
+
+    let confirmSignal: AbortSignal | undefined;
+    const confirmation = await requireOpenCapIssue(
+      {
+        getIssue: async (_owner: string, _repo: string, _number: number, signal?: AbortSignal) => {
+          confirmSignal = signal;
+          return await new Promise<never>((_resolve, reject) => {
+            signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+          });
+        },
+      },
+      "github",
+      OWNER,
+      REPO,
+      ISSUE,
+      30
+    );
+    expect(confirmation).toEqual({ ok: false, unavailable: true, why: "timeout" });
+    expect(confirmSignal).toBeInstanceOf(AbortSignal);
+    expect(confirmSignal?.aborted).toBe(true);
+  });
+
+  test("board clicks pass an abort signal through the forge issue lookup", async () => {
+    const store = new MemoryReviewJobStore();
+    await seedConflictTerminal(store);
+    let seen: AbortSignal | undefined;
+    const handler = boardHandler(store, "gitea", {
+      getIssue: async (_owner, _repo, number, signal) => {
+        seen = signal;
+        return { number, state: "open" };
+      },
+    });
+    const res = await handler(
+      new Request("https://board.test/api/board/kick", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Forwarded-User": "operator",
+          Authorization: "Bearer tok",
+        },
+        body: JSON.stringify({ owner: OWNER, repo: REPO, number: ISSUE, kick: "stuck" }),
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(seen).toBeInstanceOf(AbortSignal);
+    expect(seen?.aborted).toBe(false);
   });
 
   test("Gitea: eligible open sit at generation zero kicks once; close after display refuses without expectations", async () => {

@@ -752,15 +752,22 @@ export class GithubAPI {
     };
   }
 
-  private async request<T>(method: string, path: string, body?: unknown, target?: GithubTokenTarget): Promise<T> {
-    return (await this.requestFull<T>(method, path, body, target)).body;
+  private async request<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    target?: GithubTokenTarget,
+    signal?: AbortSignal
+  ): Promise<T> {
+    return (await this.requestFull<T>(method, path, body, target, signal)).body;
   }
 
   private async requestFull<T>(
     method: string,
     path: string,
     body?: unknown,
-    target?: GithubTokenTarget
+    target?: GithubTokenTarget,
+    signal?: AbortSignal
   ): Promise<{ body: T; headers: Headers }> {
     const url = `${this.base}${path}`;
     const resolvedTarget = target ?? repoTargetFromPath(path);
@@ -774,11 +781,16 @@ export class GithubAPI {
           method,
           headers: this.headerRecord(token),
           body: body !== undefined ? JSON.stringify(body) : undefined,
-          // Only the PR-detail GET carries the bounded timeout signal:
-          // a stall then surfaces as a `TimeoutError` from this request
-          // (fetch and body read alike) that the PR-read deferral
-          // recognises. All other endpoints are unchanged.
-          ...(isGithubPrDetailGet(method, path) ? { signal: AbortSignal.timeout(this.prDetailTimeoutMs) } : {}),
+          // The PR-detail GET carries the bounded timeout signal; a caller may
+          // pass its own signal instead (bounded issue lookups). A stall then
+          // surfaces from this request (fetch and body read alike) as a
+          // timeout/abort error the caller recognises. Other endpoints carry
+          // no signal unless the caller supplies one.
+          ...(signal
+            ? { signal }
+            : isGithubPrDetailGet(method, path)
+              ? { signal: AbortSignal.timeout(this.prDetailTimeoutMs) }
+              : {}),
         },
         resolvedTarget
       );
@@ -894,8 +906,8 @@ export class GithubAPI {
     return decodeTail(new Uint8Array(await res.arrayBuffer()), maxBytes);
   }
 
-  private get<T>(path: string, target?: GithubTokenTarget) {
-    return this.request<T>("GET", path, undefined, target);
+  private get<T>(path: string, target?: GithubTokenTarget, signal?: AbortSignal) {
+    return this.request<T>("GET", path, undefined, target, signal);
   }
   private post<T>(path: string, body: unknown, target?: GithubTokenTarget) {
     return this.request<T>("POST", path, body, target);
@@ -1403,8 +1415,10 @@ export class GithubAPI {
     }
   }
 
-  async getIssue(owner: string, repo: string, index: number): Promise<Task> {
-    return toTask(await this.get<GithubIssue>(`/repos/${this.repoPath(owner, repo)}/issues/${index}`));
+  async getIssue(owner: string, repo: string, index: number, signal?: AbortSignal): Promise<Task> {
+    return toTask(
+      await this.get<GithubIssue>(`/repos/${this.repoPath(owner, repo)}/issues/${index}`, undefined, signal)
+    );
   }
 
   /**
