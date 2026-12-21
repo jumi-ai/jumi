@@ -238,7 +238,7 @@ describe("admit-next drain with the real getBranch shape (#1035)", () => {
   test("a thrown drain keeps the obligation with backoff", async () => {
     const slots = new MemoryStrictRefreshSlotStore();
     await slots.ensureAdmitNextDue("o", "r", "main", 1_000);
-    const { api } = forge({ pulls: [] });
+    const { api } = forge({ pulls: [jumiPull(100)] });
     (api as { getRepo: () => Promise<unknown> }).getRepo = async () => ({
       get full_name(): string {
         throw new Error("drain blew up");

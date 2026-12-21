@@ -230,12 +230,16 @@ export interface StrictRefreshSlotStore {
   listNeedsKick(): Promise<StrictRefreshSlot[]>;
   /** Branches with an admit-next obligation due. */
   listAdmitNextDue(nowMs: number): Promise<Array<{ owner: string; repo: string; baseBranch: string }>>;
+  listAdmitNextDueFenced?(
+    nowMs: number
+  ): Promise<Array<{ owner: string; repo: string; baseBranch: string; generation: number }>>;
   /**
    * Consume a due admit-next obligation after one bounded drain attempt,
-   * whether or not a candidate was ready. A later push or stop re-creates
-   * it. Returns true when an obligation was cleared.
+   * whether or not a candidate was ready. With `expectedGeneration`, clears
+   * only the selected free obligation, never a newer wake/holder. Returns
+   * true when an obligation was cleared.
    */
-  consumeAdmitNext(owner: string, repo: string, baseBranch: string): Promise<boolean>;
+  consumeAdmitNext(owner: string, repo: string, baseBranch: string, expectedGeneration?: number): Promise<boolean>;
 }
 
 function slotKey(owner: string, repo: string, baseBranch: string): string {
@@ -396,7 +400,7 @@ export class MemoryStrictRefreshSlotStore implements StrictRefreshSlotStore {
   private readonly terminals = new Map<string, StrictRefreshTerminal>();
   private readonly admitNext = new Map<
     string,
-    { owner: string; repo: string; baseBranch: string; dueAtMs: number; attempts?: number }
+    { owner: string; repo: string; baseBranch: string; dueAtMs: number; attempts?: number; generation: number }
   >();
   private chain = Promise.resolve();
   private nextGeneration = 1;
@@ -408,6 +412,11 @@ export class MemoryStrictRefreshSlotStore implements StrictRefreshSlotStore {
       () => undefined
     );
     return run;
+  }
+
+  private setAdmitNext(owner: string, repo: string, baseBranch: string, dueAtMs: number): void {
+    const entry = { owner, repo, baseBranch, dueAtMs, generation: this.nextGeneration++ };
+    this.admitNext.set(slotKey(owner, repo, baseBranch), entry);
   }
 
   private withDefaults(slot: StrictRefreshSlot): StrictRefreshSlot {
@@ -497,7 +506,7 @@ export class MemoryStrictRefreshSlotStore implements StrictRefreshSlotStore {
       const slot = this.slots.get(key);
       const dueAtMs = opts?.nowMs ?? Date.now();
       this.slots.delete(key);
-      if (slot?.admitNextDeferred) this.admitNext.set(key, { owner, repo, baseBranch, dueAtMs });
+      if (slot?.admitNextDeferred) this.setAdmitNext(owner, repo, baseBranch, dueAtMs);
       if (opts?.terminal) this.terminals.set(key, { ...opts.terminal, atMs: dueAtMs });
     });
   }
@@ -518,7 +527,7 @@ export class MemoryStrictRefreshSlotStore implements StrictRefreshSlotStore {
       if (opts?.expectedGeneration !== undefined && (slot.generation ?? 0) !== opts.expectedGeneration) return false;
       const dueAtMs = opts?.nowMs ?? Date.now();
       this.slots.delete(key);
-      if (slot.admitNextDeferred || slot.pendingJob) this.admitNext.set(key, { owner, repo, baseBranch, dueAtMs });
+      if (slot.admitNextDeferred || slot.pendingJob) this.setAdmitNext(owner, repo, baseBranch, dueAtMs);
       if (opts?.terminal) this.terminals.set(key, { ...opts.terminal, atMs: dueAtMs });
       return true;
     });
@@ -631,7 +640,7 @@ export class MemoryStrictRefreshSlotStore implements StrictRefreshSlotStore {
       const slot = this.slots.get(key);
       if (slot && (slot.generation ?? 0) !== expectedGeneration) return false;
       if (slot) this.slots.delete(key);
-      this.admitNext.set(key, { owner, repo, baseBranch, dueAtMs: nowMs ?? Date.now() });
+      this.setAdmitNext(owner, repo, baseBranch, nowMs ?? Date.now());
       return true;
     });
   }
@@ -642,7 +651,7 @@ export class MemoryStrictRefreshSlotStore implements StrictRefreshSlotStore {
       // Never touch a held slot: the holder's pending/retry obligation owns
       // the retry, and callers rely on the false return to skip deferring.
       if (this.slots.has(key)) return false;
-      this.admitNext.set(key, { owner, repo, baseBranch, dueAtMs: nowMs ?? Date.now() });
+      this.setAdmitNext(owner, repo, baseBranch, nowMs ?? Date.now());
       return true;
     });
   }
@@ -653,7 +662,7 @@ export class MemoryStrictRefreshSlotStore implements StrictRefreshSlotStore {
       const now = nowMs ?? Date.now();
       const slot = this.slots.get(key);
       if (slot) Object.assign(slot, { admitNextDeferred: true, updatedAtMs: now });
-      else this.admitNext.set(key, { owner, repo, baseBranch, dueAtMs: now });
+      else this.setAdmitNext(owner, repo, baseBranch, now);
       return true;
     });
   }
@@ -683,8 +692,27 @@ export class MemoryStrictRefreshSlotStore implements StrictRefreshSlotStore {
     );
   }
 
-  async consumeAdmitNext(owner: string, repo: string, baseBranch: string): Promise<boolean> {
-    return this.locked(() => this.admitNext.delete(slotKey(owner, repo, baseBranch)));
+  async listAdmitNextDueFenced(
+    nowMs: number
+  ): Promise<Array<{ owner: string; repo: string; baseBranch: string; generation: number }>> {
+    return this.locked(() =>
+      [...this.admitNext.values()]
+        .filter((r) => r.dueAtMs <= nowMs)
+        .map(({ owner, repo, baseBranch, generation }) => ({ owner, repo, baseBranch, generation }))
+    );
+  }
+  async consumeAdmitNext(
+    owner: string,
+    repo: string,
+    baseBranch: string,
+    expectedGeneration?: number
+  ): Promise<boolean> {
+    return this.locked(() => {
+      const key = slotKey(owner, repo, baseBranch);
+      const entry = this.admitNext.get(key);
+      if (!entry || (expectedGeneration !== undefined && entry.generation !== expectedGeneration)) return false;
+      return this.admitNext.delete(key);
+    });
   }
 }
 
@@ -904,7 +932,7 @@ export class PgStrictRefreshSlotStore implements StrictRefreshSlotStore {
              ON CONFLICT (owner, repo, base_branch)
              DO UPDATE SET pr_number = NULL, head_sha = NULL, base_sha = NULL, admitted_at = NULL,
                updated_at = EXCLUDED.updated_at, laps = 0, pending_job = NULL,
-               phase = CASE WHEN ${STRICT_REFRESH_SLOT_TABLE}.admit_next_deferred THEN 'admit-next' ELSE ${STRICT_REFRESH_SLOT_TABLE}.phase END, due_at = CASE WHEN ${STRICT_REFRESH_SLOT_TABLE}.admit_next_deferred THEN EXCLUDED.updated_at ELSE ${STRICT_REFRESH_SLOT_TABLE}.due_at END, admit_next_deferred = FALSE,
+               phase = CASE WHEN ${STRICT_REFRESH_SLOT_TABLE}.admit_next_deferred THEN 'admit-next' ELSE ${STRICT_REFRESH_SLOT_TABLE}.phase END, due_at = CASE WHEN ${STRICT_REFRESH_SLOT_TABLE}.admit_next_deferred THEN EXCLUDED.updated_at ELSE ${STRICT_REFRESH_SLOT_TABLE}.due_at END, generation = CASE WHEN ${STRICT_REFRESH_SLOT_TABLE}.admit_next_deferred THEN GREATEST(${STRICT_REFRESH_SLOT_TABLE}.generation + 1, nextval('strict_refresh_generation_seq')) ELSE ${STRICT_REFRESH_SLOT_TABLE}.generation END, admit_next_deferred = FALSE,
                last_terminal_pr = EXCLUDED.last_terminal_pr, last_terminal_head = EXCLUDED.last_terminal_head,
                last_terminal_base = EXCLUDED.last_terminal_base, last_terminal_reason = EXCLUDED.last_terminal_reason,
                last_terminal_at = EXCLUDED.last_terminal_at`,
@@ -922,7 +950,7 @@ export class PgStrictRefreshSlotStore implements StrictRefreshSlotStore {
         } else {
           await tx.unsafe(
             `UPDATE ${STRICT_REFRESH_SLOT_TABLE}
-             SET pr_number = NULL, head_sha = NULL, base_sha = NULL, admitted_at = NULL, updated_at = $4::timestamptz, laps = 0, pending_job = NULL, phase = CASE WHEN admit_next_deferred THEN 'admit-next' ELSE phase END, due_at = CASE WHEN admit_next_deferred THEN $4::timestamptz ELSE due_at END, admit_next_deferred = FALSE
+             SET pr_number = NULL, head_sha = NULL, base_sha = NULL, admitted_at = NULL, updated_at = $4::timestamptz, laps = 0, pending_job = NULL, phase = CASE WHEN admit_next_deferred THEN 'admit-next' ELSE phase END, due_at = CASE WHEN admit_next_deferred THEN $4::timestamptz ELSE due_at END, generation = CASE WHEN admit_next_deferred THEN GREATEST(generation + 1, nextval('strict_refresh_generation_seq')) ELSE generation END, admit_next_deferred = FALSE
              WHERE owner = $1 AND repo = $2 AND base_branch = $3`,
             [owner, repo, baseBranch, nowIso]
           );
@@ -963,7 +991,7 @@ export class PgStrictRefreshSlotStore implements StrictRefreshSlotStore {
               ON CONFLICT (owner, repo, base_branch)
               DO UPDATE SET pr_number = NULL, head_sha = NULL, base_sha = NULL, admitted_at = NULL,
                 updated_at = EXCLUDED.updated_at, laps = 0, pending_job = NULL,
-                phase = CASE WHEN (${STRICT_REFRESH_SLOT_TABLE}.admit_next_deferred OR ${STRICT_REFRESH_SLOT_TABLE}.pending_job IS NOT NULL) THEN 'admit-next' ELSE ${STRICT_REFRESH_SLOT_TABLE}.phase END, due_at = CASE WHEN (${STRICT_REFRESH_SLOT_TABLE}.admit_next_deferred OR ${STRICT_REFRESH_SLOT_TABLE}.pending_job IS NOT NULL) THEN EXCLUDED.updated_at ELSE ${STRICT_REFRESH_SLOT_TABLE}.due_at END, admit_next_deferred = FALSE,
+                phase = CASE WHEN (${STRICT_REFRESH_SLOT_TABLE}.admit_next_deferred OR ${STRICT_REFRESH_SLOT_TABLE}.pending_job IS NOT NULL) THEN 'admit-next' ELSE ${STRICT_REFRESH_SLOT_TABLE}.phase END, due_at = CASE WHEN (${STRICT_REFRESH_SLOT_TABLE}.admit_next_deferred OR ${STRICT_REFRESH_SLOT_TABLE}.pending_job IS NOT NULL) THEN EXCLUDED.updated_at ELSE ${STRICT_REFRESH_SLOT_TABLE}.due_at END, generation = CASE WHEN (${STRICT_REFRESH_SLOT_TABLE}.admit_next_deferred OR ${STRICT_REFRESH_SLOT_TABLE}.pending_job IS NOT NULL) THEN GREATEST(${STRICT_REFRESH_SLOT_TABLE}.generation + 1, nextval('strict_refresh_generation_seq')) ELSE ${STRICT_REFRESH_SLOT_TABLE}.generation END, admit_next_deferred = FALSE,
                 last_terminal_pr = EXCLUDED.last_terminal_pr, last_terminal_head = EXCLUDED.last_terminal_head,
                 last_terminal_base = EXCLUDED.last_terminal_base, last_terminal_reason = EXCLUDED.last_terminal_reason,
                 last_terminal_at = EXCLUDED.last_terminal_at`,
@@ -981,7 +1009,7 @@ export class PgStrictRefreshSlotStore implements StrictRefreshSlotStore {
         } else {
           await tx.unsafe(
             `UPDATE ${STRICT_REFRESH_SLOT_TABLE}
-              SET pr_number = NULL, head_sha = NULL, base_sha = NULL, admitted_at = NULL, updated_at = $4::timestamptz, laps = 0, pending_job = NULL, phase = CASE WHEN (admit_next_deferred OR pending_job IS NOT NULL) THEN 'admit-next' ELSE phase END, due_at = CASE WHEN (admit_next_deferred OR pending_job IS NOT NULL) THEN $4::timestamptz ELSE due_at END, admit_next_deferred = FALSE
+              SET pr_number = NULL, head_sha = NULL, base_sha = NULL, admitted_at = NULL, updated_at = $4::timestamptz, laps = 0, pending_job = NULL, phase = CASE WHEN (admit_next_deferred OR pending_job IS NOT NULL) THEN 'admit-next' ELSE phase END, due_at = CASE WHEN (admit_next_deferred OR pending_job IS NOT NULL) THEN $4::timestamptz ELSE due_at END, generation = CASE WHEN (admit_next_deferred OR pending_job IS NOT NULL) THEN GREATEST(generation + 1, nextval('strict_refresh_generation_seq')) ELSE generation END, admit_next_deferred = FALSE
               WHERE owner = $1 AND repo = $2 AND base_branch = $3`,
             [owner, repo, baseBranch, nowIso]
           );
@@ -1255,7 +1283,7 @@ export class PgStrictRefreshSlotStore implements StrictRefreshSlotStore {
         if (row?.pr_number != null && Number(row.generation ?? 1) !== expectedGeneration) return false;
         const nowIso = new Date(nowMs ?? Date.now()).toISOString();
         await tx.unsafe(
-          `UPDATE ${STRICT_REFRESH_SLOT_TABLE} SET pr_number = NULL, head_sha = NULL, base_sha = NULL, admitted_at = NULL, updated_at = $4::timestamptz, laps = 0, pending_job = NULL, phase = 'admit-next', due_at = $4::timestamptz, retry_marker = NULL, last_error = NULL, admit_next_deferred = FALSE WHERE owner = $1 AND repo = $2 AND base_branch = $3`,
+          `UPDATE ${STRICT_REFRESH_SLOT_TABLE} SET pr_number = NULL, head_sha = NULL, base_sha = NULL, admitted_at = NULL, updated_at = $4::timestamptz, laps = 0, pending_job = NULL, phase = 'admit-next', due_at = $4::timestamptz, retry_marker = NULL, last_error = NULL, admit_next_deferred = FALSE, generation = GREATEST(generation + 1, nextval('strict_refresh_generation_seq')) WHERE owner = $1 AND repo = $2 AND base_branch = $3`,
           [owner, repo, baseBranch, nowIso]
         );
         const created = asRows<{ one: unknown }>(
@@ -1266,7 +1294,7 @@ export class PgStrictRefreshSlotStore implements StrictRefreshSlotStore {
         );
         if (created.length === 0) {
           await tx.unsafe(
-            `INSERT INTO ${STRICT_REFRESH_SLOT_TABLE} (owner, repo, base_branch, phase, due_at, updated_at, generation) VALUES ($1, $2, $3, 'admit-next', $4::timestamptz, $4::timestamptz, $5)`,
+            `INSERT INTO ${STRICT_REFRESH_SLOT_TABLE} (owner, repo, base_branch, phase, due_at, updated_at, generation) VALUES ($1, $2, $3, 'admit-next', $4::timestamptz, $4::timestamptz, GREATEST($5::bigint + 1, nextval('strict_refresh_generation_seq')))`,
             [owner, repo, baseBranch, nowIso, expectedGeneration]
           );
         }
@@ -1286,7 +1314,7 @@ export class PgStrictRefreshSlotStore implements StrictRefreshSlotStore {
         // for held branches.
         const updated = asRows<{ one: unknown }>(
           await tx.unsafe(
-            `UPDATE ${STRICT_REFRESH_SLOT_TABLE} SET phase = 'admit-next', due_at = $4::timestamptz, updated_at = $4::timestamptz, laps = 0, retry_marker = NULL, last_error = NULL WHERE owner = $1 AND repo = $2 AND base_branch = $3 AND pr_number IS NULL RETURNING 1 AS one`,
+            `UPDATE ${STRICT_REFRESH_SLOT_TABLE} SET phase = 'admit-next', due_at = $4::timestamptz, updated_at = $4::timestamptz, laps = 0, retry_marker = NULL, last_error = NULL, generation = GREATEST(generation + 1, nextval('strict_refresh_generation_seq')) WHERE owner = $1 AND repo = $2 AND base_branch = $3 AND pr_number IS NULL RETURNING 1 AS one`,
             [owner, repo, baseBranch, nowIso]
           )
         );
@@ -1300,7 +1328,7 @@ export class PgStrictRefreshSlotStore implements StrictRefreshSlotStore {
         // A held slot owns the branch: leave the wake to the holder path.
         if (existing.length > 0) return false;
         await tx.unsafe(
-          `INSERT INTO ${STRICT_REFRESH_SLOT_TABLE} (owner, repo, base_branch, phase, due_at, updated_at) VALUES ($1, $2, $3, 'admit-next', $4::timestamptz, $4::timestamptz) ON CONFLICT (owner, repo, base_branch) DO NOTHING`,
+          `INSERT INTO ${STRICT_REFRESH_SLOT_TABLE} (owner, repo, base_branch, phase, due_at, updated_at, generation) VALUES ($1, $2, $3, 'admit-next', $4::timestamptz, $4::timestamptz, nextval('strict_refresh_generation_seq')) ON CONFLICT (owner, repo, base_branch) DO NOTHING`,
           [owner, repo, baseBranch, nowIso]
         );
         const check = asRows<{ pr_number: unknown }>(
@@ -1330,7 +1358,7 @@ export class PgStrictRefreshSlotStore implements StrictRefreshSlotStore {
         );
         if (flagged.length > 0) return true;
         await tx.unsafe(
-          `INSERT INTO ${STRICT_REFRESH_SLOT_TABLE} (owner, repo, base_branch, phase, due_at, updated_at, admit_next_deferred) VALUES ($1, $2, $3, 'admit-next', $4::timestamptz, $4::timestamptz, FALSE) ON CONFLICT (owner, repo, base_branch) DO UPDATE SET phase = 'admit-next', due_at = $4::timestamptz, updated_at = $4::timestamptz, laps = 0, retry_marker = NULL, last_error = NULL, admit_next_deferred = FALSE`,
+          `INSERT INTO ${STRICT_REFRESH_SLOT_TABLE} (owner, repo, base_branch, phase, due_at, updated_at, admit_next_deferred, generation) VALUES ($1, $2, $3, 'admit-next', $4::timestamptz, $4::timestamptz, FALSE, nextval('strict_refresh_generation_seq')) ON CONFLICT (owner, repo, base_branch) DO UPDATE SET phase = 'admit-next', due_at = $4::timestamptz, updated_at = $4::timestamptz, laps = 0, retry_marker = NULL, last_error = NULL, admit_next_deferred = FALSE, generation = GREATEST(${STRICT_REFRESH_SLOT_TABLE}.generation + 1, nextval('strict_refresh_generation_seq'))`,
           [owner, repo, baseBranch, nowIso]
         );
         return true;
@@ -1415,19 +1443,41 @@ export class PgStrictRefreshSlotStore implements StrictRefreshSlotStore {
     }
   }
 
-  async consumeAdmitNext(owner: string, repo: string, baseBranch: string): Promise<boolean> {
+  async listAdmitNextDueFenced(
+    nowMs: number
+  ): Promise<Array<{ owner: string; repo: string; baseBranch: string; generation: number }>> {
+    try {
+      const rows = asRows<{ owner: unknown; repo: unknown; base_branch: unknown; generation: unknown }>(
+        await this.sql.unsafe(
+          `SELECT owner, repo, base_branch, generation FROM ${STRICT_REFRESH_SLOT_TABLE} WHERE phase = 'admit-next' AND (due_at IS NULL OR due_at <= $1::timestamptz)`,
+          [new Date(nowMs).toISOString()]
+        )
+      );
+      return rows.map((row) => ({
+        owner: String(row.owner),
+        repo: String(row.repo),
+        baseBranch: String(row.base_branch),
+        generation: Number(row.generation ?? 1),
+      }));
+    } catch (err) {
+      wrapSqlError(err);
+    }
+  }
+
+  async consumeAdmitNext(
+    owner: string,
+    repo: string,
+    baseBranch: string,
+    expectedGeneration?: number
+  ): Promise<boolean> {
     try {
       return await this.withSlotLock(owner, repo, baseBranch, async (tx) => {
-        // Clear the obligation in place instead of DELETEing the row: the
-        // row also carries last_terminal_* evidence (written by
-        // release/releaseIfHolder and preserved by releaseToAdmitNext), and
-        // Memory keeps that evidence in a separate map that consume does
-        // not touch. A just-admitted holder is phase 'held', so the guard
-        // keeps the consume a no-op for it.
+        // Clear the obligation in place instead of DELETEing the row: it
+        // carries last_terminal_* evidence and Memory keeps that separately.
         const cleared = asRows<{ one: unknown }>(
           await tx.unsafe(
-            `UPDATE ${STRICT_REFRESH_SLOT_TABLE} SET phase = 'held', due_at = NULL, updated_at = $4::timestamptz, retry_marker = NULL, last_error = NULL WHERE owner = $1 AND repo = $2 AND base_branch = $3 AND phase = 'admit-next' RETURNING 1 AS one`,
-            [owner, repo, baseBranch, new Date().toISOString()]
+            `UPDATE ${STRICT_REFRESH_SLOT_TABLE} SET phase = 'held', due_at = NULL, updated_at = $4::timestamptz, retry_marker = NULL, last_error = NULL WHERE owner = $1 AND repo = $2 AND base_branch = $3 AND phase = 'admit-next' AND pr_number IS NULL AND ($5::bigint IS NULL OR generation = $5) RETURNING 1 AS one`,
+            [owner, repo, baseBranch, new Date().toISOString(), expectedGeneration ?? null]
           )
         );
         return cleared.length > 0;
