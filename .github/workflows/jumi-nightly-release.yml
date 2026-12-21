@@ -185,10 +185,32 @@ jobs:
           # conflicting reservation holds the night here — nothing
           # further is written and this night's own target never runs.
           if ! RECONCILE_JSON="$(bun src/nightly_release.ts reconcile-releases --reviewer-image "${REVIEWER_IMAGE}" --worker-image "${WORKER_IMAGE}" 2>"${ARTIFACT_DIR}/reconcile-err.txt")"; then
+            # `unknown` still prints the structured outcome JSON on
+            # stdout before exiting nonzero: reservations finished
+            # earlier in the same reconcile (notably resumed overrides,
+            # whose rolling-issue comment is lost forever once the
+            # release is published) and the sanitized detail are read
+            # back from it here. The stderr file is only the fallback
+            # reason for a crash before any JSON was printed.
             REASON="reconcile-releases-unknown: $(cat "${ARTIFACT_DIR}/reconcile-err.txt")"
+            DETAIL=""
+            RESUMED_VERSIONS=""
+            RESUMED_OVERRIDE_VERSIONS=""
+            if [ -n "${RECONCILE_JSON}" ] && printf '%s' "${RECONCILE_JSON}" | jq -e '.resumed | type == "array"' > /dev/null 2>&1; then
+              printf '%s' "${RECONCILE_JSON}" > "${RUNNER_TEMP}/reconcile.json"
+              RESUMED_VERSIONS="$(printf '%s' "${RECONCILE_JSON}" | jq -r '[.resumed[].version] | join(",")')"
+              RESUMED_OVERRIDE_VERSIONS="$(printf '%s' "${RECONCILE_JSON}" | jq -r '[.resumed[] | select(.override) | .version] | join(",")')"
+              DETAIL="$(printf '%s' "${RECONCILE_JSON}" | jq -r '.detail // empty')"
+            fi
             gout "decision=inconclusive"
-            gout "reason=${REASON}"
             gout "target-sha="
+            gout "resumed-versions=${RESUMED_VERSIONS}"
+            gout "resumed-override-versions=${RESUMED_OVERRIDE_VERSIONS}"
+            if [ -n "${DETAIL}" ]; then
+              gout "partial-report=${DETAIL}"
+              REASON="reconcile-releases-unknown: ${DETAIL}"
+            fi
+            gout "reason=${REASON}"
             printf '%s' "${SKIPPED_JSON}" > "${ARTIFACT_DIR}/skipped.json"
             write_summary inconclusive "${REASON}"
             exit 0

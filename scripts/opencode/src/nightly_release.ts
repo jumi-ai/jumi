@@ -76,6 +76,7 @@ import {
 } from "./release_override.ts";
 import { validateGatePublicationBinding } from "./release_publication.ts";
 import { reconcileRemoteReleases } from "./release_resume.ts";
+import { SafeDetailError } from "./safe_detail.ts";
 
 export {
   buildOverrideIssueComment,
@@ -911,7 +912,7 @@ async function main(args: string[]): Promise<void> {
         // rebuild from the allocation base of the tuple SHA instead.
         const body = releaseBodyFromAllocationBase(repoDir, tuple.sha, tuple.version);
         if (body === null) {
-          throw new Error(
+          throw new SafeDetailError(
             `no release plan for resumed tag ${tuple.version} at ${tuple.sha}; refusing to invent release notes`
           );
         }
@@ -920,11 +921,17 @@ async function main(args: string[]): Promise<void> {
           : body;
       },
     });
+    // The structured outcome always reaches stdout first — including
+    // on `unknown`, exiting 2 only afterwards: reservations finished
+    // earlier in the same reconcile (`.resumed`, notably resumed
+    // overrides whose comment is lost forever once published) and
+    // the sanitized `.detail` must survive into the workflow's
+    // failure branch, not just the stderr line.
+    process.stdout.write(`${JSON.stringify(outcome)}\n`);
     if (outcome.kind === "unknown") {
       process.stderr.write(`reconcile-releases unknown: ${outcome.detail}\n`);
       process.exit(2);
     }
-    process.stdout.write(`${JSON.stringify(outcome)}\n`);
     return;
   }
   if (command === "verdict-record") {

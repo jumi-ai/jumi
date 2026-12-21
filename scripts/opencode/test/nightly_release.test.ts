@@ -483,6 +483,59 @@ describe("nightly evaluate CLI", () => {
   });
 });
 
+describe("nightly reconcile-releases CLI", () => {
+  test("an unknown enumeration still prints the structured outcome JSON before exiting nonzero", async () => {
+    // The workflow's failure branch parses stdout even when the CLI
+    // exits 2 for `unknown`: reservations finished earlier in the
+    // same reconcile (`.resumed`, notably resumed overrides) and the
+    // sanitized `.detail` must survive, not just the stderr line.
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => Response.json({ message: "boom" }, { status: 502 }),
+    });
+    try {
+      const proc = Bun.spawn(
+        [
+          "bun",
+          "src/nightly_release.ts",
+          "reconcile-releases",
+          "--reviewer-image",
+          "ghcr.io/jumi-ai/jumi-reviewer",
+          "--worker-image",
+          "ghcr.io/jumi-ai/jumi-worker",
+        ],
+        {
+          cwd: join(repoRoot, "scripts", "opencode"),
+          env: {
+            ...process.env,
+            GITHUB_TOKEN: "test-token",
+            GITHUB_REPOSITORY: "jumi-ai/jumi",
+            GITHUB_API_URL: `http://127.0.0.1:${server.port}`,
+            GHCR_API_URL: `http://127.0.0.1:${server.port}`,
+            RELEASE_OVERRIDE_ACTORS: "",
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        }
+      );
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      expect(code).toBe(2);
+      const outcome = JSON.parse(stdout) as { kind: string; resumed: unknown[]; detail: string };
+      expect(outcome).toMatchObject({ kind: "unknown", resumed: [] });
+      expect(outcome.detail).toContain("release enumeration");
+      expect(outcome.detail).not.toContain("boom");
+      expect(stderr).toContain("reconcile-releases unknown:");
+    } finally {
+      server.stop(true);
+    }
+  });
+});
+
 describe("rolling release-blocked issue", () => {
   const bodyOpts = {
     outcome: "fail" as const,
@@ -967,6 +1020,15 @@ describe("nightly releasable target", () => {
     expect(yaml).toContain('printf \'%s\' "${RECONCILE_JSON}" > "${RUNNER_TEMP}/reconcile.json"');
     expect(yaml).not.toContain('"${ARTIFACT_DIR}/reconcile.json"');
     expect(yaml).toContain("jq -c '.resumed[] | select(.override)' \"${RUNNER_TEMP}/reconcile.json\"");
+    // An `unknown` reconcile exits nonzero but still prints its
+    // structured outcome: the failure branch parses `.resumed` back
+    // into the comment inputs (persisting the record for the comment
+    // step) and carries `.detail` as the partial report, instead of
+    // dropping already-finished resumed overrides with the outcome.
+    expect(yaml).toContain("jq -e '.resumed | type == \"array\"'");
+    expect(yaml).toContain('gout "resumed-versions=${RESUMED_VERSIONS}"');
+    expect(yaml).toContain('gout "resumed-override-versions=${RESUMED_OVERRIDE_VERSIONS}"');
+    expect(yaml).toContain('gout "partial-report=${DETAIL}"');
   });
 
   test("gate step outputs flatten newlines so multi-line reasons cannot break the output file", async () => {

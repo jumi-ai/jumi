@@ -6,6 +6,7 @@
  */
 
 import { createGitHubReleaseClient, type GitHubRef, PROMOTE_DIGEST_RE, safeShaEcho } from "./release_publication.ts";
+import { SafeDetailError } from "./safe_detail.ts";
 import { compareVersions, parseVersionTag } from "./semver.ts";
 
 /** Machine-readable tuple carried in the reserved annotated tag's message. */
@@ -142,13 +143,13 @@ export async function reserveReleaseTag(opts: {
     if (peeledSha.trim().toLowerCase() !== sha) {
       // Both SHAs are forge/caller text in an error that can reach a
       // hold report: echo only the validated 40-hex shape.
-      throw new Error(
+      throw new SafeDetailError(
         `tag reserve conflict: refusing to move immutable tag ${version} from ${safeShaEcho(peeledSha)} to ${safeShaEcho(opts.sha)}`
       );
     }
     const tuple = parseReleaseTagTuple(message);
     if (opts.expectedTuple && !releaseTagTupleMatches(tuple, opts.expectedTuple)) {
-      throw new Error(
+      throw new SafeDetailError(
         `tag reserve conflict: existing tag ${version} does not carry the bound tuple (${describeParsedTuple(tuple)}); ` +
           `expected version=${version} sha=${sha} reviewer=${opts.expectedTuple.reviewerDigest.trim()} worker=${opts.expectedTuple.workerDigest.trim()}`
       );
@@ -161,11 +162,11 @@ export async function reserveReleaseTag(opts: {
     try {
       parsed = JSON.parse(text) as GitHubRef;
     } catch {
-      throw new Error(`GitHub ref tags/${version} returned invalid JSON`);
+      throw new SafeDetailError(`GitHub ref tags/${version} returned invalid JSON`);
     }
     const refSha = parsed.object?.sha ?? "";
     const refType = parsed.object?.type ?? "";
-    if (!refSha) throw new Error(`GitHub ref tags/${version} is missing object sha`);
+    if (!refSha) throw new SafeDetailError(`GitHub ref tags/${version} is missing object sha`);
     return { refSha, refType };
   };
 
@@ -175,7 +176,7 @@ export async function reserveReleaseTag(opts: {
     return validateExisting(refSha, refType);
   }
   if (existingRef.status !== 404) {
-    throw new Error(`GitHub API GET ${refPath} → ${existingRef.status} (${existingRef.text.length} bytes)`);
+    throw new SafeDetailError(`GitHub API GET ${refPath} → ${existingRef.status} (${existingRef.text.length} bytes)`);
   }
   const tagObj = await request("POST", "/git/tags", {
     tag: version,
@@ -184,20 +185,17 @@ export async function reserveReleaseTag(opts: {
     type: "commit",
   });
   if (tagObj.status !== 200 && tagObj.status !== 201) {
-    throw new Error(`GitHub API POST /git/tags → ${tagObj.status} (${tagObj.text.length} bytes)`);
+    throw new SafeDetailError(`GitHub API POST /git/tags → ${tagObj.status} (${tagObj.text.length} bytes)`);
   }
   let parsedTag: { sha?: string };
   try {
     parsedTag = JSON.parse(tagObj.text) as { sha?: string };
   } catch {
-    throw new Error("GitHub API POST /git/tags returned invalid JSON");
+    throw new SafeDetailError("GitHub API POST /git/tags returned invalid JSON");
   }
   const tagObjectSha = parsedTag.sha ?? "";
-  if (!tagObjectSha) throw new Error("GitHub API POST /git/tags did not return a tag object sha");
-  const ref = await request("POST", "/git/refs", {
-    ref: `refs/tags/${version}`,
-    sha: tagObjectSha,
-  });
+  if (!tagObjectSha) throw new SafeDetailError("GitHub API POST /git/tags did not return a tag object sha");
+  const ref = await request("POST", "/git/refs", { ref: `refs/tags/${version}`, sha: tagObjectSha });
   if (ref.status === 200 || ref.status === 201) {
     return {
       tagCreated: true,
@@ -208,12 +206,12 @@ export async function reserveReleaseTag(opts: {
   if (ref.status === 422) {
     const retry = await request("GET", refPath);
     if (retry.status !== 200) {
-      throw new Error(`GitHub API POST /git/refs → ${ref.status} (${ref.text.length} bytes)`);
+      throw new SafeDetailError(`GitHub API POST /git/refs → ${ref.status} (${ref.text.length} bytes)`);
     }
     const { refSha, refType } = parseRef(retry.text);
     return validateExisting(refSha, refType);
   }
-  throw new Error(`GitHub API POST /git/refs → ${ref.status} (${ref.text.length} bytes)`);
+  throw new SafeDetailError(`GitHub API POST /git/refs → ${ref.status} (${ref.text.length} bytes)`);
 }
 
 /**
@@ -247,22 +245,22 @@ export async function createPublishedGitHubRelease(opts: {
     try {
       parsed = JSON.parse(existingRelease.text) as { tag_name?: unknown; draft?: unknown };
     } catch {
-      throw new Error(`GitHub API GET /releases/tags/${version} returned invalid JSON`);
+      throw new SafeDetailError(`GitHub API GET /releases/tags/${version} returned invalid JSON`);
     }
     if (parsed.tag_name !== undefined && parsed.tag_name !== version) {
-      throw new Error(
+      throw new SafeDetailError(
         `GitHub Release for ${version} names tag ${safeRemoteTagName(parsed.tag_name)} instead; refusing to treat it as the receipt`
       );
     }
     if (parsed.draft === true) {
-      throw new Error(`a draft Release occupies ${version}; refusing to publish over it`);
+      throw new SafeDetailError(`a draft Release occupies ${version}; refusing to publish over it`);
     }
     if (opts.expectedReleaseDigests && opts.expectedReleaseDigests.length > 0) {
       const recordedBody = (parsed as { body?: unknown }).body;
       for (const expected of opts.expectedReleaseDigests) {
         const needle = `${expected.image}@${expected.digest}`;
         if (typeof recordedBody !== "string" || !recordedBody.includes(needle)) {
-          throw new Error(
+          throw new SafeDetailError(
             `existing Release for ${version} does not record ${expected.side} image ${needle}; refusing to treat it as the receipt`
           );
         }
@@ -271,7 +269,7 @@ export async function createPublishedGitHubRelease(opts: {
     return { releaseCreated: false };
   }
   if (existingRelease.status !== 404) {
-    throw new Error(
+    throw new SafeDetailError(
       `GitHub API GET /releases/tags/${version} → ${existingRelease.status} (${existingRelease.text.length} bytes)`
     );
   }
@@ -289,7 +287,9 @@ export async function createPublishedGitHubRelease(opts: {
     return { releaseCreated: false };
   }
   if (createdRelease.status !== 200 && createdRelease.status !== 201) {
-    throw new Error(`GitHub API POST /releases → ${createdRelease.status} (${createdRelease.text.length} bytes)`);
+    throw new SafeDetailError(
+      `GitHub API POST /releases → ${createdRelease.status} (${createdRelease.text.length} bytes)`
+    );
   }
   return { releaseCreated: true };
 }
@@ -313,7 +313,7 @@ export async function listPublishedReleaseVersions(opts: {
   for (let page = 1; page <= RELEASE_LIST_MAX_PAGES; page += 1) {
     const list = await request("GET", `/releases?per_page=100&page=${page}`);
     if (list.status !== 200) {
-      throw new Error(`GitHub release list -> ${list.status} (${list.text.length} bytes)`);
+      throw new SafeDetailError(`GitHub release list -> ${list.status} (${list.text.length} bytes)`);
     }
     let parsed: unknown;
     try {
@@ -321,21 +321,21 @@ export async function listPublishedReleaseVersions(opts: {
     } catch {
       // Fixed wording only: a thrown SyntaxError quotes the remote
       // input, and this list feeds hold details on the finish path.
-      throw new Error("GitHub release list returned invalid JSON");
+      throw new SafeDetailError("GitHub release list returned invalid JSON");
     }
-    if (!Array.isArray(parsed)) throw new Error("GitHub release list is not an array");
+    if (!Array.isArray(parsed)) throw new SafeDetailError("GitHub release list is not an array");
     for (const entry of parsed) {
       if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
-        throw new Error("GitHub release list entry is malformed");
+        throw new SafeDetailError("GitHub release list entry is malformed");
       }
       const record = entry as { tag_name?: unknown; draft?: unknown };
-      if (typeof record.tag_name !== "string") throw new Error("GitHub release list entry is malformed");
+      if (typeof record.tag_name !== "string") throw new SafeDetailError("GitHub release list entry is malformed");
       if (record.draft === true) continue;
       if (parseVersionTag(record.tag_name)) versions.push(record.tag_name);
     }
     if (parsed.length < 100) return versions;
   }
-  throw new Error(`GitHub release list exceeds the searched pages (bound: ${RELEASE_LIST_MAX_PAGES} pages)`);
+  throw new SafeDetailError(`GitHub release list exceeds the searched pages (bound: ${RELEASE_LIST_MAX_PAGES} pages)`);
 }
 
 /** Highest published semver Release version from a paginated list, or null when none exists. */

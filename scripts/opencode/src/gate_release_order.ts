@@ -20,6 +20,7 @@ import {
   type ReleaseTagTuple,
   reserveReleaseTag,
 } from "./release_receipt.ts";
+import { SafeDetailError } from "./safe_detail.ts";
 import { compareVersions } from "./semver.ts";
 
 type PublishGitHubOutcome = "published" | "already-published" | "conflict";
@@ -173,7 +174,7 @@ async function runPublicationSteps2To6(opts: PublicationStepsOpts & { bump: stri
       };
     }
     if (ensured.kind === "unknown") {
-      throw new Error(
+      throw new SafeDetailError(
         `GHCR version ref create for ${side} ${image}:${expectedVersion} is unknown: ${ensured.detail}; ` +
           `tag ${expectedVersion} stays reserved, no Release created`
       );
@@ -186,7 +187,7 @@ async function runPublicationSteps2To6(opts: PublicationStepsOpts & { bump: stri
     const state = await getGhcrManifestState({ ...ghcrOpts, image, ref: expectedVersion, expectedDigest: digest });
     if (state.kind !== "exact") {
       const pointedAt = state.kind === "conflict" && state.digests.length > 0 ? ` at ${state.digests.join(", ")}` : "";
-      throw new Error(
+      throw new SafeDetailError(
         `publication readback failed: ${side} image ${image}:${expectedVersion} is ${state.kind}${pointedAt}, expected exact ${digest}: ${state.detail}`
       );
     }
@@ -220,13 +221,13 @@ async function runPublicationSteps2To6(opts: PublicationStepsOpts & { bump: stri
       const before = await getGhcrManifestState({ ...ghcrOpts, image, ref: "latest", expectedDigest: digest });
       if (before.kind === "exact") continue;
       if (before.kind === "unknown") {
-        throw new Error(
+        throw new SafeDetailError(
           `latest move for ${side} ${image}:latest is unknown: ${before.detail}; verified Release ${expectedVersion} stays published`
         );
       }
       const put = await putGhcrManifestFromDigest({ ...ghcrOpts, image, ref: "latest", expectedDigest: digest });
       if (put.kind === "unknown") {
-        throw new Error(
+        throw new SafeDetailError(
           `latest move for ${side} ${image}:latest is unknown: ${put.detail}; verified Release ${expectedVersion} stays published`
         );
       }
@@ -234,7 +235,7 @@ async function runPublicationSteps2To6(opts: PublicationStepsOpts & { bump: stri
       if (state.kind !== "exact") {
         const pointedAt =
           state.kind === "conflict" && state.digests.length > 0 ? ` at ${state.digests.join(", ")}` : "";
-        throw new Error(
+        throw new SafeDetailError(
           `latest readback failed: ${side} image ${image}:latest is ${state.kind}${pointedAt}, expected exact ${digest}: ${state.detail}`
         );
       }

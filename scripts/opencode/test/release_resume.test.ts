@@ -4,6 +4,7 @@ import { buildNightlyVerdictRecord, type NightlyVerdictRecord } from "../src/nig
 import { candidateDetail, type ReleaseCandidateInfo, type ReleaseEnumeration } from "../src/partial_release.ts";
 import type { ReleaseTagTuple } from "../src/release_receipt.ts";
 import { type ReconcileDeps, reconcileReleases, reconcileRemoteReleases } from "../src/release_resume.ts";
+import { SafeDetailError, safeDetailFromError } from "../src/safe_detail.ts";
 
 const sha = "c".repeat(40);
 const reviewerDigest = `sha256:${"a".repeat(64)}`;
@@ -86,6 +87,35 @@ function stubDeps(overrides: StubOverrides = {}) {
   return { deps, finished, repaired };
 }
 
+describe("safeDetailFromError classification", () => {
+  test("a tagged producer error survives verbatim; an arbitrary caught error collapses", () => {
+    // A producer wording under no consumer-side heading survives
+    // because the producer tagged it SafeDetailError, not because a
+    // consumer-side list recognised its opening words — a wording
+    // change in any publication module needs no edit here.
+    const tagged = "brand-new producer wording for v1.0.1: frobnicate stalled";
+    expect(safeDetailFromError(new SafeDetailError(tagged))).toBe(tagged);
+    // Arbitrary caught errors are the single untrusted boundary:
+    // unstructured text, raw SyntaxErrors quoting a remote body, and
+    // non-Error throws all collapse to a byte count.
+    const hostile = "<html>502 @evil $(touch pwned)</html>";
+    const caught: unknown[] = [
+      new Error(`some random finish wibble ${hostile}`),
+      new SyntaxError(`Unexpected token '<', "${hostile}" is not valid JSON`),
+      `raw remote string ${hostile}`,
+    ];
+    for (const error of caught) {
+      const detail = safeDetailFromError(error);
+      expect(detail).toMatch(/^publication step failed \(\d+ bytes\)$/);
+      expect(detail).not.toContain("wibble");
+      expect(detail).not.toContain("<html>");
+      expect(detail).not.toContain("@evil");
+      expect(detail).not.toContain("touch");
+      expect(detail).not.toContain("Unexpected");
+    }
+  });
+});
+
 describe("reconcileReleases ordering and holds", () => {
   test("proven candidates finish in ascending order", async () => {
     const { deps, finished } = stubDeps();
@@ -167,8 +197,6 @@ describe("reconcileReleases ordering and holds", () => {
       { detail: `Unexpected token '<', "${hostile}" is not valid JSON`, collapsed: "returned invalid JSON" },
       // A Bun-style SyntaxError from the same bare parse.
       { detail: "JSON Parse error: Unrecognized token '<'", collapsed: "returned invalid JSON" },
-      // Arbitrary unstructured error text with no remote markers.
-      { detail: "some random finish wibble happened", collapsed: "unstructured detail" },
       // A recognised template smuggling remote header text after it.
       {
         detail:
@@ -178,8 +206,6 @@ describe("reconcileReleases ordering and holds", () => {
       },
       // A hostile prefix riding an HTTP-body detail.
       { detail: `${hostile} → 502: ${hostile}`, collapsed: "remote request → 502" },
-      // A plain unstructured prefix on an HTTP-body detail.
-      { detail: "some random wibble → 502: body text here", collapsed: "remote request → 502" },
     ];
     for (const { detail, collapsed } of cases) {
       const { deps, finished } = stubDeps({
@@ -203,11 +229,11 @@ describe("reconcileReleases ordering and holds", () => {
   test("markup riding a known producer phrase never reaches the hold detail", async () => {
     // The forge object.sha echo must not ride a recognised template
     // (`publication readback mismatch: ... resolves to <sha>`) into the
-    // rolling issue. Producers validate their echoes at the source, so
-    // the sanitizer checks the detail category (the template family's
-    // opening words) plus the remote-text marker class: markup tails
-    // collapse to a byte count, while marker-free producer wording
-    // under a known category passes through.
+    // rolling issue. Producers validate their echoes at the source and
+    // tag their failures `SafeDetailError`; the sanitizer backstop
+    // checks only the remote-text marker class: markup tails collapse
+    // to a byte count, while marker-free producer wording passes
+    // through with no consumer-side wording list to keep in sync.
     const smuggled: Array<{ detail: string; forbidden: string[] }> = [
       {
         detail: `publication readback mismatch: tag v1.0.1 resolves to <img src=x onerror=alert(1)>, expected gate target ${sha}`,
@@ -232,8 +258,9 @@ describe("reconcileReleases ordering and holds", () => {
     }
     // The same template with a real 40-hex substitution still passes
     // through unchanged, as does the readback-prefixed missing-object
-    // wording a producer emits: both open with a recognised category,
-    // so a producer wording change needs no matching edit here.
+    // wording a producer emits: both are trusted fixed producer
+    // wording, so a producer wording change needs no matching edit
+    // here.
     const legitimate = [
       `publication readback mismatch: tag v1.0.1 resolves to ${"d".repeat(40)}, expected gate target ${sha}`,
       "publication readback failed: GitHub ref tags/v1.0.1 is missing object sha",
@@ -545,6 +572,46 @@ describe("reconcileReleases stale-latest repair", () => {
     if (outcome.kind !== "hold") throw new Error("expected hold");
     expect(outcome.detail).toContain("reviewer v1.0.1 version ref does not identify one linux/amd64 digest");
     expect(outcome.detail).not.toContain("unstructured detail");
+  });
+
+  test("a proven override resumed before a legacy-repair unknown stays in the unknown outcome", async () => {
+    // The override reservation (v1.0.1) sits below the highest
+    // published legacy release (v1.0.2), so its finish does not
+    // supersede the legacy repair. When that repair then comes back
+    // `unknown`, the outcome must still carry the already-finished
+    // override in `.resumed` (the workflow's comment input) plus the
+    // sanitized detail — dropping either would lose the resumed
+    // override's comment forever, since later nights no longer list
+    // it once its Release exists.
+    const overrideTuple: ReleaseTagTuple = {
+      ...tupleFor("v1.0.1", "42"),
+      overrideActor: "kirmanak",
+      overrideReason: "manual override reason",
+    };
+    const { deps, finished, repaired } = stubDeps({
+      enumeration: legacyEnumeration({
+        candidates: [{ ...candidateFor("v1.0.1", "42"), tuple: overrideTuple }],
+        highestPublished: { version: "v1.0.2", sha: "d".repeat(40), tuple: null },
+      }),
+      legacy: {
+        kind: "unknown",
+        detail: "reviewer latest manifest evidence is uncertain: manifest GET -> 502: <html>body</html>",
+      },
+    });
+    const outcome = await reconcileReleases(deps);
+    expect(finished).toEqual(["v1.0.1"]);
+    expect(repaired).toEqual(["v1.0.2"]);
+    expect(outcome.kind).toBe("unknown");
+    if (outcome.kind !== "unknown") throw new Error("expected unknown");
+    expect(outcome.resumed).toEqual([
+      {
+        version: "v1.0.1",
+        sha,
+        override: { actor: "kirmanak", reason: "manual override reason", runId: "42", attempt: "1" },
+      },
+    ]);
+    expect(outcome.detail).toContain("reviewer latest manifest evidence is uncertain: manifest GET → 502");
+    expect(outcome.detail).not.toContain("<html>");
   });
 
   test("a clear tree with a tuple highest release performs no repair", async () => {

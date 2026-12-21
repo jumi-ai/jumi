@@ -32,6 +32,7 @@ import {
 import { candidateDetail, enumerateRemoteReleaseCandidates, type ReleaseEnumeration } from "./partial_release.ts";
 import type { AllocationSide } from "./release_allocation_check.ts";
 import type { ReleaseTagTuple } from "./release_receipt.ts";
+import { safeDetailFromError } from "./safe_detail.ts";
 import { compareVersions } from "./semver.ts";
 
 interface ResumedRelease {
@@ -70,80 +71,6 @@ function flat(text: string): string {
 }
 
 /**
- * Detail categories a producer may emit, anchored at the start of
- * the (possibly composed) detail. Producers own their templates and
- * validate every echoed field at the source (safe SHA/version/digest/
- * branch/repo echoes), so this list names only each template family's
- * opening words - never the full wording, which would have to be
- * re-encoded here and drift the moment a producer changes a phrase
- * (a lowered detail then collapsed to a byte count). A new wording
- * under an existing opening (e.g. a new publication readback clause,
- * or a new GHCR manifest detail) passes without an edit here.
- * Markup-bearing text is rejected separately by
- * hasRemoteTextMarkers; text under no category is unstructured
- * remote/error text and never reaches the issue. Composed hold
- * details start with the candidate summary (tag ... on ...), so the
- * anchor holds for the whole composition.
- */
-const DETAIL_CATEGORY = new RegExp(
-  [
-    // Resume compositions and sanitizer-emitted fixed outputs.
-    "tag (?:v\\d+\\.\\d+\\.\\d+|\\(invalid\\)) on ",
-    "(?:unproven|provenance unreadable|finish stopped \\((?:conflict|failed)\\))(?:: | \\()",
-    "stale latest for highest published release v\\d+\\.\\d+\\.\\d+:",
-    "resumed v\\d+",
-    "no half-finished release",
-    "the (?:tag carries no release tuple|tuple does not match the tag)",
-    "tuple (?:none|version=)",
-    "newest published Release ",
-    "missing steps:",
-    "post-reservation conflict on (?:reviewer|worker) ",
-    "unstructured detail \\(\\d+ bytes",
-    "remote request (?:\u2192|->) \\d{3}",
-    "returned invalid JSON",
-    // Provenance and verdict producers.
-    "workflow run record is ",
-    "run \\d+ attempt \\d+ (?:belongs to workflow|ran on branch|ran from repository)",
-    "tag tuple run/attempt is not a workflow run id \\+ attempt",
-    "no verdict (?:record for run|artifact)",
-    "verdict (?:record for run|outcome is|artifact)",
-    "multiple verdict artifacts named ",
-    "override verdict does not satisfy today's override rule",
-    // GitHub reads, tag reserve, Release receipt, publication readbacks.
-    "GitHub (?:API|ref tags/|Release |release list|tags list|tag |run |artifact |repo GET)",
-    "publication readback (?:failed|mismatch):",
-    "tag reserve conflict:",
-    "no release plan for resumed tag ",
-    "a draft Release occupies ",
-    "existing Release for ",
-    "Release (?:for |v\\d)",
-    "release enumeration (?:failed|returned invalid JSON)",
-    // GHCR producers, gate step wrappers, and the legacy latest repair.
-    "GHCR (?:version ref create for|token exchange)",
-    "latest (?:move|readback) failed:",
-    "latest move for (?:reviewer|worker) ",
-    "step 3 conflict on (?:reviewer|worker) ",
-    "manifest (?:GET|PUT|header/)",
-    "source manifest ",
-    "authenticated manifest GET ",
-    "missing (?:GHCR|manifest ref)",
-    "expected digest is not sha256:<64 hex>",
-    "invalid GHCR image reference",
-    "(?:index|image) (?:mediaType|body served|with no|child evidence|identifies no|linux/amd64 child|manifest body)",
-    "ambiguous index:",
-    "direct manifest digest ",
-    "(?:reviewer|worker) (?:v\\d+\\.\\d+\\.\\d+ )?(?:version|latest|image) ",
-  ]
-    .map((part) => "^(?:" + part + ")")
-    .join("|")
-);
-
-/** True when the detail opens with a recognised producer category. */
-function isProducerDetail(text: string): boolean {
-  return DETAIL_CATEGORY.test(text);
-}
-
-/**
  * Characters no fixed producer template emits: markup, quotes, shell
  * and markdown metacharacters a remote body could smuggle into the
  * rolling issue. `@` is legitimate only in `image@sha256:<digest>`;
@@ -163,16 +90,20 @@ function hasRemoteTextMarkers(text: string): boolean {
 }
 
 /**
- * Sanitizer for every reconcile detail component and for the
- * composed hold detail (not only the finish detail): only
- * marker-free diagnostics opening with a recognised producer
- * category (see DETAIL_CATEGORY) may reach the rolling issue.
- * A remote body riding an error message after an HTTP status
+ * Backstop sanitizer for every reconcile detail component and for
+ * the composed hold detail (not only the finish detail). Detail
+ * components are internally constructed fixed wording whose echoed
+ * fields the producers validate at the source, and the one raw
+ * boundary — a caught publication error in the `finish` catch
+ * below — is already classified there (`safeDetailFromError`: a
+ * tagged `SafeDetailError` survives, anything else collapses to a
+ * byte count). This backstop therefore needs no producer-wording
+ * allowlist: it only collapses what no fixed template emits. A
+ * remote body riding an error message after an HTTP status
  * (`→ 502: <body>`) collapses to status + byte count (its prefix
  * survives only marker-free); a SyntaxError from a bare
  * JSON.parse, whose message quotes the input, collapses to a fixed
- * invalid-JSON wording; anything else that is not a recognised
- * fixed-wording shape, or carries remote-text markers, collapses
+ * invalid-JSON wording; any other marker-bearing text collapses
  * to a byte count. The raw text stays on stderr in the run log
  * (see the `finish` catch below).
  */
@@ -183,10 +114,9 @@ function sanitizedDetail(detail: string): string {
   if (httpBody) {
     const droppedBytes = new TextEncoder().encode(httpBody[3] ?? "").byteLength;
     const prefix = httpBody[1] ?? "";
-    // The prefix survives only as recognised producer wording: a
-    // marker-free but uncategorised prefix collapses with its body.
-    const recognisedPrefix = DETAIL_CATEGORY.test(prefix);
-    return !prefix.trim() || !recognisedPrefix || hasRemoteTextMarkers(prefix)
+    // The prefix survives only marker-free: a marker-bearing prefix
+    // is itself remote text and collapses with its body.
+    return !prefix.trim() || hasRemoteTextMarkers(prefix)
       ? `remote request → ${httpBody[2]} (${droppedBytes} bytes)`
       : `${prefix}→ ${httpBody[2]} (${droppedBytes} bytes)`;
   }
@@ -197,7 +127,7 @@ function sanitizedDetail(detail: string): string {
   ) {
     return `returned invalid JSON (${byteLength} bytes)`;
   }
-  if (hasRemoteTextMarkers(flattened) || !isProducerDetail(flattened)) {
+  if (hasRemoteTextMarkers(flattened)) {
     return `unstructured detail (${byteLength} bytes; full detail in run log)`;
   }
   return flattened;
@@ -433,9 +363,13 @@ function remoteReconcileDeps(req: ReconcileRemoteRequest): ReconcileDeps {
       } catch (error) {
         const raw = flat(error instanceof Error ? error.message : String(error));
         // Raw error text (which may embed a remote body) stays in the
-        // run log on stderr only; the hold detail is sanitized above.
+        // run log on stderr only. The hold detail is classified at
+        // this single untrusted boundary: a tagged producer error
+        // (`SafeDetailError`, fixed wording with validated echoes)
+        // survives; any other caught error collapses to a byte
+        // count, so no producer-wording allowlist is needed here.
         process.stderr.write(`reconcile finish failed: ${raw}\n`);
-        return { kind: "failed", detail: raw };
+        return { kind: "failed", detail: safeDetailFromError(error) };
       }
     },
     async repairLegacyLatest(version) {
