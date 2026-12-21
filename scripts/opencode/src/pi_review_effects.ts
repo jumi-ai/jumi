@@ -9,7 +9,7 @@ const PI_RECOVERY_STATUS_CONTEXT = REVIEW_CHECK_CONTEXT;
 /** Placeholder description for the running status; never acknowledges a final verdict. */
 const RUNNING_STATUS_DESCRIPTION = "Jumi review is running";
 
-function markerFor(owner: string, repo: string, prNumber: number): string {
+export function markerFor(owner: string, repo: string, prNumber: number): string {
   return `<!-- jumi-review:${owner}/${repo}#${prNumber} -->`;
 }
 
@@ -18,10 +18,10 @@ function loginEquals(a: string | undefined, b: string | undefined): boolean {
   return a.toLowerCase() === b.toLowerCase();
 }
 
-const REVIEWED_COMMIT_RE = /Reviewed commit:\s*`([0-9a-fA-F]{7,40})`/;
-const ROW_MARKER_RE = /<!--\s*jumi-review-row:\s*([^\s>]+)\s*-->/;
+export const REVIEWED_COMMIT_RE = /Reviewed commit:\s*`([0-9a-fA-F]{7,40})`/;
+export const ROW_MARKER_RE = /<!--\s*jumi-review-row:\s*([^\s>]+)\s*-->/;
 const ROW_TARGET_RE = /#jumi-review-row-([^\s#&]+)\s*$/;
-const CHECK_STATE_RE = /<!--\s*jumi-check:\s*(success|failure)(?:\s*;\s*(?:(?!-->).)*?)?\s*-->/i;
+export const CHECK_STATE_RE = /<!--\s*jumi-check:\s*(success|failure)(?:\s*;\s*(?:(?!-->).)*?)?\s*-->/i;
 
 function reviewedHeadOf(body: string): string | undefined {
   const match = REVIEWED_COMMIT_RE.exec(body);

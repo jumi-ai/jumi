@@ -4,13 +4,22 @@ import type { ReviewJobRecord } from "./review_jobs.ts";
 
 // Split from `server.ts` to keep the file-size ratchet green: saved-outcome
 // recovery recomputes the advisory inputs from forge history (excluding the
-// already-published body) so a recovery that sees its own result does not
-// count it as a previous model round.
+// recovering row's own already-published effects) so a recovery that sees
+// its own result does not count it as a previous model round. The strict
+// reconstruction lives in `server_recovery_strict.ts`.
 
 /**
  * Fail-open advisory inputs for a saved-outcome recovery: the previous
  * findings and the distinct completed model round count. An unreadable
  * forge list never fails; callers fall back to direct publication.
+ *
+ * The strict variant (Pi recovery with no usable saved outcome, jumi#1443)
+ * reconstructs history conclusively instead: the recovering row's own
+ * verdict/comment and the inlines it first published are excluded by
+ * row/container attribution (never by body equality, location, link or a
+ * shared SHA alone), separate same-head reviews are preserved, and any
+ * material attribution that cannot be established throws so the caller
+ * withholds the derived outcome instead of guessing.
  */
 export async function resolveSavedOutcomeAdvisoryInputs(
   api: ReviewApi,
@@ -18,20 +27,21 @@ export async function resolveSavedOutcomeAdvisoryInputs(
   botUsername: string,
   opts?: { strict?: boolean }
 ): Promise<{ previousFindings?: string[]; reviewRound?: number }> {
+  if (opts?.strict === true) {
+    try {
+      const { resolveStrictAdvisoryInputs } = await import("./server_recovery_strict.ts");
+      return await resolveStrictAdvisoryInputs(api, row, botUsername);
+    } catch (err) {
+      throw new Error(`pi recovery history unreadable for row ${row.id}: ${(err as Error)?.message ?? String(err)}`);
+    }
+  }
   let previousFindings: string[] | undefined;
   let reviewRound: number | undefined;
-  const strict = opts?.strict === true;
   try {
     const marker = `<!-- jumi-review:${row.owner}/${row.repo}#${row.prNumber} -->`;
-    const comments = strict
-      ? await api.listIssueComments(row.owner, row.repo, row.prNumber)
-      : await api.listIssueComments(row.owner, row.repo, row.prNumber).catch(() => []);
-    const reviews = strict
-      ? await api.listPullReviews(row.owner, row.repo, row.prNumber)
-      : await api.listPullReviews(row.owner, row.repo, row.prNumber).catch(() => []);
-    const inlines = strict
-      ? await api.listPullReviewComments(row.owner, row.repo, row.prNumber, reviews)
-      : await api.listPullReviewComments(row.owner, row.repo, row.prNumber, reviews).catch(() => []);
+    const comments = await api.listIssueComments(row.owner, row.repo, row.prNumber).catch(() => []);
+    const reviews = await api.listPullReviews(row.owner, row.repo, row.prNumber).catch(() => []);
+    const inlines = await api.listPullReviewComments(row.owner, row.repo, row.prNumber, reviews).catch(() => []);
     const { findPreviousReview } = await import("./review_delta.ts");
     const { countDistinctModelRounds } = await import("./review_findings.ts");
     const savedBody = row.resultMarkdown ?? "";
@@ -73,10 +83,7 @@ export async function resolveSavedOutcomeAdvisoryInputs(
       candidates.push({ body, sha });
     }
     reviewRound = countDistinctModelRounds(candidates) + 1;
-  } catch (err) {
-    if (strict) {
-      throw new Error(`pi recovery history unreadable for row ${row.id}: ${(err as Error)?.message ?? String(err)}`);
-    }
+  } catch {
     previousFindings = undefined;
     reviewRound = undefined;
   }

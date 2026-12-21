@@ -2,12 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ServiceConfig } from "../src/config.ts";
 import { settleFollowUpHold } from "../src/hold_settlement.ts";
 import { type PiJobSeams, runPiReviewJob } from "../src/pi_jobs.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import { publishPiPersistedReview } from "../src/pi_recovery_publish.ts";
-import type { Check, Comment, PullFile, PullReview, ReviewApi } from "../src/ports.ts";
+import type { Check, PullReview, ReviewApi } from "../src/ports.ts";
 import { parseRepoSettingsText } from "../src/repo_settings.ts";
 import { derivePublishedReviewOutcome } from "../src/review_effective.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
@@ -19,157 +18,35 @@ import {
   suggestionHoldCompletedDescription,
 } from "../src/suggestion_hold.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
-import { makeBranch, makeComment, makeConfig, makeFile, makeJob, makePR, makeUser } from "./fixtures.ts";
+import { makeBranch, makeComment, makePR, makeUser } from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
 import { makeLoopback } from "./harness/loopback.ts";
 
-const OWNER = "kirmanak";
-const REPO = "demo";
-const BOT = "jumi";
-const RUNNER = "pi:route-a";
-const HEAD = "0123456789abcdef0123456789abcdef01234567";
-
-let nextPr = 7;
-let nextReq = 0;
-
-function cfg(overrides: Partial<ServiceConfig> = {}): ServiceConfig {
-  return makeConfig({
-    forge: "gitea",
-    botUsername: BOT,
-    blockingQuestionAuthors: [],
-    automergeEnabled: false,
-    allowedRepos: [],
-    trustedSenderLogins: [],
-    ...overrides,
-  });
-}
-
-interface ForgeEffects {
-  reviews: PullReview[];
-  comments: Comment[];
-  statuses: Check[];
-  writes: { reviews: number; comments: number; statuses: number };
-}
-
-function effects(): ForgeEffects {
-  return {
-    reviews: [],
-    comments: [],
-    statuses: [],
-    writes: { reviews: 0, comments: 0, statuses: 0 },
-  };
-}
-
-function policyForge(
-  state: ForgeEffects,
-  opts: {
-    ownerYaml?: string;
-    repoYaml?: string;
-    repoError?: string;
-    getPR?: () => Promise<ReturnType<typeof makePR>>;
-    files?: PullFile[];
-    prNumber?: number;
-    listIssueTimeline?: NonNullable<ReviewApi["listIssueTimeline"]>;
-  } = {}
-): ReviewApi {
-  let commentId = 100;
-  return makeReviewApi({
-    getRepo: async (_owner: string, repo: string) => {
-      if (opts.repoError && repo === ".jumi") throw new Error(opts.repoError);
-      // Pre-model GitHub visibility admission (jumi#1356) needs complete
-      // public evidence on the repository detail read.
-      return { default_branch: "main", private: false, visibility: "public" } as never;
-    },
-    getRepoFile: async (_owner: string, repo: string) => {
-      if (opts.repoError && repo === REPO) throw new Error(opts.repoError);
-      if (repo === ".jumi" || repo === "jumi-config") {
-        return opts.ownerYaml !== undefined ? { found: true, content: opts.ownerYaml } : { found: false };
-      }
-      if (repo === REPO) {
-        return opts.repoYaml !== undefined ? { found: true, content: opts.repoYaml } : { found: false };
-      }
-      return { found: false };
-    },
-    getPR: async () =>
-      opts.getPR
-        ? await opts.getPR()
-        : makePR({
-            number: opts.prNumber ?? nextPr,
-            head: makeBranch({ sha: HEAD }),
-            user: makeUser({ login: "alice" }),
-            state: "open",
-            merged: false,
-          }),
-    ...(opts.listIssueTimeline ? { listIssueTimeline: opts.listIssueTimeline } : {}),
-    getPRFiles: async () => opts.files ?? [makeFile({ filename: "src/demo.ts" })],
-    listPullReviews: async () => state.reviews,
-    listIssueComments: async () => state.comments,
-    listPullReviewComments: async () => [],
-    listCommitStatuses: async () => [{ id: 900, context: "build", status: "success" }, ...state.statuses] as Check[],
-    createPullReview: async (_owner, _repo, _index, review) => {
-      state.writes.reviews += 1;
-      const body = (review as { body?: string }).body ?? "";
-      state.reviews.push({
-        id: state.reviews.length + 1,
-        body,
-        user: { login: BOT },
-        state: "APPROVED",
-        commit_id: HEAD,
-      } as PullReview);
-      return { id: state.reviews.length };
-    },
-    createIssueComment: async (_owner, _repo, _index, body) => {
-      state.writes.comments += 1;
-      const comment = makeComment({ id: ++commentId, body, user: makeUser({ login: BOT }) });
-      state.comments.push(comment);
-      return comment;
-    },
-    createCommitStatus: async (_owner, _repo, _sha, status) => {
-      state.writes.statuses += 1;
-      const check = {
-        // Monotonic past directly seeded statuses (ids 800+rowId), so
-        // `latestStatuses` settlement reads see this write as newest.
-        id: state.statuses.reduce((max, seeded) => Math.max(max, seeded.id ?? 0), 0) + 1,
-        context: status.context,
-        state: status.state,
-        description: status.description,
-        target_url: status.target_url,
-      } as Check;
-      state.statuses.push(check);
-      return status;
-    },
-  });
-}
-
-async function seedRow(
-  store: MemoryReviewJobStore,
-  markdown: string,
-  opts: { outcome?: ReturnType<typeof derivePublishedReviewOutcome> } = {}
-) {
-  const prNumber = nextPr++;
-  nextReq += 1;
-  await store.enqueue(
-    makeJob({
-      owner: OWNER,
-      repo: REPO,
-      prNumber,
-      headSha: HEAD,
-      delivery: `pi-policy-${nextReq}`,
-    })
-  );
-  const leased = await store.lease("worker-1", 60_000);
-  if (!leased) throw new Error("lease failed");
-  await store.saveResult(leased.id, "worker-1", {
-    kind: "markdown",
-    markdown,
-    runner: RUNNER,
-    harnessMode: "pi",
-    ...(opts.outcome ? { recoveryOutcome: opts.outcome } : {}),
-  });
-  const row = await store.get(leased.id);
-  if (!row) throw new Error("row missing");
-  return row;
-}
+// Shared recording-forge harness (jumi#1443 follow-up): the strict-recovery
+// tests that used `policyForge`/`seedRow` moved to `pi_recovery_policy.test.ts`
+// so this file stays under 2,000 lines; both files import the harness.
+import {
+  BOT,
+  BUG_AND_RISK,
+  cfg,
+  effects,
+  FAILURE_NO_FINDINGS,
+  type ForgeEffects,
+  HEAD,
+  MAINTAINER_ONLY,
+  ONE_SUGGESTION,
+  OWNER,
+  piPolicyLoopbackName,
+  policyForge,
+  QUESTION_ONLY,
+  REPO,
+  RISK_ONLY,
+  RUNNER,
+  SUGGESTION_AND_MAINTAINER,
+  SUGGESTIONS,
+  seedRow,
+  statusesOf,
+} from "./harness/pi_recovery_policy.ts";
 
 interface OneShotSaved {
   kind: string;
@@ -235,7 +112,7 @@ async function runOneShotReview(opts: {
         workdirForReview: workdir,
         sessionDepsFor: async () => {
           sessions += 1;
-          const { runtime, model } = await makeLoopback(`jumi-pi-policy-${nextReq++}`, [
+          const { runtime, model } = await makeLoopback(piPolicyLoopbackName(), [
             {
               tool: "jumi_add_finding",
               args: { path: "src/demo.ts", line: 1, severity: opts.severity, title: opts.title, body: "explain" },
@@ -274,13 +151,6 @@ async function runOneShotReview(opts: {
   } finally {
     await rm(workdir, { recursive: true, force: true });
   }
-}
-
-function statusesOf(state: ForgeEffects): Array<{ state?: string; description?: string }> {
-  return state.statuses.map((status) => ({
-    state: status.state ?? status.status,
-    description: status.description,
-  }));
 }
 
 /** Seed the attributable top-level verdict for `row` exactly as the publisher wrote it. */
@@ -342,22 +212,6 @@ function heldSuggestionOutcome(): NonNullable<ReturnType<typeof derivePublishedR
   return outcome;
 }
 
-const QUESTION_ONLY = "src/demo.ts:1: ❓ q: why is this needed?\n<!-- jumi-check: success -->";
-const RISK_ONLY = "src/demo.ts:1: 🟡 risk: race in cache\n<!-- jumi-check: failure -->";
-const BUG_AND_RISK =
-  "src/demo.ts:1: 🔴 bug: crash on empty input\nsrc/demo.ts:2: 🟡 risk: race in cache\n<!-- jumi-check: failure -->";
-const MAINTAINER_ONLY = "src/demo.ts:1: ❓ maintainer: please file the follow-up issue\n<!-- jumi-check: success -->";
-const SUGGESTION_AND_MAINTAINER =
-  "src/demo.ts:1: ❓ maintainer: please file the follow-up issue\nsrc/demo.ts:2: 💡 simpler: one\n<!-- jumi-check: success -->";
-const ONE_SUGGESTION = "src/demo.ts:1: 💡 simpler: one\n<!-- jumi-check: success -->";
-const FAILURE_NO_FINDINGS = "src/demo.ts:1: ❓ q: why is this needed?\n<!-- jumi-check: failure -->";
-const SUGGESTIONS = [
-  "src/demo.ts:1: 💡 simpler: one",
-  "src/demo.ts:1: 💡 simpler: two",
-  "src/demo.ts:1: 💡 simpler: three",
-  "<!-- jumi-check: success -->",
-].join("\n");
-
 describe("Pi review policy recovery (jumi#1382)", () => {
   test("normal one-shot saves the policy-derived effective outcome before publication", async () => {
     const workdir = await mkdtemp(join(tmpdir(), "jumi-pi-outcome-policy-"));
@@ -391,7 +245,7 @@ describe("Pi review policy recovery (jumi#1382)", () => {
           workdirForReview: workdir,
           sessionDepsFor: async () => {
             sessions += 1;
-            const { runtime, model } = await makeLoopback(`jumi-pi-policy-${nextReq++}`, [
+            const { runtime, model } = await makeLoopback(piPolicyLoopbackName(), [
               {
                 tool: "jumi_add_finding",
                 args: {
@@ -900,6 +754,186 @@ describe("Pi review policy recovery (jumi#1382)", () => {
     // Hold actually enabled: the latch is read and strict recovery throws.
     await expect(resolve("automerge: true\n")).rejects.toThrow("latch unreadable");
     expect(reads).toBe(1);
+  });
+
+  test("strict hold resolution throws when the automerge label-admission lookup is unreadable", async () => {
+    // A thrown timeline read behind the `automerge` label converts to
+    // {admitted:false, unreadable:true}. Non-strict resolution keeps the
+    // publisher's fail-closed no-hold answer, but strict recovery must
+    // throw instead of predicting no hold (and therefore plain success)
+    // when a label-forced hold may apply (jumi#1443).
+    const timelineDown = {
+      listIssueTimeline: async () => {
+        throw new Error("503 timeline down");
+      },
+      getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
+    };
+    const resolve = (strictLatch?: boolean) =>
+      resolveReviewStatusHold({
+        api: timelineDown,
+        owner: OWNER,
+        repo: REPO,
+        prNumber: 7,
+        botUsername: BOT,
+        pr: { labels: [{ name: "automerge" }], title: "Add thing", body: "", head: { ref: "feat" } },
+        policy: {
+          blockingQuestionAuthors: [],
+          suggestionCap: 5,
+          settingsForHold: validSettings("automerge: true\n"),
+          holdTrusted: [],
+          defaultBranch: "main",
+        },
+        automergeEnabled: true,
+        ...(strictLatch !== undefined ? { strictLatch } : {}),
+      });
+    await expect(resolve(true)).rejects.toThrow(/label admission unreadable/);
+    await expect(resolve()).resolves.toMatchObject({ holdOptedIn: false, holdForcedByLabel: false });
+    await expect(resolve(false)).resolves.toMatchObject({ holdOptedIn: false, holdForcedByLabel: false });
+  });
+
+  test("strict hold resolution keeps the fail-closed answer when readable settings rule out every hold branch", async () => {
+    // Same unreadable timeline read as above, but the readable settings
+    // already decide the outcome: an invalid file never opts in and
+    // follow-up stays on, and a valid `suggestions_hold_merge: false`
+    // file with follow-up on can neither hold nor post a skip note
+    // (`deriveFinalReviewStatus` reads `holdOptedIn` only in those
+    // branches). Admission therefore cannot change the derived status,
+    // so strict recovery resolves the fail-closed no-hold answer
+    // instead of withholding on a conclusive policy until the row
+    // exhausts its reclaim budget (jumi#1443 follow-up).
+    const timelineDown = {
+      listIssueTimeline: async () => {
+        throw new Error("503 timeline down");
+      },
+      getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
+    };
+    const resolve = (settingsForHold: Parameters<typeof resolveReviewStatusHold>[0]["policy"]["settingsForHold"]) =>
+      resolveReviewStatusHold({
+        api: timelineDown,
+        owner: OWNER,
+        repo: REPO,
+        prNumber: 7,
+        botUsername: BOT,
+        pr: { labels: [{ name: "automerge" }], title: "Add thing", body: "", head: { ref: "feat" } },
+        policy: {
+          blockingQuestionAuthors: [],
+          suggestionCap: 5,
+          settingsForHold,
+          holdTrusted: [],
+          defaultBranch: "main",
+        },
+        automergeEnabled: true,
+        strictLatch: true,
+      });
+    await expect(resolve({ state: "invalid", error: "bad .jumi.yml" })).resolves.toMatchObject({
+      holdOptedIn: false,
+      holdForcedByLabel: false,
+    });
+    await expect(resolve(validSettings("automerge: true\nsuggestions_hold_merge: false\n"))).resolves.toMatchObject({
+      holdOptedIn: false,
+      holdForcedByLabel: false,
+    });
+    // Admission stays material where a skip-note branch reads it:
+    // follow-up off posts the suggestions-disabled note and a
+    // restricted mode posts the mode-restricted note, so an admitted
+    // label would change the derived description and strict recovery
+    // still withholds. A missing file can hold through the label alone.
+    await expect(resolve(validSettings("automerge: true\nfollowup_on_suggestions: false\n"))).rejects.toThrow(
+      /label admission unreadable/
+    );
+    await expect(resolve(validSettings("automerge: true\nmode: review-only\n"))).rejects.toThrow(
+      /label admission unreadable/
+    );
+    await expect(resolve({ state: "missing" })).rejects.toThrow(/label admission unreadable/);
+  });
+
+  test("strict hold resolution throws when the collaborator permission lookup is unreadable", async () => {
+    // The collaborator half of the timeline case above (jumi#1443): with
+    // no configured trust list (`holdTrusted: undefined`, e.g. an unset
+    // deployment list) label admission falls back to the collaborator
+    // lookup, and `canPush` swallows its failures into `false`. Strict
+    // recovery must throw on a thrown or missing lookup instead of
+    // predicting no hold; a successful read (or a 404 no-record answer)
+    // decides conclusively and a configured trust-list denial needs no
+    // lookup at all.
+    const timeline = async () =>
+      [{ event: "labeled", label: { name: "automerge" }, actor: { login: "carol" } }] as never;
+    const resolve = (
+      api: Parameters<typeof resolveReviewStatusHold>[0]["api"],
+      holdTrusted: readonly string[] | undefined,
+      strictLatch?: boolean
+    ) =>
+      resolveReviewStatusHold({
+        api,
+        owner: OWNER,
+        repo: REPO,
+        prNumber: 7,
+        botUsername: BOT,
+        pr: { labels: [{ name: "automerge" }], title: "Add thing", body: "", head: { ref: "feat" } },
+        policy: {
+          blockingQuestionAuthors: [],
+          suggestionCap: 5,
+          settingsForHold: validSettings("automerge: true\n"),
+          holdTrusted,
+          defaultBranch: "main",
+        },
+        automergeEnabled: true,
+        ...(strictLatch !== undefined ? { strictLatch } : {}),
+      });
+    const throwing = {
+      listIssueTimeline: timeline,
+      getCollaboratorPermission: async () => {
+        throw new Error("503 collaborator permission down");
+      },
+    };
+    await expect(resolve(throwing, undefined, true)).rejects.toThrow(/label admission unreadable/);
+    // Non-strict resolution keeps the publisher's fail-closed no-hold answer.
+    await expect(resolve(throwing, undefined)).resolves.toMatchObject({ holdOptedIn: false, holdForcedByLabel: false });
+    await expect(resolve(throwing, undefined, false)).resolves.toMatchObject({
+      holdOptedIn: false,
+      holdForcedByLabel: false,
+    });
+    // A missing lookup method is unreadable too, not a conclusive denial.
+    await expect(resolve({ listIssueTimeline: timeline }, undefined, true)).rejects.toThrow(
+      /label admission unreadable/
+    );
+    // Readable answers decide: write admits (label-forced hold), read denies.
+    const readable = (permission: string) => ({
+      listIssueTimeline: timeline,
+      getCollaboratorPermission: async () => ({ permission, role_name: permission }),
+    });
+    await expect(resolve(readable("write"), undefined, true)).resolves.toMatchObject({
+      holdOptedIn: true,
+      holdForcedByLabel: true,
+    });
+    await expect(resolve(readable("read"), undefined, true)).resolves.toMatchObject({
+      holdOptedIn: false,
+      holdForcedByLabel: false,
+    });
+    // A 404 collaborator answer is the conclusive no-collaborator-record
+    // denial (Apps/deleted accounts), like readable `read` above — not
+    // unreadable. Strict resolution decides no label-forced hold instead
+    // of withholding on every reclaim.
+    const notFound = {
+      listIssueTimeline: timeline,
+      getCollaboratorPermission: async () => {
+        throw new Error("GitHub API GET /repos/o/r/collaborators/carol/permission → 404: Not Found");
+      },
+    };
+    await expect(resolve(notFound, undefined, true)).resolves.toMatchObject({
+      holdOptedIn: false,
+      holdForcedByLabel: false,
+    });
+    // Configured trust-list answers never consult the lookup, so the
+    // throwing collaborator read cannot make them unreadable.
+    await expect(resolve(throwing, ["alice"], true)).resolves.toMatchObject({
+      holdOptedIn: false,
+      holdForcedByLabel: false,
+    });
+    await expect(resolve(throwing, ["carol"], true)).resolves.toMatchObject({
+      holdOptedIn: true,
+      holdForcedByLabel: true,
+    });
   });
 
   test("final posted status models suggestion holds, skip notes, maintainer hold and incomplete-no-findings", () => {

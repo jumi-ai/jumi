@@ -8,6 +8,7 @@ import {
   pullAuthorCanPush,
   resolvePermissions,
   senderCanSteer,
+  senderCanSteerStrict,
   trustedPushLogins,
 } from "../src/permissions.ts";
 
@@ -289,6 +290,76 @@ describe("senderCanSteer", () => {
     expect(hasTrustedSenders([" ", ""])).toBe(false);
     expect(hasTrustedSenders([])).toBe(true);
     expect(hasTrustedSenders(["alice"])).toBe(true);
+  });
+});
+
+describe("senderCanSteerStrict", () => {
+  const throwingApi = {
+    getCollaboratorPermission: async () => {
+      throw new Error("503 collaborator permission down");
+    },
+  };
+
+  test("a failed or missing collaborator read rethrows instead of reading as a denial", async () => {
+    // The strict twin used by automerge label admission: unlike
+    // `senderCanSteer`, an unreadable lookup must stay distinct from a
+    // definite "no write access" so strict hold resolution withholds
+    // instead of deriving a conclusive no-hold (jumi#1443).
+    await expect(senderCanSteerStrict(throwingApi, "o", "r", "alice")).rejects.toThrow(
+      "503 collaborator permission down"
+    );
+    await expect(senderCanSteerStrict(undefined, "o", "r", "alice")).rejects.toThrow(
+      "collaborator permission API unavailable"
+    );
+    await expect(senderCanSteerStrict({}, "o", "r", "alice")).rejects.toThrow(
+      "collaborator permission API unavailable"
+    );
+    // A blank-only list is unconfigured, so it takes the same lookup path.
+    await expect(senderCanSteerStrict(throwingApi, "o", "r", "alice", [" ", ""])).rejects.toThrow(
+      "collaborator permission down"
+    );
+  });
+
+  test("a 404 collaborator answer is a conclusive no-write denial, not unreadable", async () => {
+    // A forge 404 on the collaborator endpoint is the conclusive "no
+    // collaborator record" answer `canPush` documents (Apps and deleted
+    // accounts get this), the same as a readable `none`/`read`. It must
+    // not rethrow as unreadable, or strict hold resolution would withhold
+    // forever for a labeller the forge will always 404 on. Real failures
+    // (503 above, 403) still rethrow.
+    const notFound = {
+      getCollaboratorPermission: async () => {
+        throw new Error("GitHub API GET /repos/o/r/collaborators/alice/permission → 404: Not Found");
+      },
+    };
+    expect(await senderCanSteerStrict(notFound, "o", "r", "alice")).toBe(false);
+    expect(await senderCanSteerStrict(notFound, "o", "r", "alice", [" ", ""])).toBe(false);
+    const forbidden = {
+      getCollaboratorPermission: async () => {
+        throw new Error("GitHub API GET /repos/o/r/collaborators/alice/permission → 403: Forbidden");
+      },
+    };
+    await expect(senderCanSteerStrict(forbidden, "o", "r", "alice")).rejects.toThrow("403");
+  });
+
+  test("a successful read decides conclusively, including a definite no-write answer", async () => {
+    const as = (permission: string) => ({ getCollaboratorPermission: async () => ({ permission }) });
+    expect(await senderCanSteerStrict(as("write"), "o", "r", "alice")).toBe(true);
+    expect(await senderCanSteerStrict(as("read"), "o", "r", "alice")).toBe(false);
+    expect(await senderCanSteerStrict(as("none"), "o", "r", "alice")).toBe(false);
+    // No login to read: conclusive false, as in `canPush`, no lookup needed.
+    expect(await senderCanSteerStrict(throwingApi, "o", "r", undefined)).toBe(false);
+    expect(await senderCanSteerStrict(throwingApi, "o", "r", " ")).toBe(false);
+  });
+
+  test("configured trust-list answers stay conclusive and never read the forge", async () => {
+    // A throwing lookup is never consulted: listed admits, unlisted and
+    // explicitly empty deny — all conclusive, none of them unreadable.
+    expect(await senderCanSteerStrict(throwingApi, "o", "r", "alice", ["alice"])).toBe(true);
+    expect(await senderCanSteerStrict(throwingApi, "o", "r", "mallory", ["alice"])).toBe(false);
+    expect(await senderCanSteerStrict(throwingApi, "o", "r", "alice", [])).toBe(false);
+    expect(await senderCanSteerStrict(undefined, "o", "r", "alice", ["alice"])).toBe(true);
+    expect(await senderCanSteerStrict(undefined, "o", "r", "mallory", ["alice"])).toBe(false);
   });
 });
 

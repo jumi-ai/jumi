@@ -18,6 +18,7 @@ import { fallbackPolicyDeployment, type RepoPolicyFileApi, resolveRepoPolicy } f
 import {
   effectiveBlockingQuestionAuthors,
   effectiveSuggestionCap,
+  hasRepoUnreadableMarker,
   isMaintainerQuestionsHoldEnabled,
   isOwnerFileUnreadableError,
   isReviewDraftsEnabled,
@@ -28,6 +29,7 @@ import {
   type EffectiveReviewPolicy,
   type ReviewStatusHoldInput,
   suggestionHoldEnabledFor,
+  suggestionHoldLabelAdmissionMaterial,
 } from "./review_effective.ts";
 import type { SkipLatchStore } from "./skip_latches.ts";
 import { readSuggestionHold, suggestionHoldIssueNumber, suggestionHoldLatchKey } from "./suggestion_hold.ts";
@@ -118,6 +120,15 @@ export async function loadReviewPublishPolicy(
   try {
     const repoInfo = await input.api.getRepo(input.owner, input.repo);
     defaultBranch = repoInfo.default_branch?.trim() ? repoInfo.default_branch : "";
+    if (!defaultBranch && strict) {
+      // A blank default branch names no ref to read the repository file
+      // from, so deployment-only defaults cannot stand in for complete
+      // policy under strict recovery (jumi#1443): withhold until a later
+      // reclaim can read the branch afresh. Fail-open keeps its fallback.
+      throw new Error(
+        `blocking settings unreadable for ${input.owner}/${input.repo}: default branch cannot be resolved`
+      );
+    }
     if (!defaultBranch) return deploymentOnly(defaultBranch);
     ownerLogins = (await loadOwnerLoginLists(input.api, input.owner, log)).blockingQuestionAuthors;
   } catch (err) {
@@ -138,8 +149,23 @@ export async function loadReviewPublishPolicy(
       fallbackPolicyDeployment({ trustedSenderLogins: input.trustedSenderLogins }),
       { onUnreadable: "throw" }
     );
+    if (strict && holdPolicy.status === "unreadable") {
+      throw new Error(
+        `blocking settings unreadable for ${input.owner}/${input.repo}@${defaultBranch}: ${holdPolicy.error ?? "settings read failed"}`
+      );
+    }
     settings = holdPolicy.load;
     holdTrusted = holdPolicy.trustedSenderLogins;
+    if (strict && hasRepoUnreadableMarker(settings)) {
+      // The repository file read failed and only the guarded owner-only
+      // fallback landed (owner values plus safeguards, no repo lists or
+      // risk policy). That cannot derive a conclusive outcome under
+      // strict recovery (jumi#1443); a readable invalid file keeps its
+      // documented fail-open treatment below instead.
+      throw new Error(
+        `blocking settings unreadable for ${input.owner}/${input.repo}@${defaultBranch}: repository settings file unreadable (owner-only fallback)`
+      );
+    }
   } catch (err) {
     if (strict) throw err;
     log(`blocking settings unreadable for ${input.owner}/${input.repo}@${defaultBranch}: ${errorMessage(err)}`);
@@ -191,7 +217,10 @@ export interface ReviewStatusHoldResolveInput {
   policy: ReviewPublishPolicy;
   automergeEnabled?: boolean;
   skipLatches?: SkipLatchStore;
-  /** Strict recovery: an unreadable hold latch throws instead of predicting no hold. */
+  /**
+   * Strict recovery: an unreadable hold latch or an unreadable
+   * label-admission lookup throws instead of predicting no hold.
+   */
   strictLatch?: boolean;
   log?: ((message: string) => void) | undefined;
 }
@@ -230,6 +259,20 @@ export async function resolveReviewStatusHold(input: ReviewStatusHoldResolveInpu
       trustedSenderLogins: input.policy.holdTrusted,
       log,
     });
+    // A thrown timeline/collaborator read behind the `automerge` label
+    // must not stand in for a conclusive "label not admitted" under
+    // strict recovery (jumi#1443) when admission could change the derived
+    // status (`suggestionHoldLabelAdmissionMaterial`): readable settings
+    // ruling every hold/skip branch out keep the fail-closed no-hold
+    // answer instead of withholding on conclusive policy, as with the
+    // latch guard below. Non-strict resolution always keeps that answer.
+    if (
+      optIn.unreadable === true &&
+      input.strictLatch === true &&
+      suggestionHoldLabelAdmissionMaterial({ settingsForHold, automergeEnabled })
+    ) {
+      throw new Error(`suggestion hold label admission unreadable for ${input.owner}/${input.repo}#${input.prNumber}`);
+    }
     holdOptedIn = optIn.optedIn;
     holdForcedByLabel = optIn.forcedByLabel;
   }
