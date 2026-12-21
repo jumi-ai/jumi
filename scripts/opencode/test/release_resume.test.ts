@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { buildNightlyVerdictRecord, type NightlyVerdictRecord } from "../src/nightly_verdict.ts";
 import { candidateDetail, type ReleaseCandidateInfo, type ReleaseEnumeration } from "../src/partial_release.ts";
 import type { ReleaseTagTuple } from "../src/release_receipt.ts";
-import { type ReconcileDeps, reconcileReleases } from "../src/release_resume.ts";
+import { type ReconcileDeps, reconcileReleases, reconcileRemoteReleases } from "../src/release_resume.ts";
 
 const sha = "c".repeat(40);
 const reviewerDigest = `sha256:${"a".repeat(64)}`;
@@ -531,6 +532,21 @@ describe("reconcileReleases stale-latest repair", () => {
     expect(outcome.detail).not.toContain("touch");
   });
 
+  test("a legacy repair detail echoing the version after the side is not collapsed", async () => {
+    const { deps } = stubDeps({
+      enumeration: legacyEnumeration(),
+      legacy: {
+        kind: "hold",
+        detail: "reviewer v1.0.1 version ref does not identify one linux/amd64 digest",
+      },
+    });
+    const outcome = await reconcileReleases(deps);
+    expect(outcome.kind).toBe("hold");
+    if (outcome.kind !== "hold") throw new Error("expected hold");
+    expect(outcome.detail).toContain("reviewer v1.0.1 version ref does not identify one linux/amd64 digest");
+    expect(outcome.detail).not.toContain("unstructured detail");
+  });
+
   test("a clear tree with a tuple highest release performs no repair", async () => {
     const { deps, repaired } = stubDeps({
       enumeration: legacyEnumeration({ highestPublished: { version: "v1.0.1", sha, tuple: tupleFor("v1.0.1", "42") } }),
@@ -538,5 +554,68 @@ describe("reconcileReleases stale-latest repair", () => {
     const outcome = await reconcileReleases(deps);
     expect(outcome).toMatchObject({ kind: "clear", resumed: [] });
     expect(repaired).toEqual([]);
+  });
+});
+
+describe("reconcileRemoteReleases legacy latest repair", () => {
+  test("a legacy version ref index with no linux/amd64 child holds with its real detail, not a collapsed byte count", async () => {
+    // The reviewer version ref serves an arm64-only index: classifying it
+    // is a conflict with no amd64 digests, so the real repair producer
+    // reaches its "does not identify one linux/amd64 digest" hold. That
+    // wording must survive the hold-detail sanitizer verbatim (it opens
+    // with a recognised producer category and carries no markers);
+    // collapsing it to a byte count would lose the only actionable
+    // reason from the rolling issue.
+    const indexBody = JSON.stringify({
+      schemaVersion: 2,
+      mediaType: "application/vnd.oci.image.index.v1+json",
+      manifests: [
+        {
+          mediaType: "application/vnd.oci.image.manifest.v1+json",
+          digest: `sha256:${"e".repeat(64)}`,
+          platform: { os: "linux", architecture: "arm64" },
+        },
+      ],
+    });
+    const indexDigest = `sha256:${createHash("sha256").update(indexBody).digest("hex")}`;
+    const writes: string[] = [];
+    const githubFetch = async (input: string) => {
+      const url = String(input);
+      if (url.includes("/tags?")) return Response.json([]);
+      if (url.includes("/releases?")) return Response.json([{ tag_name: "v1.0.1", draft: false }]);
+      return Response.json({ message: "Not Found" }, { status: 404 });
+    };
+    const ghcrFetch = async (input: string, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === "PUT") writes.push(url);
+      if (url.includes("/token?")) return Response.json({ token: "pull-token" });
+      if (url.includes("/manifests/v1.0.1")) {
+        return new Response(indexBody, {
+          status: 200,
+          headers: {
+            "content-type": "application/vnd.oci.image.index.v1+json",
+            "docker-content-digest": indexDigest,
+          },
+        });
+      }
+      return Response.json({ errors: [{ code: "MANIFEST_UNKNOWN" }] }, { status: 404 });
+    };
+    const outcome = await reconcileRemoteReleases({
+      apiUrl: "https://api.github.test",
+      token: "test-token",
+      owner: "jumi-ai",
+      repo: "jumi",
+      reviewerImage: "ghcr.io/jumi-ai/jumi-reviewer",
+      workerImage: "ghcr.io/jumi-ai/jumi-worker",
+      githubFetchImpl: githubFetch,
+      ghcrFetchImpl: ghcrFetch,
+      releaseBodyForTuple: () => "unused",
+    });
+    expect(outcome.kind).toBe("hold");
+    if (outcome.kind !== "hold") throw new Error("expected hold");
+    expect(outcome.heldVersion).toBe("v1.0.1");
+    expect(outcome.detail).toContain("version ref v1.0.1 does not identify one linux/amd64 digest");
+    expect(outcome.detail).not.toContain("unstructured detail");
+    expect(writes).toEqual([]);
   });
 });

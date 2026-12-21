@@ -945,6 +945,21 @@ describe("nightly releasable target", () => {
     expect(yaml).toContain("- name: Comment a resumed override release on the rolling issue");
     expect(yaml).toContain("steps.gate.outputs.resumed-override-versions != ''");
     expect(yaml).toContain("steps.gate.outputs.resumed-override-versions == ''");
+    // The resumed release is already published when the gate finishes,
+    // so its comment must not depend on the steps after the gate
+    // succeeding: both the token mint and the comment carry always()
+    // (an if without a status function gets an implicit success(), so
+    // a hard failure in Validate/eval/Report would skip the mint and
+    // the comment, and the published override would never be commented
+    // on again once it leaves .resumed). Minting stays after the evals
+    // so token lifetime is not spent waiting on them.
+    expect(yaml).toContain(
+      "if: always() && (steps.gate.outputs.decision == 'inconclusive' || steps.gate.outputs.decision == 'hold' || steps.gate.outputs.decision == 'eval' || steps.gate.outputs.resumed-override-versions != '')"
+    );
+    expect(yaml).toContain("if: always() && steps.gate.outputs.resumed-override-versions != ''");
+    expect(yaml.indexOf("- name: Mint release-issue token")).toBeLessThan(
+      yaml.indexOf("- name: Comment a resumed override release on the rolling issue")
+    );
     // The reconcile record lives outside the eval-writable artifact
     // directory (chmodded and bind-mounted read-write into the eval
     // containers): the resumed-override comment step reads provenance

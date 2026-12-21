@@ -132,7 +132,7 @@ const DETAIL_CATEGORY = new RegExp(
     "(?:index|image) (?:mediaType|body served|with no|child evidence|identifies no|linux/amd64 child|manifest body)",
     "ambiguous index:",
     "direct manifest digest ",
-    "(?:reviewer|worker) (?:version|latest|image) ",
+    "(?:reviewer|worker) (?:v\\d+\\.\\d+\\.\\d+ )?(?:version|latest|image) ",
   ]
     .map((part) => "^(?:" + part + ")")
     .join("|")
@@ -457,7 +457,7 @@ function remoteReconcileDeps(req: ReconcileRemoteRequest): ReconcileDeps {
         const digest =
           probe.kind === "exact" ? probe.digest : probe.digests.length === 1 ? probe.digests[0] : undefined;
         if (!digest) {
-          return { kind: "hold", detail: `${side} ${version} version ref does not identify one linux/amd64 digest` };
+          return { kind: "hold", detail: `${side} version ref ${version} does not identify one linux/amd64 digest` };
         }
         const latest = await getGhcrManifestState({ ...ghcrOpts, image, ref: "latest", expectedDigest: digest });
         if (latest.kind === "unknown") {
