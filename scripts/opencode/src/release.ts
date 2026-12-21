@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { type PublishGitHubResult, publishGateReleaseInOrder } from "./gate_release_order.ts";
+import { type PublishGitHubResult, publishGateReleaseInOrder, releaseBodyWithImages } from "./gate_release_order.ts";
 import { validateEvalSkipOverride, withOverrideNote } from "./nightly_release.ts";
 import { describeCandidateIdentifier } from "./release_allocation.ts";
 import {
@@ -10,7 +10,7 @@ import {
   gateVersionOutsidePlan,
   runCheckGateTargetCli,
 } from "./release_allocation_check.ts";
-import { describeShaBinding } from "./release_binding.ts";
+import { describeShaBinding, newestAncestorSemverTag } from "./release_binding.ts";
 import { type ReleaseTagTuple, verifyPublishedGitHubRelease } from "./release_publication.ts";
 import { parseVersionTag } from "./semver.ts";
 
@@ -986,18 +986,9 @@ export function touchesGitHubWorkflows(repoDir: string, sha = "HEAD"): boolean {
 export function candidateIdentifierForSha(repoDir: string, sha: string): string | null {
   const full = gitAllowFail(["rev-parse", `${sha}^{commit}`], repoDir)?.trim() ?? sha;
   if (touchesGitHubWorkflows(repoDir, full)) return null;
-  let base: string | null = null;
-  for (const tag of listSemverTags(repoDir)) {
-    const commit = peeledCommitForTag(repoDir, tag);
-    if (!commit) continue;
-    if (spawnSync("git", ["merge-base", "--is-ancestor", commit, full], { cwd: repoDir }).status !== 0) continue;
-    if (!base || compareSemVer(parseSemVerTag(tag)!, parseSemVerTag(base)!) > 0) base = tag;
-  }
-  const commits = (gitAllowFail(["log", "--reverse", "--format=%H", base ? `${base}..${full}` : full], repoDir) ?? "")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-  return describeCandidateIdentifier(base, commits.length, full);
+  const deps = shaBindingDeps(repoDir);
+  const base = newestAncestorSemverTag(deps, full);
+  return describeCandidateIdentifier(base, deps.commitsInRange(base, full).length, full);
 }
 
 export function advertisedNextVersion(repoDir: string, sha = "HEAD"): string | null {
@@ -1047,6 +1038,33 @@ export function computeReleaseForSha(repoDir: string, sha: string): ReleasePlan 
     bump: (binding.bump ?? classifyBump(previous, current)) as ReleasePlan["bump"],
     body,
   };
+}
+
+/**
+ * Release notes for a resumed reservation, rebuilt from the allocation
+ * base the original night used: the newest ancestor semver tag of `sha`,
+ * excluding `version` itself and any other tag on `sha` (neither existed
+ * when the version was allocated). `computeReleaseForSha` cannot be
+ * reused here: with the reserved tag present locally it takes the reuse
+ * branch (`releaseBodyForTag`), whose previous tag is the preceding tag
+ * in semver order — which may sit on an unrelated commit, e.g. the
+ * occupied slot this reservation was patch-advanced past. Returns null
+ * exactly when the original binding would: the SHA does not resolve,
+ * touches workflows, or has no commits after its base.
+ */
+export function releaseBodyFromAllocationBase(repoDir: string, sha: string, version: string): string | null {
+  const full = gitAllowFail(["rev-parse", `${sha}^{commit}`], repoDir)?.trim() ?? "";
+  if (!full || touchesGitHubWorkflows(repoDir, full)) return null;
+  const deps = shaBindingDeps(repoDir);
+  const base = newestAncestorSemverTag(deps, full, (tag, commit) => tag === version || commit === full);
+  if (deps.commitsInRange(base, full).length === 0) return null;
+  const previous = base ? (contractAt(repoDir, base) ?? "") : null;
+  const current = contractAt(repoDir, full) ?? currentContract(repoDir);
+  return buildReleaseBody({
+    previousContract: previous,
+    currentContract: current,
+    changes: changesBetween(repoDir, base, full),
+  });
 }
 
 export function peeledCommitForTag(repoDir: string, tag: string): string | null {
@@ -1111,19 +1129,8 @@ export function findReleasableSha(repoDir: string, ref = "HEAD"): ReleasableTarg
     .map((line) => line.trim())
     .filter(Boolean);
   if (firstParent.length === 0) return null;
-  let baseCommit: string | null = null;
-  {
-    let base: string | null = null;
-    for (const tag of listSemverTags(repoDir)) {
-      const commit = peeledCommitForTag(repoDir, tag);
-      if (!commit) continue;
-      if (spawnSync("git", ["merge-base", "--is-ancestor", commit, resolved], { cwd: repoDir }).status !== 0) {
-        continue;
-      }
-      if (!base || compareSemVer(parseSemVerTag(tag)!, parseSemVerTag(base)!) > 0) base = tag;
-    }
-    baseCommit = base ? peeledCommitForTag(repoDir, base) : null;
-  }
+  const base = newestAncestorSemverTag(shaBindingDeps(repoDir), resolved);
+  const baseCommit = base ? peeledCommitForTag(repoDir, base) : null;
   const baseOnChain = baseCommit ? firstParent.includes(baseCommit) : false;
   const walk = baseOnChain && baseCommit ? firstParent.slice(0, firstParent.indexOf(baseCommit) + 1) : firstParent;
   for (let index = 0; index < walk.length; index++) {
@@ -1307,10 +1314,7 @@ export async function runPublishGitHub(opts: {
     const notesBody = overrideNote
       ? withOverrideNote(gatePlan.body, overrideNote.actor, overrideNote.reason)
       : gatePlan.body;
-    const body =
-      `${notesBody}\n\n## Images\n\n` +
-      sides.map(({ side, image, digest }) => `- ${side}: \`${image}@${digest}\``).join("\n") +
-      "\n";
+    const body = releaseBodyWithImages(notesBody, sides);
     return publishGateReleaseInOrder({
       apiUrl,
       token,

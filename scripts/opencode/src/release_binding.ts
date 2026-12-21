@@ -85,6 +85,28 @@ export interface ShaBinding {
 }
 
 /**
+ * Newest semver tag whose peeled commit is an ancestor of `fullSha`
+ * (the allocation base), optionally skipping tags through `ignore`
+ * (e.g. a resumed reservation's own tag, or a tag on the target
+ * itself). The one base-selection loop for every caller: the binding
+ * walk here and, via `shaBindingDeps(repoDir)`, the repo-backed
+ * callers in `release.ts`.
+ */
+export function newestAncestorSemverTag(
+  deps: Pick<ShaBindingDeps, "listTags" | "peeledCommit" | "isAncestor" | "compareMax">,
+  fullSha: string,
+  ignore?: (tag: string, commit: string) => boolean
+): string | null {
+  let base: string | null = null;
+  for (const tag of deps.listTags()) {
+    const commit = deps.peeledCommit(tag);
+    if (!commit || ignore?.(tag, commit) || !deps.isAncestor(commit, fullSha)) continue;
+    if (!base || deps.compareMax(tag, base) > 0) base = tag;
+  }
+  return base;
+}
+
+/**
  * Git-backed binding behind injected queries so the walk stays testable:
  * the newest ancestor tag is the base, and the target binds one release
  * version from the strongest bump in `base..target` (reusing its own tag
@@ -94,12 +116,7 @@ export function describeShaBinding(fullSha: string, deps: ShaBindingDeps): ShaBi
   const tags = deps.listTags();
   const reuse = tags.filter((tag) => deps.peeledCommit(tag) === fullSha).at(-1) ?? null;
   if (reuse) return { version: reuse, reuse, base: null, bump: null };
-  let base: string | null = null;
-  for (const tag of tags) {
-    const commit = deps.peeledCommit(tag);
-    if (!commit || !deps.isAncestor(commit, fullSha)) continue;
-    if (!base || deps.compareMax(tag, base) > 0) base = tag;
-  }
+  const base = newestAncestorSemverTag(deps, fullSha);
   // Per-commit before/after diffs: prev advances through every commit
   // (including workflow-touching ones) so a BREAKING line added and removed
   // inside one night still surfaces as the strongest bump of the range.

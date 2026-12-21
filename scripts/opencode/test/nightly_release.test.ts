@@ -483,6 +483,59 @@ describe("nightly evaluate CLI", () => {
   });
 });
 
+describe("nightly reconcile-releases CLI", () => {
+  test("an unknown enumeration still prints the structured outcome JSON before exiting nonzero", async () => {
+    // The workflow's failure branch parses stdout even when the CLI
+    // exits 2 for `unknown`: reservations finished earlier in the
+    // same reconcile (`.resumed`, notably resumed overrides) and the
+    // sanitized `.detail` must survive, not just the stderr line.
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => Response.json({ message: "boom" }, { status: 502 }),
+    });
+    try {
+      const proc = Bun.spawn(
+        [
+          "bun",
+          "src/nightly_release.ts",
+          "reconcile-releases",
+          "--reviewer-image",
+          "ghcr.io/jumi-ai/jumi-reviewer",
+          "--worker-image",
+          "ghcr.io/jumi-ai/jumi-worker",
+        ],
+        {
+          cwd: join(repoRoot, "scripts", "opencode"),
+          env: {
+            ...process.env,
+            GITHUB_TOKEN: "test-token",
+            GITHUB_REPOSITORY: "jumi-ai/jumi",
+            GITHUB_API_URL: `http://127.0.0.1:${server.port}`,
+            GHCR_API_URL: `http://127.0.0.1:${server.port}`,
+            RELEASE_OVERRIDE_ACTORS: "",
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        }
+      );
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      expect(code).toBe(2);
+      const outcome = JSON.parse(stdout) as { kind: string; resumed: unknown[]; detail: string };
+      expect(outcome).toMatchObject({ kind: "unknown", resumed: [] });
+      expect(outcome.detail).toContain("release enumeration");
+      expect(outcome.detail).not.toContain("boom");
+      expect(stderr).toContain("reconcile-releases unknown:");
+    } finally {
+      server.stop(true);
+    }
+  });
+});
+
 describe("rolling release-blocked issue", () => {
   const bodyOpts = {
     outcome: "fail" as const,
@@ -923,18 +976,59 @@ describe("nightly releasable target", () => {
     expect(yaml).toContain('gout "worker-admission=$(printf');
     expect(yaml).not.toContain("allocation-hold");
     expect(yaml).not.toContain("missing-sides");
-    // The half-finished check runs first: before releasable-sha target
-    // selection (and thus before the already-released no-op), holding
-    // with its report carried on a dedicated output line in the body.
-    expect(yaml.indexOf("partial-release-check")).toBeLessThan(yaml.indexOf("releasable-sha"));
-    // The partial branch exits through write_summary, so its defaults
+    // Reconciliation runs first: before releasable-sha target selection
+    // (and thus before the already-released no-op), holding with its
+    // report carried on a dedicated output line in the body. The
+    // override allowlist reaches the gate so provenance re-applies
+    // today's rule to resumed override reservations.
+    expect(yaml.indexOf("reconcile-releases")).toBeLessThan(yaml.indexOf("releasable-sha"));
+    expect(yaml).toContain("RELEASE_OVERRIDE_ACTORS: ${{ vars.RELEASE_OVERRIDE_ACTORS }}");
+    // The hold branch exits through write_summary, so its defaults
     // and definition must exist before the check runs (set -u).
-    expect(yaml.indexOf('SKIPPED_JSON="[]"')).toBeLessThan(yaml.indexOf("partial-release-check"));
-    expect(yaml.indexOf("write_summary() {")).toBeLessThan(yaml.indexOf("partial-release-check"));
+    expect(yaml.indexOf('SKIPPED_JSON="[]"')).toBeLessThan(yaml.indexOf("reconcile-releases"));
+    expect(yaml.indexOf("write_summary() {")).toBeLessThan(yaml.indexOf("reconcile-releases"));
     expect(yaml).toContain('gout "decision=hold"');
     expect(yaml).toContain("partial-release: $(printf");
     expect(yaml).toContain("steps.gate.outputs.partial-report");
     expect(yaml).toContain("printf 'partial-release: %s\\n'");
+    // A resumed override is commented on (never closed that night): the
+    // gate exports its versions, a dedicated step comments from the
+    // reconcile record, and the close step is suppressed for that run.
+    expect(yaml).toContain('gout "resumed-override-versions=');
+    expect(yaml).toContain("- name: Comment a resumed override release on the rolling issue");
+    expect(yaml).toContain("steps.gate.outputs.resumed-override-versions != ''");
+    expect(yaml).toContain("steps.gate.outputs.resumed-override-versions == ''");
+    // The resumed release is already published when the gate finishes,
+    // so its comment must not depend on the steps after the gate
+    // succeeding: both the token mint and the comment carry always()
+    // (an if without a status function gets an implicit success(), so
+    // a hard failure in Validate/eval/Report would skip the mint and
+    // the comment, and the published override would never be commented
+    // on again once it leaves .resumed). Minting stays after the evals
+    // so token lifetime is not spent waiting on them.
+    expect(yaml).toContain(
+      "if: always() && (steps.gate.outputs.decision == 'inconclusive' || steps.gate.outputs.decision == 'hold' || steps.gate.outputs.decision == 'eval' || steps.gate.outputs.resumed-override-versions != '')"
+    );
+    expect(yaml).toContain("if: always() && steps.gate.outputs.resumed-override-versions != ''");
+    expect(yaml.indexOf("- name: Mint release-issue token")).toBeLessThan(
+      yaml.indexOf("- name: Comment a resumed override release on the rolling issue")
+    );
+    // The reconcile record lives outside the eval-writable artifact
+    // directory (chmodded and bind-mounted read-write into the eval
+    // containers): the resumed-override comment step reads provenance
+    // fields from the RUNNER_TEMP copy, never from that directory.
+    expect(yaml).toContain('printf \'%s\' "${RECONCILE_JSON}" > "${RUNNER_TEMP}/reconcile.json"');
+    expect(yaml).not.toContain('"${ARTIFACT_DIR}/reconcile.json"');
+    expect(yaml).toContain("jq -c '.resumed[] | select(.override)' \"${RUNNER_TEMP}/reconcile.json\"");
+    // An `unknown` reconcile exits nonzero but still prints its
+    // structured outcome: the failure branch parses `.resumed` back
+    // into the comment inputs (persisting the record for the comment
+    // step) and carries `.detail` as the partial report, instead of
+    // dropping already-finished resumed overrides with the outcome.
+    expect(yaml).toContain("jq -e '.resumed | type == \"array\"'");
+    expect(yaml).toContain('gout "resumed-versions=${RESUMED_VERSIONS}"');
+    expect(yaml).toContain('gout "resumed-override-versions=${RESUMED_OVERRIDE_VERSIONS}"');
+    expect(yaml).toContain('gout "partial-report=${DETAIL}"');
   });
 
   test("gate step outputs flatten newlines so multi-line reasons cannot break the output file", async () => {
@@ -1033,12 +1127,20 @@ describe("gate publication binding", () => {
 });
 
 describe("nightly promotion ordering", () => {
-  async function publishScript(): Promise<string> {
+  async function stepScript(stepName: string): Promise<string> {
     const yaml = await readFile(join(repoRoot, ".github", "workflows", "jumi-nightly-release.yml"), "utf8");
-    const start = yaml.indexOf("- name: Publish the release and promote the tested digests");
-    if (start < 0) throw new Error("publish step not found");
+    const start = yaml.indexOf(`- name: ${stepName}`);
+    if (start < 0) throw new Error(`${stepName} step not found`);
     const next = yaml.indexOf("\n      - name: ", start + 1);
     return next < 0 ? yaml.slice(start) : yaml.slice(start, next);
+  }
+
+  async function publishScript(): Promise<string> {
+    return stepScript("Publish the release and promote the tested digests");
+  }
+
+  async function preflightScript(): Promise<string> {
+    return stepScript("Recheck the bound tuple before storing the verdict record");
   }
 
   test("publish-github runs steps 1-6 in order; the shell only binds candidates and admission", async () => {
@@ -1055,39 +1157,95 @@ describe("nightly promotion ordering", () => {
     expect(script).not.toContain("imagetools inspect");
     expect(script).not.toContain("verify-github");
     expect(script).not.toContain("version-refs");
-    expect(script).toContain("check-gate-target");
+    // The rechecks live in the preflight step, before the verdict
+    // record is stored; the publish step runs only publish-github
+    // (which rechecks again as its step 1).
+    const preflight = await preflightScript();
+    expect(preflight).toContain("bun src/nightly_release.ts candidate-status");
+    expect(preflight).toContain("bun src/nightly_release.ts check-publication-binding");
+    expect(preflight).toContain("bun src/release.ts check-gate-target");
+    expect(script).not.toContain("bun src/nightly_release.ts candidate-status");
+    expect(script).not.toContain("bun src/nightly_release.ts check-publication-binding");
+    expect(script).not.toContain("bun src/release.ts check-gate-target");
     expect(script).toContain("publish-github");
     expect(script).toContain('--run-id "${{ github.run_id }}"');
     expect(script).toContain('--run-attempt "${{ github.run_attempt }}"');
-    const bindingIndex = script.indexOf("check-publication-binding");
-    const gateIndex = script.indexOf("check-gate-target");
+    // The verdict record is stored and uploaded before publication,
+    // after the preflight rechecks: only a night whose attempt-scoped
+    // artifact exists may reserve the tag a later night's provenance
+    // check will match against, and an explicit preflight veto leaves
+    // no verdict artifact behind.
+    const preflightStepIndex = yaml.indexOf("- name: Recheck the bound tuple before storing the verdict record");
+    const verdictStoreIndex = yaml.indexOf("- name: Store the passing verdict record");
+    expect(preflightStepIndex).toBeGreaterThan(-1);
+    expect(verdictStoreIndex).toBeGreaterThan(preflightStepIndex);
+    const verdictIndex = yaml.indexOf("verdict-record");
+    const verdictUploadIndex = yaml.indexOf(
+      "name: jumi-nightly-verdict-${{ github.run_id }}-${{ github.run_attempt }}"
+    );
+    const publishStepIndex = yaml.indexOf("- name: Publish the release and promote the tested digests");
+    expect(verdictIndex).toBeGreaterThan(-1);
+    expect(verdictUploadIndex).toBeGreaterThan(verdictIndex);
+    expect(publishStepIndex).toBeGreaterThan(verdictUploadIndex);
+    expect(yaml).toContain("--outcome override --override-actor");
+    // The verdict record is the provenance a later night trusts, so
+    // the trusted write must not land in the eval-writable artifact
+    // directory (chmodded a+rwx and bind-mounted read-write into both
+    // eval containers as /nightly): a candidate there could
+    // pre-create verdict.json as a symlink escaping the mount, or as
+    // a read-only file failing the write after paid evals. It is
+    // written in RUNNER_TEMP proper and uploaded from that path.
+    expect(yaml).toContain('VERDICT_FILE="${RUNNER_TEMP}/verdict.json"');
+    expect(yaml).not.toContain('"${ARTIFACT_DIR}/verdict.json"');
+    expect(yaml).not.toContain("${ARTIFACT_DIR}/verdict.json");
+    const bindingIndex = preflight.indexOf("check-publication-binding");
+    const gateIndex = preflight.indexOf("check-gate-target");
     const publishIndex = script.indexOf("bun src/release.ts publish-github");
     expect(bindingIndex).toBeGreaterThan(-1);
     expect(gateIndex).toBeGreaterThan(bindingIndex);
-    expect(publishIndex).toBeGreaterThan(gateIndex);
-    // Admission state is bound into both rechecks.
-    expect(script.match(/--reviewer-admission/g) ?? []).toHaveLength(2);
-    expect(script.match(/--worker-admission/g) ?? []).toHaveLength(2);
+    expect(publishIndex).toBeGreaterThan(-1);
+    expect(yaml.indexOf("bun src/release.ts publish-github")).toBeGreaterThan(
+      yaml.indexOf("bun src/release.ts check-gate-target")
+    );
+    expect(yaml.indexOf("bun src/release.ts check-gate-target")).toBeLessThan(verdictStoreIndex);
+    // Admission state is bound into the preflight recheck and into
+    // publish-github's own step-1 recheck.
+    expect(preflight.match(/--reviewer-admission/g) ?? []).toHaveLength(1);
+    expect(preflight.match(/--worker-admission/g) ?? []).toHaveLength(1);
+    expect(script.match(/--reviewer-admission/g) ?? []).toHaveLength(1);
+    expect(script.match(/--worker-admission/g) ?? []).toHaveLength(1);
   });
 
   test("binding check precedes the gate recheck; close requires success", async () => {
     const yaml = await readFile(join(repoRoot, ".github", "workflows", "jumi-nightly-release.yml"), "utf8");
     const script = await publishScript();
-    const bindingIndex = script.indexOf("check-publication-binding");
-    const gateIndex = script.indexOf("check-gate-target");
+    const preflight = await preflightScript();
+    const bindingIndex = preflight.indexOf("check-publication-binding");
+    const gateIndex = preflight.indexOf("check-gate-target");
     const publishIndex = script.indexOf("publish-github --target-sha");
     expect(bindingIndex).toBeGreaterThan(-1);
     expect(bindingIndex).toBeLessThan(gateIndex);
-    expect(gateIndex).toBeLessThan(publishIndex);
-    expect(script).toContain(
+    expect(publishIndex).toBeGreaterThan(-1);
+    // The whole preflight (binding, then gate) precedes the verdict
+    // store, which precedes the publish step.
+    expect(yaml.indexOf("- name: Recheck the bound tuple before storing the verdict record")).toBeLessThan(
+      yaml.indexOf("- name: Store the passing verdict record")
+    );
+    expect(yaml.indexOf("- name: Store the passing verdict record")).toBeLessThan(
+      yaml.indexOf("- name: Publish the release and promote the tested digests")
+    );
+    expect(preflight).toContain(
       "--candidate-reviewer-digest \"$(printf '%s' \"${CANDIDATES}\" | jq -r '.reviewer.digest')\""
     );
     // publish-github receives the same bound digests and admission.
     expect(script).toContain('--reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}"');
     expect(script).toContain('--worker-digest "${{ steps.gate.outputs.worker-digest }}"');
     // The rolling blocker closes only on a fully successful publish step
-    // (which includes steps 1-6 and both :latest moves inside it).
-    expect(yaml).toContain("if: success() && steps.eval.outputs.outcome == 'pass'");
+    // (which includes steps 1-6 and both :latest moves inside it), and
+    // never on a night that resumed an override reservation.
+    expect(yaml).toContain(
+      "if: success() && steps.eval.outputs.outcome == 'pass' && steps.gate.outputs.resumed-override-versions == ''"
+    );
     const closeIndex = yaml.indexOf("- name: Close the rolling issue on a passing night");
     const publishStepIndex = yaml.indexOf("- name: Publish the release and promote the tested digests");
     expect(closeIndex).toBeGreaterThan(publishStepIndex);
