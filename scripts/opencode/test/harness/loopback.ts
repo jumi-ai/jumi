@@ -11,17 +11,50 @@ export type LoopbackStep =
   | { text: string }
   | { providerError: { status?: number; errorMessage: string; headers?: Record<string, string> } };
 
-export async function makeLoopback(providerId: string, steps: LoopbackStep[]) {
+export interface LoopbackOptions {
+  /** Called synchronously with each request context before the scripted reply. */
+  onContext?: (context: unknown) => void;
+}
+
+function collectContextStrings(value: unknown, out: string[]): void {
+  if (typeof value === "string") {
+    out.push(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectContextStrings(item, out);
+    return;
+  }
+  if (value !== null && typeof value === "object") {
+    for (const item of Object.values(value as Record<string, unknown>)) collectContextStrings(item, out);
+  }
+}
+
+/** Every string in a model request context, joined by newlines. */
+export function contextText(context: unknown): string {
+  try {
+    const parts: string[] = [];
+    collectContextStrings(context, parts);
+    return parts.join("\n");
+  } catch {
+    return String(context);
+  }
+}
+
+export async function makeLoopback(providerId: string, steps: LoopbackStep[], options: LoopbackOptions = {}) {
   const queue = [...steps];
   const api = {
     streamSimple(
       model: never,
-      _context: never,
+      context: unknown,
       streamOptions?: {
         onResponse?: (response: unknown, responseModel: unknown) => unknown;
         onErrorResponse?: (response: unknown) => unknown;
       }
     ) {
+      try {
+        options.onContext?.(context);
+      } catch {}
       const stream = createAssistantMessageEventStream();
       queueMicrotask(async () => {
         const next: LoopbackStep = queue.shift() ?? { text: "done" };
