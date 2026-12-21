@@ -329,6 +329,107 @@ function gitOut(cwd: string, args: string[], env?: Record<string, string>): stri
   return String(proc.stdout).trim();
 }
 
+/**
+ * Run one Pi worker tick on a scripted loopback session and capture the
+ * first prompt (jumi#1466 task-check tests). `feedbackComment` stages a
+ * writer comment on the PR; `redCi` makes head `abc123` fail its check.
+ */
+async function capturePiWorkerPrompt(opts: {
+  home: string;
+  work: string;
+  bare: string;
+  seed: string;
+  job: ReturnType<typeof makeIssueJob>;
+  feedbackComment?: string;
+  redCi?: boolean;
+}) {
+  await seedBare(opts.bare, opts.seed);
+  const store = new MemoryReviewJobStore();
+  await store.enqueueIssue(opts.job);
+  const api = makeIssueApi({
+    getRepo: async () => ({
+      name: "demo",
+      full_name: "kirmanak/demo",
+      html_url: "https://gitea.example/kirmanak/demo",
+      clone_url: "https://gitea.example/kirmanak/demo.git",
+      default_branch: "main",
+      owner: { login: "kirmanak" },
+      private: false,
+    }),
+    getPR: async () => ({
+      number: 19,
+      title: "t",
+      body: "b",
+      state: "open",
+      html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+      user: { login: "alice" },
+      head: { ref: "feature", sha: "abc123", repo: { full_name: "kirmanak/demo", clone_url: "x" } },
+      base: { ref: "main", sha: "basesha" },
+      merged: false,
+      created_at: "",
+      updated_at: "",
+    }),
+    listIssueComments: async () =>
+      opts.feedbackComment
+        ? [{ id: 101, body: opts.feedbackComment, user: { login: "alice" }, created_at: "", updated_at: "" }]
+        : [],
+    listPullReviews: async () => [],
+    listPullReviewComments: async () => [],
+    getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
+    listCommitStatuses: async (_owner: string, _repo: string, sha: string) =>
+      opts.redCi && String(sha) === "abc123"
+        ? [{ id: 1, context: "checks", status: "failure" }]
+        : opts.redCi
+          ? [{ id: 2, context: "checks", status: "success" }]
+          : [],
+    listCheckRuns: async () => [],
+    listActionJobs: async (_owner: string, _repo: string, filter?: unknown) =>
+      opts.redCi && (filter as { headSha?: string } | undefined)?.headSha === "abc123"
+        ? [{ id: 9, name: "checks", head_sha: "abc123", status: "completed", conclusion: "failure" }]
+        : [],
+    getActionJobLogs: async () => "##[error]boom tail",
+  });
+  let captured = "";
+  const isFollowUp = opts.job.mode === "follow-up";
+  const steps: ScriptStep[] = isFollowUp
+    ? [{ tool: "jumi_no_changes", args: { reason: "nothing" } }]
+    : [
+        { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
+        { tool: "jumi_set_pr_body", args: { markdown: "fix the app" } },
+        { tool: "jumi_set_handoff", args: { notes: "edited app.txt" } },
+      ];
+  const config = makeWorkerConfig({ workdir: opts.work, home: opts.home, harnessMode: "pi" });
+  const tick = await processWorkerTick(
+    store,
+    config,
+    api as unknown as IssueApi,
+    "worker-1",
+    {
+      piDeployment: piDeployment(),
+      piSeams: {
+        ...loopbackSeams(steps),
+        onWorkerPrompt: (prompt) => {
+          captured = prompt;
+        },
+        prepareCheckout: async (workdir) => {
+          await rm(workdir, { recursive: true, force: true });
+          git(process.cwd(), ["clone", "-q", opts.bare, workdir]);
+          const branch = isFollowUp ? "feature" : "jumi/issue-12-fix-the-thing";
+          if (isFollowUp) git(workdir, ["checkout", "-qB", branch, "origin/feature"]);
+          else git(workdir, ["checkout", "-qb", branch, "origin/main"]);
+          return {
+            branch,
+            env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+            cleanup: async () => undefined,
+          };
+        },
+      },
+    },
+    () => undefined
+  );
+  return { captured, tick, api };
+}
+
 describe("pi startup validation", () => {
   test("pi mode without a profiles file fails naming the key", () => {
     expect(() =>
@@ -1796,6 +1897,134 @@ describe("pi worker ticks", () => {
         expect(captured).toContain("checks");
         expect(captured).toContain("boom tail");
         expect(captured).toContain("green on base");
+      }
+    );
+  });
+
+  test("pi implement prompt carries the task check and PR-note instruction without the feedback rerun text", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        // Brief but no acceptance list: the common check still applies to
+        // the available request (jumi#1466 fallback).
+        const { captured, tick } = await capturePiWorkerPrompt({
+          home: home!,
+          work: work!,
+          bare: bare!,
+          seed: seed!,
+          job: makeIssueJob({ title: "Fix the thing", body: "Please implement this brief." }),
+        });
+        expect(tick).toBe("processed");
+        expect(captured).toContain("Before finishing, match each locally checkable requirement");
+        expect(captured).toContain("Trace the changed behavior through its real caller");
+        expect(captured).toContain("When writing PR prose via `jumi_set_pr_body`");
+        expect(captured).toContain("If nothing ran, say so");
+        expect(captured).toContain("Leave the `Verify:` receipt to the parent");
+        expect(captured).not.toContain("smallest complete fix");
+        expect(captured).not.toContain("recheck each supplied finding");
+        expect(captured).not.toContain("rerun the affected acceptance and regression cases");
+      }
+    );
+  });
+
+  test("pi feedback follow-up prompt carries the task check, rerun text and red-CI evidence", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        const feedbackComment = "maintainer feedback please fix the broken greeting";
+        const { captured, tick } = await capturePiWorkerPrompt({
+          home: home!,
+          work: work!,
+          bare: bare!,
+          seed: seed!,
+          job: makeIssueJob({
+            mode: "follow-up",
+            prNumber: 19,
+            headSha: "abc123",
+            title: "Fix the thing",
+            body: "Please implement this brief.",
+            trigger: { event: "comment", commentId: 101, sender: "alice", body: feedbackComment },
+          }),
+          feedbackComment,
+          redCi: true,
+        });
+        expect(tick).toBe("processed");
+        // Feedback and CI evidence both survive alongside the new text.
+        expect(captured).toContain(feedbackComment);
+        expect(captured).toContain("checks");
+        expect(captured).toContain("boom tail");
+        expect(captured).toContain("Before finishing, match each locally checkable requirement");
+        expect(captured).toContain("When writing PR prose via `jumi_set_pr_body`");
+        expect(captured).toContain("make the smallest complete fix that preserves agreed behavior");
+        expect(captured).toContain("recheck each supplied finding");
+        expect(captured).toContain("rerun the affected acceptance and regression cases that can run locally");
+      }
+    );
+  });
+
+  test("pi CI-only follow-up prompt carries CI evidence without the new task-check instructions", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        const { captured, tick } = await capturePiWorkerPrompt({
+          home: home!,
+          work: work!,
+          bare: bare!,
+          seed: seed!,
+          job: makeIssueJob({
+            mode: "follow-up",
+            prNumber: 19,
+            headSha: "abc123",
+            trigger: { event: "comment", commentId: 101, sender: "alice", body: "please fix" },
+          }),
+          redCi: true,
+        });
+        expect(tick).toBe("processed");
+        expect(captured).toContain("checks");
+        expect(captured).toContain("boom tail");
+        expect(captured).not.toContain("Before finishing, match each locally checkable requirement");
+        expect(captured).not.toContain("smallest complete fix");
+        expect(captured).not.toContain("recheck each supplied finding");
+        expect(captured).not.toContain("rerun the affected acceptance and regression cases");
+        expect(captured).not.toContain("When writing PR prose via `jumi_set_pr_body`");
+      }
+    );
+  });
+
+  test("pi PR-only follow-up with blank job text carries both checks alongside the maintainer comment", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        const feedbackComment = "maintainer please fix foo-var-971 in app.txt";
+        const { captured, tick, api } = await capturePiWorkerPrompt({
+          home: home!,
+          work: work!,
+          bare: bare!,
+          seed: seed!,
+          job: makeIssueJob({
+            mode: "follow-up",
+            prNumber: 19,
+            headSha: "abc123",
+            title: "",
+            body: "",
+            trigger: { event: "comment", commentId: 101, sender: "alice", body: feedbackComment },
+          }),
+          feedbackComment,
+        });
+        expect(tick).toBe("processed");
+        expect(captured).toContain("No task text was supplied with this job");
+        expect(captured).toContain(feedbackComment);
+        expect(captured).toContain("Before finishing, match each locally checkable requirement");
+        expect(captured).toContain("When writing PR prose via `jumi_set_pr_body`");
+        expect(captured).toContain("make the smallest complete fix that preserves agreed behavior");
+        expect(captured).toContain("recheck each supplied finding");
+        expect(captured).toContain("rerun the affected acceptance and regression cases that can run locally");
+        // No prior findings and a blank brief need no extra issue lookup.
+        expect(api.callsTo("getIssue")).toHaveLength(0);
       }
     );
   });
