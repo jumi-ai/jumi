@@ -12,6 +12,10 @@ import {
 import { expireStrictRefreshSlotsOnTick } from "../src/strict_refresh_terminal.ts";
 import type { IssueJob } from "../src/types.ts";
 
+// listAdmitNextDue serializes nowMs as an ISO timestamp on Postgres, so the
+// "far future" sentinel has to be a representable Date (MAX_SAFE_INTEGER is not).
+const FAR_FUTURE_MS = Date.UTC(2100, 0, 1);
+
 const policy = {
   giteaUrl: "https://github.com",
   allowedOrgs: ["o"],
@@ -138,7 +142,7 @@ describe("strict refresh retires free targets (#1475)", () => {
     await tick(slots, api, 2_000, logs, enqueued);
     expect(enqueued).toHaveLength(0);
     expect(calls.listOpenPulls).toBeUndefined();
-    expect(await slots.listAdmitNextDue(Number.MAX_SAFE_INTEGER)).toHaveLength(0);
+    expect(await slots.listAdmitNextDue(FAR_FUTURE_MS)).toHaveLength(0);
     const retired = logs.filter((m) => m.includes("admit-next retired"));
     expect(retired).toHaveLength(1);
     expect(retired[0]).toContain("o/r#feature");
@@ -165,7 +169,7 @@ describe("strict refresh retires free targets (#1475)", () => {
     const enqueued: IssueJob[] = [];
     await tick(slots, api, 2_000, logs, enqueued);
     expect(enqueued).toHaveLength(0);
-    expect(await slots.listAdmitNextDue(Number.MAX_SAFE_INTEGER)).toHaveLength(0);
+    expect(await slots.listAdmitNextDue(FAR_FUTURE_MS)).toHaveLength(0);
     const retired = logs.filter((m) => m.includes("admit-next retired"));
     expect(retired).toHaveLength(1);
     expect(retired[0]).toContain("o/r#main");
@@ -183,7 +187,7 @@ describe("strict refresh retires free targets (#1475)", () => {
     const pushed = await shouldEnqueueStrictRefreshOnPush(pushPayload("feature"), policy, api, undefined, slots, 1_000);
     expect(pushed.jobs).toHaveLength(0);
     expect(pushed.deferred).toBeUndefined();
-    expect(await slots.listAdmitNextDue(Number.MAX_SAFE_INTEGER)).toHaveLength(0);
+    expect(await slots.listAdmitNextDue(FAR_FUTURE_MS)).toHaveLength(0);
 
     const target = pull(101, { base: { ref: "feature", sha: "base-1" } });
     const targetApi = forge({ pulls: [target], strict: true });
@@ -287,7 +291,7 @@ describe("strict refresh retires free targets (#1475)", () => {
     expect(enqueued).toHaveLength(1);
     expect(enqueued[0]?.prNumber).toBe(100);
     expect(enqueued[0]?.strictBaseSha).toBe("base-2");
-    expect(await slots.listAdmitNextDue(Number.MAX_SAFE_INTEGER)).toHaveLength(0);
+    expect(await slots.listAdmitNextDue(FAR_FUTURE_MS)).toHaveLength(0);
   });
 
   test("interleaved holder release to a new admit-next keeps the new obligation", async () => {
@@ -442,7 +446,7 @@ describe("strict refresh retires free targets (#1475)", () => {
     );
     expect(complete.jobs).toHaveLength(0);
     expect(complete.deferred).toBeUndefined();
-    expect(await fresh.listAdmitNextDue(Number.MAX_SAFE_INTEGER)).toHaveLength(0);
+    expect(await fresh.listAdmitNextDue(FAR_FUTURE_MS)).toHaveLength(0);
     expect(urls.some((u) => u.includes("page=21"))).toBe(true);
   });
 
@@ -548,7 +552,7 @@ describe("strict refresh retires free targets (#1475)", () => {
     const enqueued: IssueJob[] = [];
     await tick(slots, api as never, 2_000, logs, enqueued);
     expect(enqueued).toHaveLength(0);
-    expect(await slots.listAdmitNextDue(Number.MAX_SAFE_INTEGER)).toHaveLength(0);
+    expect(await slots.listAdmitNextDue(FAR_FUTURE_MS)).toHaveLength(0);
     expect(logs.filter((m) => m.includes("admit-next retired"))).toHaveLength(1);
   });
 });

@@ -6,6 +6,10 @@ import { expireStrictRefreshSlotsOnTick } from "../src/strict_refresh_terminal.t
 import type { IssueJob } from "../src/types.ts";
 import { describePg, openTestSqlClient, pgDatabaseUrl } from "./pg.ts";
 
+// listAdmitNextDue serializes nowMs as an ISO timestamp on Postgres, so the
+// "far future" sentinel has to be a representable Date (MAX_SAFE_INTEGER is not).
+const FAR_FUTURE_MS = Date.UTC(2100, 0, 1);
+
 const policy = {
   giteaUrl: "https://github.com",
   allowedOrgs: ["o"],
@@ -131,7 +135,7 @@ describePg("strict refresh retirement races against real postgres (#1475)", () =
     await tick(slots, targetForge([targeting]), 2_500, logs, enqueued);
     expect(enqueued).toHaveLength(1);
     expect(enqueued[0]?.prNumber).toBe(100);
-    expect(await slots.listAdmitNextDue(Number.MAX_SAFE_INTEGER)).toHaveLength(0);
+    expect(await slots.listAdmitNextDue(FAR_FUTURE_MS)).toHaveLength(0);
   });
 
   test("a holder released to a new admit-next survives a stale retirement and drains on the next tick", async () => {
@@ -190,7 +194,7 @@ describePg("strict refresh retirement races against real postgres (#1475)", () =
     await tick(slots, targetForge([targeting]), 2_500, logs, enqueued);
     expect(enqueued).toHaveLength(1);
     expect(enqueued[0]?.prNumber).toBe(100);
-    expect(await slots.listAdmitNextDue(Number.MAX_SAFE_INTEGER)).toHaveLength(0);
+    expect(await slots.listAdmitNextDue(FAR_FUTURE_MS)).toHaveLength(0);
   });
 
   test("a Pg retirement consumes the selected generation and preserves terminal evidence", async () => {
@@ -218,7 +222,7 @@ describePg("strict refresh retirement races against real postgres (#1475)", () =
     const enqueued: IssueJob[] = [];
     await tick(slots, api, 2_000, logs, enqueued);
     expect(logs.filter((m) => m.includes("admit-next retired"))).toHaveLength(1);
-    expect(await slots.listAdmitNextDueFenced(Number.MAX_SAFE_INTEGER)).toHaveLength(0);
+    expect(await slots.listAdmitNextDueFenced(FAR_FUTURE_MS)).toHaveLength(0);
     expect(await slots.getTerminal("o", "r", "feature")).toMatchObject({
       prNumber: 90,
       headSha: "head-90",
