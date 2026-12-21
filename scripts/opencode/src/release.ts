@@ -10,7 +10,7 @@ import {
   gateVersionOutsidePlan,
   runCheckGateTargetCli,
 } from "./release_allocation_check.ts";
-import { describeShaBinding } from "./release_binding.ts";
+import { describeShaBinding, newestAncestorSemverTag } from "./release_binding.ts";
 import { type ReleaseTagTuple, verifyPublishedGitHubRelease } from "./release_publication.ts";
 import { parseVersionTag } from "./semver.ts";
 
@@ -986,18 +986,9 @@ export function touchesGitHubWorkflows(repoDir: string, sha = "HEAD"): boolean {
 export function candidateIdentifierForSha(repoDir: string, sha: string): string | null {
   const full = gitAllowFail(["rev-parse", `${sha}^{commit}`], repoDir)?.trim() ?? sha;
   if (touchesGitHubWorkflows(repoDir, full)) return null;
-  let base: string | null = null;
-  for (const tag of listSemverTags(repoDir)) {
-    const commit = peeledCommitForTag(repoDir, tag);
-    if (!commit) continue;
-    if (spawnSync("git", ["merge-base", "--is-ancestor", commit, full], { cwd: repoDir }).status !== 0) continue;
-    if (!base || compareSemVer(parseSemVerTag(tag)!, parseSemVerTag(base)!) > 0) base = tag;
-  }
-  const commits = (gitAllowFail(["log", "--reverse", "--format=%H", base ? `${base}..${full}` : full], repoDir) ?? "")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-  return describeCandidateIdentifier(base, commits.length, full);
+  const deps = shaBindingDeps(repoDir);
+  const base = newestAncestorSemverTag(deps, full);
+  return describeCandidateIdentifier(base, deps.commitsInRange(base, full).length, full);
 }
 
 export function advertisedNextVersion(repoDir: string, sha = "HEAD"): string | null {
@@ -1064,19 +1055,9 @@ export function computeReleaseForSha(repoDir: string, sha: string): ReleasePlan 
 export function releaseBodyFromAllocationBase(repoDir: string, sha: string, version: string): string | null {
   const full = gitAllowFail(["rev-parse", `${sha}^{commit}`], repoDir)?.trim() ?? "";
   if (!full || touchesGitHubWorkflows(repoDir, full)) return null;
-  let base: string | null = null;
-  for (const tag of listSemverTags(repoDir)) {
-    if (tag === version) continue;
-    const commit = peeledCommitForTag(repoDir, tag);
-    if (!commit || commit === full) continue;
-    if (spawnSync("git", ["merge-base", "--is-ancestor", commit, full], { cwd: repoDir }).status !== 0) continue;
-    if (!base || compareSemVer(parseSemVerTag(tag)!, parseSemVerTag(base)!) > 0) base = tag;
-  }
-  const commits = (gitAllowFail(["log", "--reverse", "--format=%H", base ? `${base}..${full}` : full], repoDir) ?? "")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-  if (commits.length === 0) return null;
+  const deps = shaBindingDeps(repoDir);
+  const base = newestAncestorSemverTag(deps, full, (tag, commit) => tag === version || commit === full);
+  if (deps.commitsInRange(base, full).length === 0) return null;
   const previous = base ? (contractAt(repoDir, base) ?? "") : null;
   const current = contractAt(repoDir, full) ?? currentContract(repoDir);
   return buildReleaseBody({
@@ -1148,19 +1129,8 @@ export function findReleasableSha(repoDir: string, ref = "HEAD"): ReleasableTarg
     .map((line) => line.trim())
     .filter(Boolean);
   if (firstParent.length === 0) return null;
-  let baseCommit: string | null = null;
-  {
-    let base: string | null = null;
-    for (const tag of listSemverTags(repoDir)) {
-      const commit = peeledCommitForTag(repoDir, tag);
-      if (!commit) continue;
-      if (spawnSync("git", ["merge-base", "--is-ancestor", commit, resolved], { cwd: repoDir }).status !== 0) {
-        continue;
-      }
-      if (!base || compareSemVer(parseSemVerTag(tag)!, parseSemVerTag(base)!) > 0) base = tag;
-    }
-    baseCommit = base ? peeledCommitForTag(repoDir, base) : null;
-  }
+  const base = newestAncestorSemverTag(shaBindingDeps(repoDir), resolved);
+  const baseCommit = base ? peeledCommitForTag(repoDir, base) : null;
   const baseOnChain = baseCommit ? firstParent.includes(baseCommit) : false;
   const walk = baseOnChain && baseCommit ? firstParent.slice(0, firstParent.indexOf(baseCommit) + 1) : firstParent;
   for (let index = 0; index < walk.length; index++) {

@@ -199,22 +199,18 @@ describe("reconcileReleases ordering and holds", () => {
     }
   });
 
-  test("a known producer phrase no longer smuggles arbitrary tail text past the sanitizer", async () => {
-    // The forge object.sha echo used to ride a recognised template
-    // (`publication readback mismatch: … resolves to <sha>`) into the
-    // rolling issue: markup survived because the marker regex could
-    // never match, and plain words survived because the allowlist
-    // only needed the phrase to appear somewhere. Both now collapse:
-    // markup by the marker class, plain words by the anchored clause
-    // templates (the substitution must be a validated 40-hex SHA).
+  test("markup riding a known producer phrase never reaches the hold detail", async () => {
+    // The forge object.sha echo must not ride a recognised template
+    // (`publication readback mismatch: ... resolves to <sha>`) into the
+    // rolling issue. Producers validate their echoes at the source, so
+    // the sanitizer checks the detail category (the template family's
+    // opening words) plus the remote-text marker class: markup tails
+    // collapse to a byte count, while marker-free producer wording
+    // under a known category passes through.
     const smuggled: Array<{ detail: string; forbidden: string[] }> = [
       {
         detail: `publication readback mismatch: tag v1.0.1 resolves to <img src=x onerror=alert(1)>, expected gate target ${sha}`,
         forbidden: ["<img", "onerror", "alert"],
-      },
-      {
-        detail: "publication readback mismatch: tag v1.0.1 resolves to evil plain words, expected gate target abc",
-        forbidden: ["evil plain words"],
       },
       {
         detail: `GitHub tag object ${sha} is missing peeled commit for <script>alert(1)</script>`,
@@ -234,16 +230,23 @@ describe("reconcileReleases ordering and holds", () => {
       for (const text of forbidden) expect(outcome.detail).not.toContain(text);
     }
     // The same template with a real 40-hex substitution still passes
-    // through unchanged: anchoring rejects smuggled shapes, not the
-    // legitimate diagnostics.
-    const legitimate = `publication readback mismatch: tag v1.0.1 resolves to ${"d".repeat(40)}, expected gate target ${sha}`;
-    const { deps } = stubDeps({
-      finishResults: new Map([["v1.0.1", "failed"]]),
-      finishDetails: new Map([["v1.0.1", legitimate]]),
-    });
-    const outcome = await reconcileReleases(deps);
-    if (outcome.kind !== "hold") throw new Error("expected hold");
-    expect(outcome.detail).toContain(`finish stopped (failed): ${legitimate}`);
+    // through unchanged, as does the readback-prefixed missing-object
+    // wording a producer emits: both open with a recognised category,
+    // so a producer wording change needs no matching edit here.
+    const legitimate = [
+      `publication readback mismatch: tag v1.0.1 resolves to ${"d".repeat(40)}, expected gate target ${sha}`,
+      "publication readback failed: GitHub ref tags/v1.0.1 is missing object sha",
+      "publication readback failed: GitHub ref tags/v1.0.1 is missing a commit/tag object",
+    ];
+    for (const detail of legitimate) {
+      const { deps } = stubDeps({
+        finishResults: new Map([["v1.0.1", "failed"]]),
+        finishDetails: new Map([["v1.0.1", detail]]),
+      });
+      const outcome = await reconcileReleases(deps);
+      if (outcome.kind !== "hold") throw new Error("expected hold");
+      expect(outcome.detail).toContain(`finish stopped (failed): ${detail}`);
+    }
   });
 
   test("hostile forge run fields never reach the hold detail", async () => {

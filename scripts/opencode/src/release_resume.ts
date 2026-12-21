@@ -70,209 +70,77 @@ function flat(text: string): string {
 }
 
 /**
- * Anchored whole-clause shapes for every reconcile detail component
- * (candidate summaries, provenance and verdict failures, GitHub
- * status + byte-length lines, invalid-JSON lines, and the
- * tag/Release/GHCR conflict and readback templates). Every clause of
- * a detail — clauses are the `; `-separated segments, optionally
- * carrying one composition label (`unproven:`, `provenance
- * unreadable:`, `finish stopped (…):`, the stale-latest label) —
- * must match one shape in full, with every substitution restricted
- * to the validated token alphabet a real producer emits (semver
- * tags, 40-hex SHAs, sha256 digests, side names, safe path/branch/
- * repo echoes, numeric run ids, image refs). Merely containing a
- * known phrase is not enough: remote text riding after a recognised
- * prefix (`publication readback mismatch: tag v1 resolves to <words
- * the template never emits>`) fails the anchor and collapses, in
- * the run log only. A detail matching no shape in full is
- * unstructured remote/error text and never reaches the issue.
+ * Detail categories a producer may emit, anchored at the start of
+ * the (possibly composed) detail. Producers own their templates and
+ * validate every echoed field at the source (safe SHA/version/digest/
+ * branch/repo echoes), so this list names only each template family's
+ * opening words - never the full wording, which would have to be
+ * re-encoded here and drift the moment a producer changes a phrase
+ * (a lowered detail then collapsed to a byte count). A new wording
+ * under an existing opening (e.g. a new publication readback clause,
+ * or a new GHCR manifest detail) passes without an edit here.
+ * Markup-bearing text is rejected separately by
+ * hasRemoteTextMarkers; text under no category is unstructured
+ * remote/error text and never reaches the issue. Composed hold
+ * details start with the candidate summary (tag ... on ...), so the
+ * anchor holds for the whole composition.
  */
-const D_VERSION = String.raw`v\d+\.\d+\.\d+`;
-const D_TOKEN = String.raw`[A-Za-z0-9._-]+`;
-const D_PATH = String.raw`/[A-Za-z0-9._/?=&%()-]+`;
-const D_SHA = String.raw`(?:[0-9a-f]{40}|\(invalid\))`;
-const D_HEX40 = String.raw`[0-9a-f]{40}`;
-const D_DIGEST = String.raw`sha256:[0-9a-f]{64}`;
-const D_DIGEST_ECHO = String.raw`(?:${D_DIGEST}|\(invalid\))`;
-const D_DIGEST_LIST = String.raw`${D_DIGEST}(?:, ${D_DIGEST})*`;
-const D_SIDE = String.raw`(?:reviewer|worker)`;
-const D_SIDES = String.raw`${D_SIDE}(?:, ${D_SIDE})?`;
-const D_NUM = String.raw`\d+`;
-const D_ECHO = String.raw`(?:[A-Za-z0-9._/-]+|\(invalid\)|\(unknown\))`;
-const D_NUM_ECHO = String.raw`(?:\d+|\(invalid\))`;
-const D_REPO_ECHO = String.raw`(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+|\(invalid\)|\(unknown\))`;
-const D_REPO = String.raw`[A-Za-z0-9._/-]+`;
-const D_REF = String.raw`[A-Za-z0-9._:-]+`;
-const D_IMAGE = String.raw`[A-Za-z0-9._/-]+`;
-const D_ARROW = String.raw`(?:→|->)`;
-const D_STATUS = String.raw`\d{3} \(\d+ bytes\)`;
-const D_MT = String.raw`[a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+-]*`;
-const D_MT_INDEX = String.raw`application/vnd\.(?:oci\.image\.index\.v1|docker\.distribution\.manifest\.list\.v2)\+json`;
-const D_MT_IMAGE = String.raw`application/vnd\.(?:oci\.image\.manifest\.v1|docker\.distribution\.manifest\.v2)\+json`;
-const D_ARTIFACT = String.raw`jumi-nightly-verdict-\d+-\d+`;
-
-/** HTTP status + byte-length lines, every producer prefix with validated substitutions only. */
-const D_STATUS_LINE =
-  String.raw`(?:GitHub API (?:GET|POST|PUT|DELETE) ${D_PATH}` +
-  String.raw`|GitHub ref tags/${D_TOKEN}|GitHub Release tags/${D_TOKEN}` +
-  String.raw`|GitHub release list|GitHub tags list page ${D_NUM}` +
-  String.raw`|GitHub run attempt GET ${D_NUM}/${D_NUM}|GitHub run artifacts GET ${D_NUM}` +
-  String.raw`|GitHub artifact zip GET ${D_NUM}|GitHub repo GET` +
-  String.raw`|manifest GET|manifest GET ${D_REPO}:${D_REF}|manifest PUT ${D_REPO}:${D_REF}` +
-  String.raw`|GHCR token exchange for ${D_REPO}` +
-  String.raw`|source manifest GET ${D_REPO}@${D_DIGEST}) ${D_ARROW} ${D_STATUS}`;
-
-/** Every GHCR manifest/token detail shape, as one alternation for embedding in wrapper templates. */
-const D_GHCR_DETAIL = [
-  String.raw`missing GHCR (?:pull )?credential`,
-  String.raw`missing manifest ref`,
-  String.raw`expected digest is not sha256:<64 hex>`,
-  String.raw`invalid GHCR image reference`,
-  String.raw`authenticated manifest GET 404 MANIFEST_UNKNOWN`,
-  String.raw`manifest GET 404 without an unambiguous MANIFEST_UNKNOWN body \(\d+ bytes\)`,
-  String.raw`manifest GET 404 is not a single MANIFEST_UNKNOWN error \(ambiguous miss, \d+ bytes\)`,
-  String.raw`manifest GET 200 has no valid Docker-Content-Digest header \(body digest ${D_DIGEST}\)`,
-  String.raw`manifest header/body disagreement: Docker-Content-Digest ${D_DIGEST} != sha256 of body bytes ${D_DIGEST}`,
-  String.raw`manifest GET 200 content-type is not an image manifest/index media type`,
-  String.raw`manifest GET 200 body is not manifest JSON \(\d+ bytes\)`,
-  String.raw`manifest GET 200 body is not a schemaVersion 2 manifest object \(\d+ bytes\)`,
-  String.raw`index mediaType is not an index media type`,
-  String.raw`index body served with non-index content-type ${D_MT_IMAGE}`,
-  String.raw`index with no child manifests`,
-  String.raw`index child evidence is incomplete \(every child needs a valid digest and platform\.os/architecture\)`,
-  String.raw`ambiguous index: multiple distinct linux/amd64 images \(${D_DIGEST_LIST}\)`,
-  String.raw`index identifies no linux/amd64 image`,
-  String.raw`index linux/amd64 child ${D_DIGEST}(?: != expected ${D_DIGEST})?`,
-  String.raw`image mediaType is not an image manifest media type`,
-  String.raw`image manifest body served with non-image content-type ${D_MT_INDEX}`,
-  String.raw`manifest GET 200 body is neither an index nor an image manifest \(\d+ bytes\)`,
-  String.raw`direct manifest digest ${D_DIGEST}(?: != expected ${D_DIGEST})?`,
-  String.raw`source manifest bytes do not prove tested digest ${D_DIGEST} \(computed ${D_DIGEST}, header (?:${D_DIGEST}|\(none\)|\(invalid\))\)`,
-  String.raw`source manifest content-type (?:${D_MT}|\(none\)|\(invalid\)) is not an image manifest media type`,
-  String.raw`GHCR token exchange failed for ${D_REPO}`,
-  String.raw`GHCR token exchange for ${D_REPO} returned non-JSON \(\d+ bytes\)`,
-  String.raw`GHCR token exchange for ${D_REPO} returned no token`,
-  String.raw`manifest GET ${D_REPO}:${D_REF} failed`,
-  String.raw`manifest PUT ${D_REPO}:${D_REF} failed`,
-  D_STATUS_LINE,
-].join("|");
-
-/** One missing-step item from a candidate summary (bare, or after the `missing steps:` prefix). */
-const D_MISSING_ITEM =
-  String.raw`(?:2 reserve tag \(tag ${D_TOKEN} peels to ${D_HEX40}, tuple carries version=${D_TOKEN} sha=${D_HEX40}\)` +
-  String.raw`|3 create GHCR version refs? \((?:tag carries no tuple to verify against|${D_SIDE} absent|${D_SIDE} conflict: expected ${D_DIGEST}, actual (?:${D_DIGEST_LIST}|an image with no linux/amd64 child))\)` +
-  String.raw`|4 read back GHCR version refs \((?:tag carries no tuple to verify against|${D_SIDES} not exact)\)` +
-  String.raw`|5 create GitHub Release` +
-  String.raw`|6 move latest \((?:tag carries no tuple to verify against|${D_SIDES} not at the tuple digest)\))`;
-
-/** Whole-clause producer shapes (before the optional composition label). */
-const D_CLAUSES = [
-  // Candidate summary sections and missing-step items.
-  String.raw`tag (?:${D_VERSION}|\(invalid\)) on ${D_SHA}`,
-  String.raw`newest published Release (?:${D_VERSION}|\(invalid\)|none)`,
-  String.raw`tuple (?:none|version=(?:${D_VERSION}|\(invalid\)) sha=${D_SHA} reviewer=${D_DIGEST_ECHO} worker=${D_DIGEST_ECHO} run=${D_NUM_ECHO} attempt=${D_NUM_ECHO}(?: overrideActor=(?:[A-Za-z0-9-]+|\(invalid\)|\(absent\)) overrideReason=\((?:present|absent)\))?)`,
-  D_MISSING_ITEM,
-  String.raw`missing steps: ${D_MISSING_ITEM}`,
-  String.raw`missing steps:`,
-  String.raw`post-reservation conflict on ${D_SIDE} expected ${D_DIGEST_ECHO} actual (?:${D_DIGEST_ECHO}(?:, ${D_DIGEST_ECHO})*|\(none\))`,
-  // Provenance and verdict failures.
-  String.raw`the tag carries no release tuple, so no verdict can be matched to it`,
-  String.raw`the tuple does not match the tag it rides on`,
-  String.raw`(?:tag tuple run/attempt|verdict artifact read|GitHub run attempt GET) is not a workflow run id \+ attempt`,
-  String.raw`workflow run record is ${D_NUM_ECHO}/${D_NUM_ECHO}, not the tuple run ${D_NUM}/${D_NUM}`,
-  String.raw`run ${D_NUM} attempt ${D_NUM} belongs to workflow ${D_ECHO}, not \.github/workflows/jumi-nightly-release\.yml`,
-  String.raw`run ${D_NUM} attempt ${D_NUM} ran on branch ${D_ECHO}, not the default branch ${D_ECHO}`,
-  String.raw`run ${D_NUM} attempt ${D_NUM} ran from repository ${D_REPO_ECHO}, not ${D_REPO_ECHO}`,
-  String.raw`no verdict record for run ${D_NUM_ECHO} attempt ${D_NUM_ECHO} \(tags reserved before verdict records existed are never finished\)(?: \((?:no verdict artifact ${D_ARTIFACT} for run ${D_NUM} attempt ${D_NUM}|verdict artifact ${D_ARTIFACT} for run ${D_NUM} attempt ${D_NUM} is expired)\)| \(unstructured detail \(\d+ bytes)?`,
-  String.raw`verdict record for run ${D_NUM_ECHO} attempt ${D_NUM_ECHO} does not match the tag tuple exactly(?: \((?:no verdict artifact ${D_ARTIFACT} for run ${D_NUM} attempt ${D_NUM}|verdict artifact ${D_ARTIFACT} for run ${D_NUM} attempt ${D_NUM} is expired)\)| \(unstructured detail \(\d+ bytes)?`,
-  String.raw`verdict outcome is pass but the tuple carries an override actor/reason`,
-  String.raw`verdict outcome is override but the tuple carries no override actor/reason`,
-  String.raw`verdict outcome is (?:fail|inconclusive|\(invalid\)), not pass or an authorized override`,
-  String.raw`override verdict does not satisfy today's override rule`,
-  // Continuation clauses and sanitizer-emitted fixed outputs.
-  String.raw`tag ${D_TOKEN} stays reserved, no Release created`,
-  String.raw`tag ${D_TOKEN} stays reserved, no Release or latest move follows`,
-  String.raw`verified Release ${D_TOKEN} stays published`,
-  String.raw`refusing to publish over it`,
-  String.raw`refusing to treat it as the receipt`,
-  String.raw`refusing to invent release notes`,
-  String.raw`fix token permissions\.`,
-  String.raw`full detail in run log\)+`,
-  String.raw`unstructured detail \(\d+ bytes`,
-  String.raw`remote request ${D_ARROW} \d{3} \(\d+ bytes\)`,
-  // Verdict-artifact and run reads.
-  String.raw`GitHub repo GET carries no default_branch`,
-  String.raw`GitHub repo GET failed`,
-  String.raw`GitHub run attempt ${D_NUM}/${D_NUM} record is malformed`,
-  String.raw`GitHub run attempt GET ${D_NUM}/${D_NUM} failed`,
-  String.raw`GitHub run artifacts ${D_NUM} is malformed`,
-  String.raw`GitHub run artifacts ${D_NUM} exceeds the searched pages`,
-  String.raw`no verdict artifact ${D_ARTIFACT} for run ${D_NUM} attempt ${D_NUM}`,
-  String.raw`verdict artifact ${D_ARTIFACT} for run ${D_NUM} attempt ${D_NUM} is expired`,
-  String.raw`multiple verdict artifacts named ${D_ARTIFACT} for run ${D_NUM} attempt ${D_NUM}`,
-  String.raw`verdict artifact ${D_NUM} zip exceeds ${D_NUM} bytes`,
-  String.raw`verdict artifact ${D_ARTIFACT}: verdict artifact (?:zip (?:exceeds \d+ bytes|has no end-of-central-directory record|has too many entries|central directory is malformed|entry name is truncated|has no [A-Za-z0-9._-]+ entry|has multiple [A-Za-z0-9._-]+ entries|entry is encrypted|local header is malformed|entry data is truncated|entry uses unsupported compression method \d+|entry size does not match the central directory|entry CRC-32 does not match|entry zip64 extra is malformed)|zip64 (?:locator|end-of-central-directory) is malformed|entry exceeds \d+ bytes)`,
-  String.raw`verdict artifact ${D_ARTIFACT} zip is malformed`,
-  String.raw`verdict artifact ${D_ARTIFACT} does not carry a valid verdict record`,
-  String.raw`verdict artifact read for run ${D_NUM} attempt ${D_NUM} failed`,
-  // Enumeration and release-list reads.
-  String.raw`release enumeration failed`,
-  String.raw`release enumeration returned invalid JSON`,
-  String.raw`GitHub tags list response is not an array`,
-  String.raw`GitHub tags list entry is malformed`,
-  String.raw`GitHub tag ${D_VERSION} does not carry a peeled commit sha \(got \d+ chars\)`,
-  String.raw`GitHub tags list exceeds the searched pages \(bound: \d+ pages\)`,
-  String.raw`GitHub release list is not an array`,
-  String.raw`GitHub release list entry is malformed`,
-  String.raw`GitHub release list exceeds the searched pages \(bound: \d+ pages\)`,
-  String.raw`GitHub release list returned invalid JSON`,
-  // Tag reserve, Release receipt, and publication readback templates.
-  String.raw`GitHub ref tags/${D_TOKEN} is missing object sha`,
-  String.raw`GitHub ref tags/${D_TOKEN} is missing a commit/tag object`,
-  String.raw`GitHub API POST /git/tags did not return a tag object sha`,
-  String.raw`GitHub tag object ${D_SHA} is missing peeled commit`,
-  String.raw`tag reserve conflict: refusing to move immutable tag ${D_TOKEN} from ${D_SHA} to ${D_SHA}`,
-  String.raw`tag reserve conflict: existing tag ${D_TOKEN} does not carry the bound tuple \((?:tuple version=${D_TOKEN} sha=${D_HEX40} reviewer=${D_DIGEST} worker=${D_DIGEST} run=${D_NUM_ECHO} attempt=${D_NUM_ECHO}|no machine-readable jumi-release-tuple)\)`,
-  String.raw`expected version=${D_TOKEN} sha=${D_SHA} reviewer=${D_DIGEST_ECHO} worker=${D_DIGEST_ECHO}`,
-  String.raw`a draft Release occupies ${D_TOKEN}`,
-  String.raw`GitHub Release for ${D_TOKEN} names tag (?:${D_VERSION}|\(not a version tag\)) instead`,
-  String.raw`existing Release for ${D_TOKEN} does not record ${D_SIDE} image ${D_IMAGE}@${D_DIGEST}`,
-  String.raw`publication readback mismatch: tag ${D_TOKEN} resolves to ${D_SHA}, expected gate target ${D_SHA}`,
-  String.raw`publication readback mismatch: GitHub Release tag_name (?:${D_VERSION}|\(not a version tag\)) != ${D_TOKEN}`,
-  String.raw`publication readback mismatch: GitHub Release for ${D_TOKEN} is not published \(draft is not false\)`,
-  String.raw`publication readback failed: GitHub ref tags/${D_TOKEN} ${D_ARROW} \d{3} \(\d+ bytes, expected a tag resolving to ${D_SHA}\)`,
-  String.raw`publication readback failed: GitHub Release for tag ${D_TOKEN} ${D_ARROW} \d{3} \(\d+ bytes\)`,
-  String.raw`publication readback failed: cannot peel GitHub ref tags/${D_TOKEN}: (?:GitHub API GET /git/tags/${D_SHA} ${D_ARROW} \d{3} \(\d+ bytes\)|GitHub tag object ${D_SHA} is missing peeled commit|GitHub API GET /git/tags/${D_SHA} returned invalid JSON|GitHub API 403 (?:GET|POST|PUT|DELETE) ${D_PATH}\. The default Actions token cannot write tags/releases\. Do not add a PAT)`,
-  String.raw`(?:publication readback failed: )?(?:GitHub API (?:GET|POST|PUT|DELETE) ${D_PATH}|GitHub ref tags/${D_TOKEN}|GitHub Release for tag ${D_TOKEN}) returned invalid JSON`,
-  String.raw`GitHub API 403 (?:GET|POST|PUT|DELETE|PATCH) ${D_PATH}\. The default Actions token cannot write tags/releases\. Do not add a PAT`,
-  String.raw`no release plan for resumed tag ${D_TOKEN} at ${D_SHA}`,
-  String.raw`returned invalid JSON(?: \(\d+ bytes\))?`,
-  // Gate step wrappers around GHCR evidence, and the legacy repair.
-  String.raw`GHCR version ref create for ${D_SIDE} ${D_IMAGE}:${D_TOKEN} is unknown: (?:${D_GHCR_DETAIL})`,
-  String.raw`publication readback failed: ${D_SIDE} image ${D_IMAGE}:${D_TOKEN} is (?:absent|conflict|unknown)(?: at ${D_DIGEST_LIST})?, expected exact ${D_DIGEST}: (?:${D_GHCR_DETAIL})`,
-  String.raw`latest move for ${D_SIDE} ${D_IMAGE}:latest is unknown: (?:${D_GHCR_DETAIL})`,
-  String.raw`latest readback failed: ${D_SIDE} image ${D_IMAGE}:latest is (?:absent|conflict|unknown)(?: at ${D_DIGEST_LIST})?, expected exact ${D_DIGEST}: (?:${D_GHCR_DETAIL})`,
-  String.raw`step 3 conflict on ${D_SIDE} ${D_IMAGE}:${D_TOKEN}: expected ${D_DIGEST}, actual (?:${D_DIGEST_LIST}|\(none\))`,
-  String.raw`${D_SIDE} (?:version|latest) manifest evidence is uncertain for partial tag ${D_TOKEN}: (?:${D_GHCR_DETAIL})`,
-  String.raw`${D_SIDE} (?:version|latest) manifest evidence is uncertain: (?:${D_GHCR_DETAIL})`,
-  String.raw`${D_SIDE} image has no ${D_TOKEN} version ref to repair latest from`,
-  String.raw`${D_SIDE} ${D_TOKEN} version ref does not identify one linux/amd64 digest`,
-  String.raw`${D_SIDE} latest repair PUT is unknown: (?:${D_GHCR_DETAIL})`,
-  String.raw`${D_SIDE} latest repair readback is (?:absent|conflict|unknown), expected exact ${D_DIGEST}`,
-  // GHCR details standing alone, status lines, and composed outcomes.
-  `(?:${D_GHCR_DETAIL})`,
-  D_STATUS_LINE,
-  String.raw`resumed ${D_VERSION}(?:, ${D_VERSION})*`,
-  String.raw`no half-finished release`,
-].join("|");
-
-const STRUCTURED_CLAUSE = new RegExp(
-  String.raw`^(?:(?:provenance unreadable|unproven|finish stopped \((?:conflict|failed)\)|stale latest for highest published release ${D_VERSION}): )?(?:${D_CLAUSES})$`
+const DETAIL_CATEGORY = new RegExp(
+  [
+    // Resume compositions and sanitizer-emitted fixed outputs.
+    "tag (?:v\\d+\\.\\d+\\.\\d+|\\(invalid\\)) on ",
+    "(?:unproven|provenance unreadable|finish stopped \\((?:conflict|failed)\\))(?:: | \\()",
+    "stale latest for highest published release v\\d+\\.\\d+\\.\\d+:",
+    "resumed v\\d+",
+    "no half-finished release",
+    "the (?:tag carries no release tuple|tuple does not match the tag)",
+    "tuple (?:none|version=)",
+    "newest published Release ",
+    "missing steps:",
+    "post-reservation conflict on (?:reviewer|worker) ",
+    "unstructured detail \\(\\d+ bytes",
+    "remote request (?:\u2192|->) \\d{3}",
+    "returned invalid JSON",
+    // Provenance and verdict producers.
+    "workflow run record is ",
+    "run \\d+ attempt \\d+ (?:belongs to workflow|ran on branch|ran from repository)",
+    "tag tuple run/attempt is not a workflow run id \\+ attempt",
+    "no verdict (?:record for run|artifact)",
+    "verdict (?:record for run|outcome is|artifact)",
+    "multiple verdict artifacts named ",
+    "override verdict does not satisfy today's override rule",
+    // GitHub reads, tag reserve, Release receipt, publication readbacks.
+    "GitHub (?:API|ref tags/|Release |release list|tags list|tag |run |artifact |repo GET)",
+    "publication readback (?:failed|mismatch):",
+    "tag reserve conflict:",
+    "no release plan for resumed tag ",
+    "a draft Release occupies ",
+    "existing Release for ",
+    "Release (?:for |v\\d)",
+    "release enumeration (?:failed|returned invalid JSON)",
+    // GHCR producers, gate step wrappers, and the legacy latest repair.
+    "GHCR (?:version ref create for|token exchange)",
+    "latest (?:move|readback) failed:",
+    "latest move for (?:reviewer|worker) ",
+    "step 3 conflict on (?:reviewer|worker) ",
+    "manifest (?:GET|PUT|header/)",
+    "source manifest ",
+    "authenticated manifest GET ",
+    "missing (?:GHCR|manifest ref)",
+    "expected digest is not sha256:<64 hex>",
+    "invalid GHCR image reference",
+    "(?:index|image) (?:mediaType|body served|with no|child evidence|identifies no|linux/amd64 child|manifest body)",
+    "ambiguous index:",
+    "direct manifest digest ",
+    "(?:reviewer|worker) (?:version|latest|image) ",
+  ]
+    .map((part) => "^(?:" + part + ")")
+    .join("|")
 );
 
-/** True only when every `; `-clause of the detail matches a producer shape in full. */
-function isStructuredDetail(text: string): boolean {
-  return text.split("; ").every((clause) => STRUCTURED_CLAUSE.test(clause));
+/** True when the detail opens with a recognised producer category. */
+function isProducerDetail(text: string): boolean {
+  return DETAIL_CATEGORY.test(text);
 }
 
 /**
@@ -297,7 +165,8 @@ function hasRemoteTextMarkers(text: string): boolean {
 /**
  * Sanitizer for every reconcile detail component and for the
  * composed hold detail (not only the finish detail): only
- * structured, marker-free diagnostics may reach the rolling issue.
+ * marker-free diagnostics opening with a recognised producer
+ * category (see DETAIL_CATEGORY) may reach the rolling issue.
  * A remote body riding an error message after an HTTP status
  * (`→ 502: <body>`) collapses to status + byte count (its prefix
  * survives only marker-free); a SyntaxError from a bare
@@ -315,9 +184,8 @@ function sanitizedDetail(detail: string): string {
     const droppedBytes = new TextEncoder().encode(httpBody[3] ?? "").byteLength;
     const prefix = httpBody[1] ?? "";
     // The prefix survives only as recognised producer wording: a
-    // marker-free but unstructured prefix collapses with its body.
-    const recognisedPrefix =
-      /GitHub API|publication|GHCR|latest|tag reserve|manifest|source manifest|release list/.test(prefix);
+    // marker-free but uncategorised prefix collapses with its body.
+    const recognisedPrefix = DETAIL_CATEGORY.test(prefix);
     return !prefix.trim() || !recognisedPrefix || hasRemoteTextMarkers(prefix)
       ? `remote request → ${httpBody[2]} (${droppedBytes} bytes)`
       : `${prefix}→ ${httpBody[2]} (${droppedBytes} bytes)`;
@@ -329,7 +197,7 @@ function sanitizedDetail(detail: string): string {
   ) {
     return `returned invalid JSON (${byteLength} bytes)`;
   }
-  if (hasRemoteTextMarkers(flattened) || !isStructuredDetail(flattened)) {
+  if (hasRemoteTextMarkers(flattened) || !isProducerDetail(flattened)) {
     return `unstructured detail (${byteLength} bytes; full detail in run log)`;
   }
   return flattened;
