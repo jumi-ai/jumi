@@ -7,6 +7,7 @@
  */
 
 import { extractWorkingIssueNumber, isInScopeJumiPR, isJumiPrIdentity, isWipOrDraft } from "./gitea_issues.ts";
+import { validateLivePrDetail } from "./github_pr_read.ts";
 import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import { PR_AUTHOR_CANNOT_PUSH, pullAuthorPushAccess } from "./permissions.ts";
 import { errorMessage } from "./util/error.ts";
@@ -35,10 +36,6 @@ export type DuePullEligibility =
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
-function sameSha(a: string, b: string): boolean {
-  return a.trim().toLowerCase() === b.trim().toLowerCase();
 }
 
 function isRateLimit(err: unknown): boolean {
@@ -186,41 +183,12 @@ export async function classifyDuePullEligibility(opts: {
     if (isRateLimit(err)) throw err;
     return { status: "retain", reason: `PR read failed: ${errorMessage(err)}` };
   }
-  if (!isRecord(raw)) return { status: "retain", reason: "PR detail missing" };
-  const pr = raw;
-  if (typeof pr.number !== "number" || !Number.isFinite(pr.number) || pr.number <= 0) {
-    return { status: "retain", reason: "PR number missing" };
-  }
-  if (typeof pr.state !== "string" || !pr.state.trim()) {
-    return { status: "retain", reason: "PR state missing" };
-  }
-  const state = pr.state.trim().toLowerCase();
-  if (state === "closed") return { status: "retire", reason: "PR is closed" };
-  if (state !== "open") return { status: "retain", reason: `PR state unreadable (${state})` };
-
-  const mergedAt = pr.merged_at;
-  const mergedAtPresent =
-    (typeof mergedAt === "string" && mergedAt.trim() !== "") ||
-    (typeof mergedAt === "number" && Number.isFinite(mergedAt));
-  if (pr.merged === true || mergedAtPresent) return { status: "retire", reason: "PR is already merged" };
-  if (pr.merged !== undefined && typeof pr.merged !== "boolean") {
-    return { status: "retain", reason: "PR merged state malformed" };
-  }
-  const hasMergedAtNull = Object.hasOwn(pr, "merged_at") && mergedAt === null;
-  if (pr.merged !== false && !hasMergedAtNull) {
-    return { status: "retain", reason: "PR merged state missing" };
-  }
-
-  const head = isRecord(pr.head) ? pr.head : undefined;
-  if (!head) return { status: "retain", reason: "PR head missing" };
-  if (typeof head.sha !== "string" || !head.sha.trim()) {
-    return { status: "retain", reason: "PR head SHA missing" };
-  }
-  const expected = headSha.trim();
-  if (!expected) return { status: "retain", reason: "stored PR head SHA missing" };
-  if (!sameSha(head.sha, expected)) {
-    return { status: "retire", reason: `PR head changed from ${expected} to ${head.sha.trim()}` };
-  }
+  // Shared live-detail field checks (github_pr_read.ts): obsolete detail
+  // (closed/merged/moved head) retires, malformed detail retains.
+  const validation = validateLivePrDetail(raw, headSha, prNumber);
+  if (validation.status === "malformed") return { status: "retain", reason: validation.reason };
+  if (validation.status === "obsolete") return { status: "retire", reason: validation.reason };
+  const pr = raw as Record<string, unknown>;
 
   if (mode === "review") return classifyReviewHead(api, pr, owner, repo);
   return classifyFollowUp(api, pr, owner, repo, opts.issueNumber, policy);

@@ -43,6 +43,8 @@ import {
   webhookPolicyFor,
 } from "./gitea_admission.ts";
 import { renderGithubMetrics } from "./github_metrics.ts";
+import { GITHUB_PR_READ_EXHAUSTED_REASON } from "./github_pr_read.ts";
+import { handleGithubPrReadTickError } from "./github_pr_read_tick.ts";
 import {
   decideGithubRateLimitRetry,
   githubRateLimitResetAtMs,
@@ -55,7 +57,7 @@ import { enqueueFollowUpFromReview } from "./handover.ts";
 import type { HandoverPath } from "./handover_round_cap_report.ts";
 import { harnessModeMatches, normalizeHarnessMode, throwIfPiHarness } from "./harness_mode.ts";
 import { type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
-import { piSeamsWithClock, settleInfraFailure } from "./infra_reconcile.ts";
+import { piSeamsWithClock, type SettleInfraFailureOpts, settleInfraFailure } from "./infra_reconcile.ts";
 import { ensureOpenCodeWellKnownAuth } from "./opencode_auth.ts";
 import { adoptOpenCodeDbCredentials } from "./opencode_credentials.ts";
 import { ownerPolicyField } from "./owner_required_gate.ts";
@@ -1895,6 +1897,27 @@ export async function processEngineTick(
           : `engine job ${row.jobKey} failed: ${baseMessage}${triedSuffix ? ` ${triedSuffix}` : ""}`
     );
     stopHeartbeat();
+    // Shared engine infra settlement wiring for the PR-read deferral below and
+    // the generic infra failure further down; only the per-call fields differ.
+    const settleEngineInfraFailure = (
+      o: Omit<SettleInfraFailureOpts, "store" | "leasedBy" | "role" | "logger" | "publish" | "onCancelled">
+    ) =>
+      settleInfraFailure({
+        store,
+        leasedBy,
+        role: "engine",
+        logger,
+        ...o,
+        publish: async (saved) => {
+          const published = await publishAndCompleteJob(store, api, config, saved, logger);
+          recordJobCompleted(saved.kind, publishedJobResult(saved, published));
+          if (published.cancelled) logger(`${row.jobKey} cancelled`);
+          else logger(`infra-published ${row.jobKey} failed: ${saved.error ?? saved.resultReason ?? "saved failure"}`);
+        },
+        onCancelled: (current, settled) => {
+          if (settled) logger(`engine job ${current.jobKey} cancelled`);
+        },
+      });
     if (
       !shutdown &&
       !abort.signal.aborted &&
@@ -1922,6 +1945,37 @@ export async function processEngineTick(
               logger,
               reason,
               harnessMode: config.harnessMode,
+            }),
+        },
+        err
+      ))
+    ) {
+      return "processed";
+    }
+    // GitHub PR-read deferral (jumi#1445): no model ran, so neither the
+    // infra breaker nor a success is recorded; the shared infra ladder
+    // requeues or exhausts with the PR-read reason.
+    if (
+      !shutdown &&
+      !abort.signal.aborted &&
+      (await handleGithubPrReadTickError(
+        {
+          store,
+          row,
+          leasedBy,
+          nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+          role: "engine",
+          logger,
+          settle: async (current, prReadErr) =>
+            settleEngineInfraFailure({
+              row: current,
+              err: prReadErr,
+              failedRunner: null,
+              nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+              harnessMode: "pi",
+              exhaustReason: GITHUB_PR_READ_EXHAUSTED_REASON,
+              expectedGeneration: payloadGenerationOf(row.payload),
+              retryAfterMs: prReadErr.retryAfterMs,
             }),
         },
         err
@@ -2121,25 +2175,12 @@ export async function processEngineTick(
       else await store.recordRoleInfra("engine");
       const decisionNowMs = extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now();
       if (await settleEngineRateLimitCancel(store, row, leasedBy, logger, decisionNowMs)) return "processed";
-      await settleInfraFailure({
-        store,
+      await settleEngineInfraFailure({
         row,
-        leasedBy,
         err,
         failedRunner,
         nowMs: decisionNowMs,
         harnessMode: config.harnessMode ?? "legacy",
-        role: "engine",
-        logger,
-        publish: async (saved) => {
-          const published = await publishAndCompleteJob(store, api, config, saved, logger);
-          recordJobCompleted(saved.kind, publishedJobResult(saved, published));
-          if (published.cancelled) logger(`${row.jobKey} cancelled`);
-          else logger(`infra-published ${row.jobKey} failed: ${saved.error ?? saved.resultReason ?? "saved failure"}`);
-        },
-        onCancelled: (current, settled) => {
-          if (settled) logger(`engine job ${current.jobKey} cancelled`);
-        },
       });
       return "processed";
     }
@@ -2407,6 +2448,8 @@ export async function startReviewer(config: ServiceConfig, deps: StartReviewerDe
               config.boardMcpKickToken,
             ],
             forgeApi: boardForge,
+            maxFollowupRounds: config.maxFollowupRounds,
+            blockingQuestionAuthors: config.blockingQuestionAuthors,
             home: config.home,
             githubAppWarnings,
             scope: { allowedOrgs: config.allowedOrgs, allowedRepos: config.allowedRepos },

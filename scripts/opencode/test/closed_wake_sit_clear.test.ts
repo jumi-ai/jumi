@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { buildBoardGroups } from "../src/board.ts";
 import { githubWebhookPolicy, handleGithubWebhookEvent } from "../src/github_webhook.ts";
+import { TOO_MANY_FOLLOWUP_ROUNDS } from "../src/handover.ts";
 import { MemoryReviewJobStore, QueueUnavailableError } from "../src/review_jobs.ts";
 import { MemoryRouterSitStore } from "../src/router_sits.ts";
 import type { IssueJob } from "../src/types.ts";
@@ -117,6 +119,32 @@ describe("closing an issue that wakes a dependent clears the closed issue's sit"
       expect(await store.sits.get("kirmanak", "demo", 196)).toBeUndefined();
     });
   }
+
+  test("github: close with an unreadable probe records closure so board repair does not resurrect a latched sit", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.setIssueSkipReason("kirmanak", "demo", 196, TOO_MANY_FOLLOWUP_ROUNDS);
+    await store.sits.remember("kirmanak", "demo", 196, "implement-latch");
+    const response = await handleGithubWebhookEvent(
+      encodeJson(githubClosedBody()),
+      "issues",
+      "github-close-unreadable-latched",
+      githubPolicy(),
+      githubDeps(store, "throws")
+    );
+    expect(response.status).toBe(202);
+    // The close handler clears the sit on the event; the closure marker is
+    // recorded from the same event even though the live probe threw, so the
+    // next board read's sit repair sees the closure and stays hands-off.
+    expect(await store.sits.get("kirmanak", "demo", 196)).toBeUndefined();
+    expect(await store.sits.isPullClosed?.("kirmanak", "demo", 196)).toBe(true);
+    const groups = await buildBoardGroups(store, "github", null, { feedbackCeilingFor: async () => 3 });
+    expect(await store.sits.get("kirmanak", "demo", 196)).toBeUndefined();
+    expect(groups.needs_kick.some((entry) => entry.number === 196)).toBe(false);
+    expect(groups.sitting.some((entry) => entry.number === 196)).toBe(false);
+    expect(await store.readIssueSkipLatch("kirmanak", "demo", 196)).toMatchObject({
+      skipReason: TOO_MANY_FOLLOWUP_ROUNDS,
+    });
+  });
 
   test("github: a sit-clear outage on a dependent-wake close answers 503", async () => {
     const store = new MemoryReviewJobStore();

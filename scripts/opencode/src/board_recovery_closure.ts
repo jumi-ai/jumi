@@ -729,9 +729,14 @@ export async function repairRecoveryBoardSnapshot(...args: unknown[]): Promise<R
 /**
  * Event-path settle for a closed issue: probe the live issue when the forge
  * can answer, mark the closure whether or not a dependent wakes, and leave
- * the card under the ordinary rules when the live object is open or the
- * closure is uncertain. Duplicate deliveries are safe. Never throws for
- * probe failures; ledger outages propagate so callers can answer 503.
+ * the card under the ordinary rules only when the live object is open. When
+ * the probe is unreadable the closure is recorded from the authenticated
+ * close event itself: callers clear the sit on that same evidence, so the
+ * marker and the sit clear must agree or board-read sit repair would
+ * resurrect a sit the close handler deliberately deleted. A later reopen
+ * clears the marker through the shared reopen helper. Duplicate deliveries
+ * are safe. Never throws for probe failures; ledger outages propagate so
+ * callers can answer 503.
  */
 export async function maybeMarkIssueClosed(
   sits: unknown,
@@ -751,8 +756,7 @@ export async function maybeMarkIssueClosed(
 ): Promise<{ marked: boolean; open: boolean }> {
   const n = validCoords(owner, repo, number);
   if (n === undefined) return { marked: false, open: false };
-  const getIssue = (api as { getIssue?: unknown } | undefined)?.getIssue;
-  if (typeof getIssue !== "function") {
+  const markClosed = async (): Promise<{ marked: boolean; open: boolean }> => {
     try {
       await (
         sits as { markPullClosed?: (o: string, r: string, num: number) => Promise<unknown> } | null | undefined
@@ -762,6 +766,10 @@ export async function maybeMarkIssueClosed(
       throw err;
     }
     return { marked: true, open: false };
+  };
+  const getIssue = (api as { getIssue?: unknown } | undefined)?.getIssue;
+  if (typeof getIssue !== "function") {
+    return await markClosed();
   }
   let issue: { number?: unknown; state?: unknown } | null | undefined;
   try {
@@ -773,17 +781,17 @@ export async function maybeMarkIssueClosed(
       ) => Promise<{ number?: unknown; state?: unknown } | null | undefined>
     ).call(api, owner, repo, n);
   } catch (err) {
-    logger?.(`close probe unreadable: ${owner}/${repo}#${n}; keeping rows`);
+    logger?.(`close probe unreadable: ${owner}/${repo}#${n}; recording closure from the close event`);
     void err;
-    return { marked: false, open: false };
+    return await markClosed();
   }
   if (!issue || typeof issue !== "object") {
-    logger?.(`close probe unreadable: ${owner}/${repo}#${n}; keeping rows`);
-    return { marked: false, open: false };
+    logger?.(`close probe unreadable: ${owner}/${repo}#${n}; recording closure from the close event`);
+    return await markClosed();
   }
   if (typeof issue.number === "number" && Number.isFinite(issue.number) && issue.number !== n) {
-    logger?.(`close probe mismatched: ${owner}/${repo}#${n}; keeping rows`);
-    return { marked: false, open: false };
+    logger?.(`close probe mismatched: ${owner}/${repo}#${n}; recording closure from the close event`);
+    return await markClosed();
   }
   const state = typeof issue.state === "string" ? issue.state.trim().toLowerCase() : "";
   if (state === "open") {
@@ -796,18 +804,10 @@ export async function maybeMarkIssueClosed(
     return { marked: false, open: true };
   }
   if (state !== "closed") {
-    logger?.(`close probe unreadable: ${owner}/${repo}#${n}; keeping rows`);
-    return { marked: false, open: false };
+    logger?.(`close probe unreadable: ${owner}/${repo}#${n}; recording closure from the close event`);
+    return await markClosed();
   }
-  try {
-    await (
-      sits as { markPullClosed?: (o: string, r: string, num: number) => Promise<unknown> } | null | undefined
-    )?.markPullClosed?.(owner, repo, n);
-  } catch (err) {
-    logger?.(`closed marker remember failed: ${err instanceof Error ? err.message : String(err)}`);
-    throw err;
-  }
-  return { marked: true, open: false };
+  return await markClosed();
 }
 
 /** Live-open evidence for the recovery board: reopen actions only. A `synchronize` push is not reopen evidence: pushes to the head branch also arrive for closed pulls (`pull_request.state` stays `closed`), so clearing on synchronize would unhide confirmed-closed PRs. An open-state synchronize still clears through the webhook path, which checks the payload state. */

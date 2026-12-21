@@ -28,11 +28,11 @@ import { type LoopbackStep, makeLoopback } from "./loopback.ts";
 import { withTempDirs } from "./temp.ts";
 
 const GO_ENDPOINT = "https://opencode.ai/zen/go/v1";
-const OWNER = "kirmanak";
-const REPO = "demo";
-const PR = 7;
-const ISSUE = 12;
-const HEAD = "headsha";
+export const OWNER = "kirmanak";
+export const REPO = "demo";
+export const PR = 7;
+export const ISSUE = 12;
+export const HEAD = "headsha";
 const BOT = "jumi";
 
 function goCatalog(): PiProfileCatalog {
@@ -77,7 +77,7 @@ function privateCapableDeployment(): PiDeployment {
 
 let loopbackSeq = 0;
 
-function forgeError(status: number, body: string, url = `https://api.github.com/repos/${OWNER}/${REPO}`): Error {
+export function forgeError(status: number, body: string, url = `https://api.github.com/repos/${OWNER}/${REPO}`): Error {
   return forgeRequestError({ service: "GitHub API", method: "GET", url, status, body, secrets: [] });
 }
 
@@ -105,7 +105,7 @@ function secondary429(nowMs: number, retryAfterSec: number): Error {
   );
 }
 
-type RepoResult = { kind: "value"; value: unknown } | { kind: "throw"; error: unknown };
+export type RepoResult = { kind: "value"; value: unknown } | { kind: "throw"; error: unknown };
 
 function publicRepo() {
   return {
@@ -128,7 +128,7 @@ function internalRepo() {
   return { ...publicRepo(), private: false, visibility: "internal" };
 }
 
-function openPr(overrides: Record<string, unknown> = {}) {
+export function openPr(overrides: Record<string, unknown> = {}) {
   return {
     number: PR,
     title: "Fix the thing",
@@ -186,6 +186,8 @@ interface FakeState {
   commitStatusesError?: unknown;
   createCommitStatusError?: unknown;
   pruneComments?: boolean;
+  prError?: unknown;
+  prReads: number;
 }
 
 function defaultState(nowMs: () => number): FakeState {
@@ -212,6 +214,8 @@ function defaultState(nowMs: () => number): FakeState {
     statuses: [],
     reviews: [],
     nowMs,
+    prError: undefined,
+    prReads: 0,
   };
 }
 
@@ -220,7 +224,7 @@ function nextRepoResult(state: FakeState): RepoResult {
   return next;
 }
 
-type HarnessForge = "github" | "gitea";
+export type HarnessForge = "github" | "gitea";
 
 function makeGitHubFake(state: FakeState, forge: HarnessForge = "github") {
   return makeForgeApi({
@@ -292,7 +296,9 @@ function makeGitHubFake(state: FakeState, forge: HarnessForge = "github") {
     },
     getRepoFile: async () => ({ found: false }),
     getPR: async () => {
+      state.prReads++;
       await state.onPrRead?.();
+      if (state.prError !== undefined) throw state.prError;
       return state.pr as never;
     },
     createCommitStatus: async (_o: string, _r: string, _sha: string, payload: CheckPayload) => {
@@ -307,7 +313,7 @@ function makeGitHubFake(state: FakeState, forge: HarnessForge = "github") {
   } as never);
 }
 
-interface RunContext {
+export interface RunContext {
   store: ReviewJobStore;
   api: ReturnType<typeof makeGitHubFake>;
   state: FakeState;
@@ -347,7 +353,7 @@ async function seed(store: ReviewJobStore, kind: "review" | "follow-up"): Promis
   return row.id;
 }
 
-async function makeContext(
+export async function makeContext(
   store: ReviewJobStore,
   opts: {
     kind: "review" | "follow-up";
@@ -358,6 +364,7 @@ async function makeContext(
     onIssueRead?: () => Promise<void> | void;
     forge?: HarnessForge;
     deployment?: PiDeployment;
+    prError?: unknown;
   }
 ): Promise<RunContext> {
   const jobId = await seed(store, opts.kind);
@@ -367,6 +374,7 @@ async function makeContext(
   if (opts.onRepoRead) state.onRepoRead = opts.onRepoRead;
   if (opts.onPrRead) state.onPrRead = opts.onPrRead;
   if (opts.onIssueRead) state.onIssueRead = opts.onIssueRead;
+  if (opts.prError !== undefined) state.prError = opts.prError;
   const forge = opts.forge ?? "github";
   const api = makeGitHubFake(state, forge);
   return {
@@ -384,7 +392,7 @@ async function makeContext(
   };
 }
 
-async function runJob(ctx: RunContext, store: ReviewJobStore = ctx.store) {
+export async function runJob(ctx: RunContext, store: ReviewJobStore = ctx.store, jobId: number = ctx.jobId) {
   const sessionDepsFor = async () => {
     ctx.sessions.count++;
     const steps: LoopbackStep[] =
@@ -396,7 +404,7 @@ async function runJob(ctx: RunContext, store: ReviewJobStore = ctx.store) {
   };
   return runOneShotJob({
     store,
-    jobId: ctx.jobId,
+    jobId,
     engineConfig: makeConfig({
       workdir: ctx.workdir,
       home: ctx.workdir,
@@ -434,7 +442,10 @@ async function runJob(ctx: RunContext, store: ReviewJobStore = ctx.store) {
   });
 }
 
-async function withRunDirs<T>(ctx: Omit<RunContext, "checkout" | "workdir">, run: (ctx: RunContext) => Promise<T>) {
+export async function withRunDirs<T>(
+  ctx: Omit<RunContext, "checkout" | "workdir">,
+  run: (ctx: RunContext) => Promise<T>
+) {
   return withTempDirs(["jumi-pi-visibility-"], async (workdir) => {
     const checkout = join(workdir, "checkout");
     await Bun.write(join(checkout, "src", "demo.ts"), "old\n");
@@ -455,13 +466,13 @@ function assertWaiting(row: ReviewJobRecord | undefined, expectedMs: number, now
   if (row.resultMarkdown != null || row.resultReason != null) throw new Error("unexpected saved result");
 }
 
-async function advanceToDue(ctx: RunContext) {
+export async function advanceToDue(ctx: RunContext) {
   const row = await ctx.store.get(ctx.jobId);
   if (row?.leasedUntil == null) throw new Error("no due time to advance to");
   ctx.now.ms = row.leasedUntil;
 }
 
-function sessionCount(ctx: RunContext): number {
+export function sessionCount(ctx: RunContext): number {
   return ctx.sessions.count;
 }
 

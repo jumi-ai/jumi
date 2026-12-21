@@ -1,5 +1,6 @@
 import { AUTH_DEATH_REASON, looksLikeProviderAuthDeath } from "./auth.ts";
 import { isCiWaitSkipReason } from "./ci.ts";
+import { isGithubPrReadExhaustedReason } from "./github_pr_read.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import { isHeadSettingsFailureReason } from "./repo_settings.ts";
 import type { ReviewRecord } from "./review_verdict_store.ts";
@@ -112,7 +113,7 @@ function isRepoMutexReason(reason: string): boolean {
   return reason === "claim is live" || reason === "repo-mutex";
 }
 
-export function isStalledOrKilledReason(reason: string): boolean {
+function isStalledOrKilledReason(reason: string): boolean {
   const text = reason.toLowerCase();
   if (text.includes("stalled")) return true;
   if (text.includes("killed")) return true;
@@ -202,11 +203,13 @@ export function disabledKickWhy(reason: string): string | undefined {
  * its reason may be kicked. Only a stalled or killed reason qualifies
  * (`max attempts exceeded` included): the row already spent its automatic
  * attempts, so nothing reclaims it and an operator kick is the only way
- * back. Every other disabled reason still refuses.
+ * back. The exact GitHub PR-read exhaustion reason (jumi#1445) qualifies
+ * the same way: its row already spent the shared infra budget. Every
+ * other disabled reason still refuses, generic `infra/spawn` included.
  */
 export function followUpKickWhy(reason: string): string | undefined {
-  if (!isStalledOrKilledReason(reason)) {
-    return "No kick: only a failed follow-up with a stalled or killed reason can be queued again.";
+  if (!isStalledOrKilledReason(reason) && !isGithubPrReadExhaustedReason(reason)) {
+    return "No kick: only a failed follow-up with a stalled or killed reason or the exact GitHub PR read retries exhausted reason can be queued again.";
   }
   return disabledKickWhyMode(reason, true);
 }
@@ -441,6 +444,10 @@ export interface StuckKickRequest {
   kick: string;
   /** Idempotency key from header or body. Empty means no dedupe. */
   idempotencyKey: string;
+  /** Skip-latch reason the board item showed at confirmation time, when sent. */
+  expectedSkipReason?: string;
+  /** Skip-latch generation the board item showed at confirmation time, when sent. */
+  expectedGeneration?: number;
 }
 
 /**
@@ -470,5 +477,17 @@ export function parseStuckKickBody(body: unknown, headerIdempotencyKey: string):
   if (number == null || !Number.isFinite(number) || number <= 0) return { error: "missing number" };
   if (!kick) return { error: "missing kick" };
   if (!isStuckKickId(kick)) return { error: "not a stuck kick" };
-  return { owner, repo, number, kick, idempotencyKey };
+  const expectedSkipReason = strField(rec.expectedSkipReason).trim() || strField(rec.expected_skip_reason).trim();
+  const expectedGenerationRaw = numField(rec.expectedGeneration) ?? numField(rec.expected_generation);
+  return {
+    owner,
+    repo,
+    number,
+    kick,
+    idempotencyKey,
+    ...(expectedSkipReason !== "" ? { expectedSkipReason } : {}),
+    ...(expectedGenerationRaw !== undefined && expectedGenerationRaw >= 0
+      ? { expectedGeneration: expectedGenerationRaw }
+      : {}),
+  };
 }

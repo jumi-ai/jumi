@@ -30,7 +30,7 @@ export interface ReviewDelta {
  * resolver is therefore taken as Jumi's. Where GraphQL does name the App, it
  * has no REST `[bot]` suffix, so compare without it.
  */
-function isResolvedByBot(inline: InlineComment, botUsername: string): boolean {
+export function isResolvedByBot(inline: InlineComment, botUsername: string): boolean {
   const slug = (login: string) => login.toLowerCase().replace(/\[bot\]$/, "");
   const resolver = inline.resolver?.login;
   if (!resolver) return inline.resolved === true;
@@ -52,6 +52,70 @@ export function isJumiReviewComment(comment: { body?: string | null; user?: { lo
   return loginEquals(comment.user?.login, botUsername) && (comment.body ?? "").includes(REVIEW_MARKER);
 }
 
+/** One eligible Jumi review artifact (sticky comment or pull review). */
+export interface EligibleReviewCandidate {
+  kind: "review" | "comment";
+  id?: number;
+  at: string;
+  index: number;
+  sha: string;
+  body: string;
+  pull: boolean;
+  review?: PullReview;
+  comment?: Comment;
+}
+
+/**
+ * The eligible Jumi review history for a pull, in `findPreviousReview` order
+ * (comments first, then reviews, each in forge list order): bot sticky
+ * comments and non-dismissed bot pull-review writeups carrying this pull's
+ * marker and a reviewed SHA (from the body or, for reviews, `commit_id`).
+ * The single eligibility selector shared by `findPreviousReview` and strict
+ * recovery reconstruction, so the two cannot drift apart.
+ */
+export function selectEligibleReviewCandidates(opts: {
+  comments: readonly Comment[];
+  reviews: readonly PullReview[];
+  botUsername: string;
+  marker: string;
+}): EligibleReviewCandidate[] {
+  const candidates: EligibleReviewCandidate[] = [];
+  opts.comments.forEach((comment, index) => {
+    const body = comment.body ?? "";
+    if (!body.includes(opts.marker) || !isJumiReviewSticky(comment, opts.botUsername)) return;
+    const sha = parseReviewedCommitSha(body);
+    if (!sha) return;
+    candidates.push({
+      kind: "comment",
+      id: comment.id,
+      at: comment.updated_at || comment.created_at || "",
+      index,
+      sha,
+      body,
+      pull: false,
+      comment,
+    });
+  });
+  opts.reviews.forEach((review, index) => {
+    const body = review.body ?? review.content ?? "";
+    if (review.dismissed || !body.includes(opts.marker)) return;
+    if (!isJumiPullReviewWriteup(review, opts.botUsername)) return;
+    const sha = parseReviewedCommitSha(body) ?? review.commit_id;
+    if (!sha) return;
+    candidates.push({
+      kind: "review",
+      id: review.id,
+      at: review.submitted_at ?? review.updated_at ?? review.created_at ?? "",
+      index,
+      sha,
+      body,
+      pull: true,
+      review,
+    });
+  });
+  return candidates;
+}
+
 /**
  * Pick the newest Jumi review on this pull. A sticky carries its findings in the
  * body. A pull review posts them as inline comments, and later reviews only add
@@ -65,22 +129,7 @@ export function findPreviousReview(opts: {
   botUsername: string;
   marker: string;
 }): PreviousReview | undefined {
-  type Candidate = { sha: string; at: string; body: string; pull: boolean };
-  const candidates: Candidate[] = [];
-  for (const comment of opts.comments) {
-    const body = comment.body ?? "";
-    if (!body.includes(opts.marker) || !isJumiReviewSticky(comment, opts.botUsername)) continue;
-    const sha = parseReviewedCommitSha(body);
-    if (sha) candidates.push({ sha, at: comment.updated_at || comment.created_at || "", body, pull: false });
-  }
-  for (const review of opts.reviews) {
-    const body = review.body ?? review.content ?? "";
-    if (review.dismissed || !body.includes(opts.marker)) continue;
-    if (!isJumiPullReviewWriteup(review, opts.botUsername)) continue;
-    const sha = parseReviewedCommitSha(body) ?? review.commit_id;
-    if (!sha) continue;
-    candidates.push({ sha, at: review.submitted_at ?? review.updated_at ?? review.created_at ?? "", body, pull: true });
-  }
+  const candidates = selectEligibleReviewCandidates(opts);
   const latest = candidates.sort((a, b) => timeOf(a.at) - timeOf(b.at)).at(-1);
   if (!latest) return undefined;
 

@@ -33,6 +33,12 @@ export interface WorkerInfraSettleOpts {
   nowMs: number;
   logger: (message: string) => void;
   skipLatches?: SkipLatchStore;
+  /** Terminal reason saved on ladder exhaustion (jumi#1445 PR-read deferrals). */
+  exhaustReason?: string | undefined;
+  /** Payload generation the lease was taken under; fences the requeue write. */
+  expectedGeneration?: number | undefined;
+  /** Stated retry delay floor carried by the failure, when any. */
+  retryAfterMs?: number | undefined;
 }
 
 /**
@@ -216,6 +222,9 @@ export async function settleWorkerInfraFailure(opts: WorkerInfraSettleOpts): Pro
     harnessMode: opts.config.harnessMode ?? "legacy",
     role: "worker",
     logger,
+    ...(opts.exhaustReason !== undefined ? { exhaustReason: opts.exhaustReason } : {}),
+    ...(opts.expectedGeneration !== undefined ? { expectedGeneration: opts.expectedGeneration } : {}),
+    ...(opts.retryAfterMs !== undefined ? { retryAfterMs: opts.retryAfterMs } : {}),
     publish: async (saved, origin) => {
       // A Pi exhaustion uses normal failure publication (sticky comment and
       // hold rules); legacy infra exhaustion keeps its original settle.

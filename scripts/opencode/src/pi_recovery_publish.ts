@@ -138,7 +138,14 @@ export async function publishPiPersistedReview(
       logger(`pi recovery ownership unreadable for row ${row.id}: ${errorMessage(err)}`);
       throw new Error(`pi recovery withholds writes for row ${row.id}: ownership unreadable`);
     }
-    if (!savedOutcome && fresh) savedOutcome = parsePublishedReviewOutcome(fresh.recoveryOutcome);
+    // A valid outcome saved on the freshly read row is authoritative,
+    // including one a concurrent attempt saved after the caller's
+    // snapshot: it determines the verdict/status under changed or
+    // unavailable policy and is never re-derived (jumi#1443).
+    if (fresh) {
+      const freshOutcome = parsePublishedReviewOutcome(fresh.recoveryOutcome);
+      if (freshOutcome) savedOutcome = freshOutcome;
+    }
     if (fresh && (fresh.state === "failed" || fresh.state === "cancelled" || fresh.state === "skipped")) {
       // A concurrently cancelled/failed/skipped row never reports success:
       // withhold writes/handoff so the caller uses bounded recovery and

@@ -27,6 +27,7 @@ import {
 import { loadReviewPublishPolicy, type ReviewPublishPolicy, resolveReviewStatusHold } from "./review_publish_policy.ts";
 import type { SkipLatchStore } from "./skip_latches.ts";
 import { errorMessage } from "./util/error.ts";
+import { countNonMaintainerQuestionFindings } from "./verdict.ts";
 
 export interface PiRecoveryOutcomeInput {
   api: RepoPolicyFileApi & {
@@ -73,7 +74,7 @@ export async function resolvePiRecoveryOutcome(
   let pr: Awaited<ReturnType<typeof opts.api.getPR>> | undefined;
   try {
     pr = await opts.api.getPR(opts.owner, opts.repo, opts.prNumber);
-    prAuthor = pr.user?.login;
+    prAuthor = pr.user?.login?.trim() ? pr.user.login.trim() : undefined;
   } catch (err) {
     throw new Error(`pi recovery head unreadable for row ${opts.rowId}: ${errorMessage(err)}`);
   }
@@ -104,6 +105,21 @@ export async function resolvePiRecoveryOutcome(
         `pi recovery withholds writes for row ${opts.rowId}: single-file path unreadable: ${errorMessage(err)}`
       );
     }
+  }
+  // The PR author is a required input only when a non-maintainer question
+  // in a successful verdict could block on it (jumi#1443): a missing or
+  // blank login there cannot stand in for the author list check, so
+  // withhold instead of deriving a green outcome. Questions that cannot
+  // block (failure/incomplete verdicts, maintainer questions, or an empty
+  // effective blocking-author list, where no author can block) never need it.
+  if (
+    !prAuthor &&
+    (policy.blockingQuestionAuthors?.length ?? 0) > 0 &&
+    !prepared.parsed.verdict.incomplete &&
+    prepared.parsed.verdict.state === "success" &&
+    countNonMaintainerQuestionFindings(prepared.cleanComment, { singleFilePath }) > 0
+  ) {
+    throw new Error(`pi recovery withholds writes for row ${opts.rowId}: PR author unreadable`);
   }
   return derivePiReviewOutcome({
     markdown: opts.markdown,
