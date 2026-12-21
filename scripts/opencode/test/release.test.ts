@@ -22,6 +22,7 @@ import {
   parseSemVerTag,
   peeledCommitForTag,
   publishGitHubRelease,
+  releaseBodyFromAllocationBase,
   runPublishGitHub,
   shouldSkipImageBuild,
   touchesGitHubWorkflows,
@@ -1245,6 +1246,52 @@ describe("sha-pinned version binding", () => {
     );
   });
 
+  test("resumed body rebuilds from the allocation base, not the semver-previous tag", async () => {
+    let target = "";
+    await withRepo(
+      async (dir) => {
+        await mkdir(join(dir, "deploy"));
+        await writeFile(join(dir, "deploy/contract.md"), BASE_CONTRACT);
+        git(["add", "deploy/contract.md"], dir);
+        git(["commit", "-m", "baseline"], dir);
+        git(["tag", "-a", "v1.0.0", "-m", "v1.0.0"], dir);
+        // Intervening semver tag on a side commit whose contract differs:
+        // it is the semver-previous tag of the reserved version but is
+        // not an ancestor of the target.
+        git(["checkout", "-b", "side"], dir);
+        await writeFile(
+          join(dir, "deploy/contract.md"),
+          addListItem(BASE_CONTRACT, "worker", "optional env", "SIDE_ONLY")
+        );
+        git(["add", "deploy/contract.md"], dir);
+        git(["commit", "-m", "side contract"], dir);
+        git(["tag", "-a", "v1.0.1", "-m", "v1.0.1"], dir);
+        git(["checkout", "main"], dir);
+        await writeFile(join(dir, "fix.txt"), "fix\n");
+        git(["add", "fix.txt"], dir);
+        git(["commit", "-m", "target fix"], dir);
+        target = spawnSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).stdout.trim();
+      },
+      async (dir) => {
+        // Before the reservation tag existed, the plan allocated v1.0.2
+        // (patch past the occupied v1.0.1) from base v1.0.0.
+        const before = computeReleaseForSha(dir, target);
+        expect(before?.version).toBe("v1.0.2");
+        if (!before) throw new Error("expected a release plan before the reserved tag existed");
+        git(["tag", "-a", "v1.0.2", "-m", "v1.0.2", target], dir);
+        const reuse = computeReleaseForSha(dir, target);
+        expect(reuse?.bump).toBe("reuse");
+        expect(reuse?.body).toContain("SIDE_ONLY");
+        // The resumed notes must equal the original allocation body,
+        // not the reuse body diffed against the side commit.
+        const resumed = releaseBodyFromAllocationBase(dir, target, "v1.0.2");
+        expect(resumed).toBe(before.body);
+        expect(resumed).not.toContain("SIDE_ONLY");
+        expect(resumed).toContain("target fix");
+      }
+    );
+  });
+
   test("git walk: workflow-only commits bind null without publishing", async () => {
     await withRepo(
       async (dir) => {
@@ -1385,7 +1432,7 @@ describe("image labels and no double-build", () => {
     expect(reviewer).toContain("ghcr.io/jumi-ai/jumi-reviewer");
     const nightly = await readFile(join(repoRoot, ".github/workflows/jumi-nightly-release.yml"), "utf8");
     expect(nightly).not.toContain("imagetools create");
-    expect(nightly).toContain("partial-release-check");
+    expect(nightly).toContain("reconcile-releases");
     expect(nightly).toContain("allocate-version");
     expect(nightly).toContain("reviewer-admission");
     expect(nightly).toContain("worker-admission");
@@ -1623,6 +1670,28 @@ describe("release tag tuple and highest published release", () => {
     expect(highestPublishedReleaseVersion(versions)).toBe("v1.10.0");
     expect(highestPublishedReleaseVersion([])).toBeNull();
   });
+
+  test("a 200 HTML release-list body collapses to the fixed invalid-JSON wording", async () => {
+    // A proxy/HTML 200 from the release-list endpoint: the thrown
+    // SyntaxError would quote the body, so the error must be the
+    // fixed wording only (this list feeds resumed-finish holds).
+    const hostile = '<html>502 @evil $(touch pwned) "unbalanced</html>';
+    const fetchImpl = async () => new Response(hostile, { status: 200, headers: { "content-type": "text/html" } });
+    const error = await listPublishedReleaseVersions({
+      apiUrl: "https://api.github.com",
+      token: "t",
+      owner: "jumi-ai",
+      repo: "jumi",
+      fetchImpl,
+    }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(Error);
+    if (!(error instanceof Error)) throw new Error("expected listPublishedReleaseVersions to throw");
+    expect(error.message).toBe("GitHub release list returned invalid JSON");
+    expect(error.message).not.toContain("<html>");
+    expect(error.message).not.toContain("@evil");
+    expect(error.message).not.toContain("touch");
+    expect(error.message).not.toContain("unbalanced");
+  });
 });
 
 describe("gate-verified publish-github", () => {
@@ -1669,7 +1738,7 @@ describe("gate-verified publish-github", () => {
   function fakeGitHub(seed?: {
     refs?: Record<string, FakeRef>;
     tagObjects?: Record<string, string>;
-    releases?: Record<string, { tag_name: string; draft: boolean }>;
+    releases?: Record<string, { tag_name: string; draft: boolean; body?: string }>;
     /** GHCR manifests keyed `<repo>@<ref>`; null forces a definite miss. */
     ghcr?: Record<string, string | null>;
     /** GHCR ref keys whose GET fails with this status instead of serving. */
@@ -1920,7 +1989,13 @@ describe("gate-verified publish-github", () => {
             attempt: "1",
           }),
         },
-        releases: { "v1.0.1": { tag_name: "v1.0.1", draft: false } },
+        releases: {
+          "v1.0.1": {
+            tag_name: "v1.0.1",
+            draft: false,
+            body: `- reviewer: \`${reviewerGateImage}@${reviewerGateDigest}\`\n- worker: \`${workerGateImage}@${workerGateDigest}\`\n`,
+          },
+        },
       });
       const result = await runPublishGitHub({
         ...gateOpts(dir, target, gh.fetchImpl),
@@ -1940,9 +2015,10 @@ describe("gate-verified publish-github", () => {
         makeLatest: true,
         latestMoved: true,
       });
-      // No GitHub writes; the step-6 `latest` moves are idempotent PUTs.
+      // No GitHub writes; both `latest` refs already exact, so the guarded
+      // step-6 move writes nothing at all (no duplicate PUTs on a re-run).
       expect(gh.calls.every((call) => call.method !== "POST")).toBe(true);
-      expect(gh.calls.filter((call) => call.method === "PUT" && call.url.includes("/manifests/latest")).length).toBe(2);
+      expect(gh.calls.filter((call) => call.method === "PUT")).toEqual([]);
     });
   });
 
@@ -2183,7 +2259,11 @@ describe("gate-verified publish-github", () => {
         sha: "abc",
         fetchImpl: fakeGitHub({ refs: { "v1.0.1": { sha: "other", type: "commit" } } }).fetchImpl,
       })
-    ).rejects.toThrow(/publication readback mismatch: tag v1\.0\.1 resolves to other, expected gate target abc/);
+      // Non-40-hex forge/caller SHAs echo only as the fixed placeholder:
+      // a markup-bearing object.sha must never ride the diagnostic.
+    ).rejects.toThrow(
+      /publication readback mismatch: tag v1\.0\.1 resolves to \(invalid\), expected gate target \(invalid\)/
+    );
     await expect(
       verifyPublishedGitHubRelease({
         ...base,
@@ -2200,7 +2280,7 @@ describe("gate-verified publish-github", () => {
           releases: { "v1.0.1": { tag_name: "v9.9.9", draft: false } },
         }).fetchImpl,
       })
-    ).rejects.toThrow(/publication readback mismatch: GitHub Release tag_name "v9\.9\.9" != v1\.0\.1/);
+    ).rejects.toThrow(/publication readback mismatch: GitHub Release tag_name v9\.9\.9 != v1\.0\.1/);
     const annotated = fakeGitHub({
       refs: { "v1.0.1": { sha: "tagobj1", type: "tag" } },
       tagObjects: { tagobj1: "abc" },
@@ -2209,6 +2289,40 @@ describe("gate-verified publish-github", () => {
     await expect(
       verifyPublishedGitHubRelease({ ...base, sha: "ABC", fetchImpl: annotated.fetchImpl })
     ).resolves.toEqual({ version: "v1.0.1", sha: "abc", tagName: "v1.0.1" });
+  });
+
+  test("hostile forge object SHAs never echo into readback or tag-object errors", async () => {
+    const base = { apiUrl: "https://api.github.com", token: "t", owner: "jumi-ai", repo: "jumi", version: "v1.0.1" };
+    const hostileSha = "<img src=x onerror=alert(1)>";
+    // A commit ref carrying markup in object.sha: the mismatch error
+    // carries only the validated placeholder, never the markup.
+    const mismatch = await verifyPublishedGitHubRelease({
+      ...base,
+      sha: "abc",
+      fetchImpl: fakeGitHub({ refs: { "v1.0.1": { sha: hostileSha, type: "commit" } } }).fetchImpl,
+    }).catch((error: unknown) => error);
+    expect(mismatch).toBeInstanceOf(Error);
+    const mismatchMessage = mismatch instanceof Error ? mismatch.message : "";
+    expect(mismatchMessage).toContain("resolves to (invalid)");
+    expect(mismatchMessage).not.toContain("<img");
+    expect(mismatchMessage).not.toContain("onerror");
+    // An annotated ref whose tag object cannot be peeled (empty peeled
+    // sha) or cannot be fetched (hostile refSha in the path): both
+    // diagnostics echo only the placeholder, and the request path is
+    // percent-encoded so traversal text cannot escape /git/tags/.
+    const missingPeeled = fakeGitHub({
+      refs: { "v1.0.1": { sha: hostileSha, type: "tag" } },
+      tagObjects: { [hostileSha]: "" },
+    });
+    const peeledError = await verifyPublishedGitHubRelease({
+      ...base,
+      sha: "abc",
+      fetchImpl: missingPeeled.fetchImpl,
+    }).catch((error: unknown) => error);
+    const peeledMessage = peeledError instanceof Error ? peeledError.message : "";
+    expect(peeledMessage).not.toContain("<img");
+    expect(peeledMessage).not.toContain("onerror");
+    expect(peeledMessage).toContain("(invalid)");
   });
 });
 

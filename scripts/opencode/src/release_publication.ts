@@ -5,6 +5,7 @@
  * publication to the exact digests an eval ran.
  */
 
+import { SafeDetailError } from "./safe_detail.ts";
 import { parseVersionTag } from "./semver.ts";
 
 interface GitHubRefObject {
@@ -23,6 +24,18 @@ interface GitHubTagObject {
   tag?: string;
   message?: string;
   object?: GitHubRefObject;
+}
+
+/**
+ * A forge-supplied object SHA, echoed into diagnostics only in the
+ * 40-hex shape a real commit/tag object carries; anything else
+ * collapses to a fixed placeholder so a hostile or proxied API
+ * response cannot smuggle markup into a hold report through a
+ * ref/tag-object field.
+ */
+export function safeShaEcho(value: string): string {
+  const trimmed = value.trim();
+  return /^[0-9a-f]{40}$/i.test(trimmed) ? trimmed : "(invalid)";
 }
 
 export function createGitHubReleaseClient(opts: {
@@ -54,7 +67,7 @@ export function createGitHubReleaseClient(opts: {
     });
     const text = await res.text().catch(() => "");
     if (res.status === 403) {
-      throw new Error(
+      throw new SafeDetailError(
         `GitHub API 403 ${method} ${path}. The default Actions token cannot write tags/releases. Do not add a PAT; fix token permissions.`
       );
     }
@@ -63,15 +76,23 @@ export function createGitHubReleaseClient(opts: {
 
   async function tagObject(refSha: string, refType: string): Promise<{ peeledSha: string; message: string | null }> {
     if (refType !== "tag") return { peeledSha: refSha, message: null };
-    const tagObj = await request("GET", `/git/tags/${refSha}`);
+    const tagObj = await request("GET", `/git/tags/${encodeURIComponent(refSha)}`);
     if (tagObj.status !== 200) {
       // Status + byte length only: the raw body must never ride an error
-      // message into a diagnostic that a shell later renders.
-      throw new Error(`GitHub API GET /git/tags/${refSha} → ${tagObj.status} (${tagObj.text.length} bytes)`);
+      // message into a diagnostic that a shell later renders, and the
+      // forge-supplied refSha is echoed only as a validated SHA.
+      throw new SafeDetailError(
+        `GitHub API GET /git/tags/${safeShaEcho(refSha)} → ${tagObj.status} (${tagObj.text.length} bytes)`
+      );
     }
-    const parsed = JSON.parse(tagObj.text) as GitHubTagObject;
+    let parsed: GitHubTagObject;
+    try {
+      parsed = JSON.parse(tagObj.text) as GitHubTagObject;
+    } catch {
+      throw new SafeDetailError(`GitHub API GET /git/tags/${safeShaEcho(refSha)} returned invalid JSON`);
+    }
     const peeled = parsed.object?.sha ?? "";
-    if (!peeled) throw new Error(`GitHub tag object ${refSha} is missing peeled commit`);
+    if (!peeled) throw new SafeDetailError(`GitHub tag object ${safeShaEcho(refSha)} is missing peeled commit`);
     return { peeledSha: peeled, message: typeof parsed.message === "string" ? parsed.message : null };
   }
 
@@ -103,43 +124,69 @@ export async function verifyPublishedGitHubRelease(opts: {
   const refPath = `/git/ref/tags/${encodeURIComponent(opts.version)}`;
   const ref = await request("GET", refPath);
   if (ref.status !== 200) {
-    throw new Error(
-      `publication readback failed: GitHub ref tags/${opts.version} → ${ref.status} (expected a tag resolving to ${opts.sha}): ${ref.text}`
+    throw new SafeDetailError(
+      `publication readback failed: GitHub ref tags/${opts.version} → ${ref.status} (${ref.text.length} bytes, expected a tag resolving to ${safeShaEcho(opts.sha)})`
     );
   }
-  const parsedRef = JSON.parse(ref.text) as GitHubRef;
+  let parsedRef: GitHubRef;
+  try {
+    parsedRef = JSON.parse(ref.text) as GitHubRef;
+  } catch {
+    throw new SafeDetailError(`publication readback failed: GitHub ref tags/${opts.version} returned invalid JSON`);
+  }
   const refSha = parsedRef.object?.sha ?? "";
   const refType = parsedRef.object?.type ?? "";
   if (!refSha) {
-    throw new Error(`publication readback failed: GitHub ref tags/${opts.version} is missing object sha`);
+    throw new SafeDetailError(`publication readback failed: GitHub ref tags/${opts.version} is missing object sha`);
   }
   let peeled: string;
   try {
     peeled = await peeledCommit(refSha, refType);
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(`publication readback failed: cannot peel GitHub ref tags/${opts.version}: ${detail}`);
+    // A tagged producer detail keeps its fixed wording; any other
+    // caught error is raw remote/fetch text and collapses to a byte
+    // count instead of riding the peel detail into the report.
+    if (error instanceof SafeDetailError) {
+      throw new SafeDetailError(
+        `publication readback failed: cannot peel GitHub ref tags/${opts.version}: ${error.message}`
+      );
+    }
+    const raw = error instanceof Error ? error.message : String(error);
+    throw new SafeDetailError(
+      `publication readback failed: cannot peel GitHub ref tags/${opts.version} (${new TextEncoder().encode(raw).byteLength} bytes)`
+    );
   }
   if (peeled.trim().toLowerCase() !== expectedSha) {
-    throw new Error(
-      `publication readback mismatch: tag ${opts.version} resolves to ${peeled}, expected gate target ${opts.sha}`
+    throw new SafeDetailError(
+      `publication readback mismatch: tag ${opts.version} resolves to ${safeShaEcho(peeled)}, expected gate target ${safeShaEcho(opts.sha)}`
     );
   }
   const release = await request("GET", `/releases/tags/${encodeURIComponent(opts.version)}`);
   if (release.status !== 200) {
-    throw new Error(
-      `publication readback failed: GitHub Release for tag ${opts.version} → ${release.status}: ${release.text}`
+    throw new SafeDetailError(
+      `publication readback failed: GitHub Release for tag ${opts.version} → ${release.status} (${release.text.length} bytes)`
     );
   }
-  const parsedRelease = JSON.parse(release.text) as { tag_name?: string; draft?: boolean };
-  if (parsedRelease.tag_name !== opts.version) {
-    throw new Error(
-      `publication readback mismatch: GitHub Release tag_name ${JSON.stringify(parsedRelease.tag_name ?? null)} != ${opts.version}`
+  let parsedRelease: { tag_name?: string; draft?: boolean };
+  try {
+    parsedRelease = JSON.parse(release.text) as { tag_name?: string; draft?: boolean };
+  } catch {
+    throw new SafeDetailError(
+      `publication readback failed: GitHub Release for tag ${opts.version} returned invalid JSON`
     );
+  }
+  if (parsedRelease.tag_name !== opts.version) {
+    // Echo the remote tag_name only as a plain version tag: quoting it
+    // verbatim would ride remote text into publication diagnostics.
+    const remoteTag =
+      typeof parsedRelease.tag_name === "string" && parseVersionTag(parsedRelease.tag_name)
+        ? parsedRelease.tag_name
+        : "(not a version tag)";
+    throw new SafeDetailError(`publication readback mismatch: GitHub Release tag_name ${remoteTag} != ${opts.version}`);
   }
   if (parsedRelease.draft !== false) {
-    throw new Error(
-      `publication readback mismatch: GitHub Release for ${opts.version} is not published (draft=${JSON.stringify(parsedRelease.draft ?? null)})`
+    throw new SafeDetailError(
+      `publication readback mismatch: GitHub Release for ${opts.version} is not published (draft is not false)`
     );
   }
   return { version: opts.version, sha: peeled, tagName: parsedRelease.tag_name };

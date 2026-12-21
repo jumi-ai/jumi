@@ -118,7 +118,7 @@ function flattenErrorMessage(error: unknown): string {
   return message.length > 200 ? `${message.slice(0, 200)}...` : message;
 }
 
-export function remoteLookupDetail(context: string, error: unknown): string {
+function remoteLookupDetail(context: string, error: unknown): string {
   if (error instanceof SyntaxError || (error instanceof Error && error.name === "SyntaxError")) {
     return `${context} returned invalid JSON`;
   }

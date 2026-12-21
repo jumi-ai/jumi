@@ -149,7 +149,7 @@ describe("reviewer image promote-before-probe ordering", () => {
     expect(nightly).toContain("publish-github --target-sha");
     expect(nightly).not.toContain("imagetools create");
     expect(nightly).toContain("allocate-version");
-    expect(nightly).toContain("partial-release-check");
+    expect(nightly).toContain("reconcile-releases");
     expect(nightly).toContain("reviewer-admission");
     expect(nightly).not.toContain("VERSION_TAG");
     expect(nightly).not.toContain("${pair##*:}");

@@ -19,11 +19,18 @@ name: Jumi nightly release
 # tag/Release ownership and both GHCR version manifests; an absent GHCR
 # version ref no longer holds — the per-image absent-or-exact admission
 # state is recorded and bound into publication. Publication (passing
-# eval or authorized override) runs in order: recheck the bound tuple,
-# reserve the version with an annotated Git tag carrying the tuple
-# (version, SHA, both tested digests, run id + attempt, override actor
-# and reason when present), create any missing GHCR version ref from the
-# tested candidate (exact refs stay untouched; other bytes are never
+# eval or authorized override) runs in order: recheck the bound tuple
+# in a preflight step before any verdict is stored (an explicit veto
+# there leaves no verdict artifact for this attempt), store the
+# verdict record (the tuple, the pass/override outcome and, for an
+# override, its actor and reason) as a `jumi-nightly-verdict`
+# artifact of this run attempt, then run publish-github (which
+# rechecks the tuple again as its step 1, the accepted residual race
+# with the preflight) to reserve the version with an annotated
+# Git tag carrying the tuple (version, SHA, both tested digests, run
+# id + attempt, override actor and reason when present), create any
+# missing GHCR version ref from the tested candidate (exact refs stay
+# untouched; other bytes are never
 # overwritten and stop the night as a conflict), read both version refs
 # back, create the GitHub Release with both digests in its notes (marked
 # latest only when it is the highest published semver, picked from the
@@ -32,11 +39,24 @@ name: Jumi nightly release
 # non-cooperating writer could still race a version push between our
 # check and our write; the owner accepts that risk (no separate
 # publisher identity or registry-side lock is built here). At the start
-# of every night, a half-finished release — a semver tag newer than the
-# newest published Release, a tuple tag with no Release, or a published
-# tuple tag whose `:latest` move never landed — holds
-# before target selection and writes nothing, reporting the tag, its
-# tuple, and the missing steps on the rolling issue.
+# of every night, before the already-released no-op and before target
+# selection, the gate reconciles half-finished releases oldest semver
+# first: each tuple tag with no published Release and the newest
+# published tuple tag with a step incomplete is finished from its first
+# missing step — guarded GHCR create, readback, Release (marked latest
+# only if highest; an existing Release's recorded digests are verified
+# first), then the guarded `latest` move — but only after provenance
+# proves the reservation: the tuple's run attempt must belong to this
+# workflow in this repository on the default branch, its verdict
+# artifact for that attempt must match the tuple exactly, and the
+# outcome must be a pass or an override allowed by today's rule. Any
+# check failing or unreadable (including tags reserved before verdict
+# records existed) holds the night, writes nothing further, and never
+# runs the night's own target, reporting the tag, tuple, missing steps
+# and provenance failure on the rolling issue; a conflict likewise
+# stays held until an operator acts. A stale `latest` on the highest
+# published release is repaired to that version only. Resumed override
+# reservations keep their skip notes and comment-only behaviour.
 
 on:
   schedule:
@@ -117,6 +137,9 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_API_URL: ${{ github.api_url }}
           GITHUB_ACTOR: ${{ github.actor }}
+          # Today's override allowlist, re-applied when a resumed
+          # reservation's provenance is checked in this step.
+          RELEASE_OVERRIDE_ACTORS: ${{ vars.RELEASE_OVERRIDE_ACTORS }}
         working-directory: scripts/opencode
         run: |
           set -euo pipefail
@@ -155,30 +178,58 @@ jobs:
               '{decision:$decision, reason:$reason, head:$head, target:$target, version:$version, skipped:$skipped, allocation:$allocation}' \
               > "${ARTIFACT_DIR}/summary.json"
           }
-          # Half-finished state holds before the already-released no-op
-          # and before selecting a target: a semver tag newer than the
-          # newest published Release, a tuple tag with no Release, or
-          # the newest published tuple tag whose `:latest` move never
-          # landed, writes nothing and is reported on the rolling issue.
-          if ! PARTIAL_JSON="$(bun src/nightly_release.ts partial-release-check --reviewer-image "${REVIEWER_IMAGE}" --worker-image "${WORKER_IMAGE}" 2>"${ARTIFACT_DIR}/partial-err.txt")"; then
-            REASON="partial-release-check-unknown: $(cat "${ARTIFACT_DIR}/partial-err.txt")"
+          # Reconcile first: before the already-released no-op and
+          # before selecting a target, proven half-finished reservations
+          # are finished oldest first from their first missing step and
+          # a stale `latest` is repaired. An unproven, unreadable, or
+          # conflicting reservation holds the night here — nothing
+          # further is written and this night's own target never runs.
+          if ! RECONCILE_JSON="$(bun src/nightly_release.ts reconcile-releases --reviewer-image "${REVIEWER_IMAGE}" --worker-image "${WORKER_IMAGE}" 2>"${ARTIFACT_DIR}/reconcile-err.txt")"; then
+            # `unknown` still prints the structured outcome JSON on
+            # stdout before exiting nonzero: reservations finished
+            # earlier in the same reconcile (notably resumed overrides,
+            # whose rolling-issue comment is lost forever once the
+            # release is published) and the sanitized detail are read
+            # back from it here. The stderr file is only the fallback
+            # reason for a crash before any JSON was printed.
+            REASON="reconcile-releases-unknown: $(cat "${ARTIFACT_DIR}/reconcile-err.txt")"
+            DETAIL=""
+            RESUMED_VERSIONS=""
+            RESUMED_OVERRIDE_VERSIONS=""
+            if [ -n "${RECONCILE_JSON}" ] && printf '%s' "${RECONCILE_JSON}" | jq -e '.resumed | type == "array"' > /dev/null 2>&1; then
+              printf '%s' "${RECONCILE_JSON}" > "${RUNNER_TEMP}/reconcile.json"
+              RESUMED_VERSIONS="$(printf '%s' "${RECONCILE_JSON}" | jq -r '[.resumed[].version] | join(",")')"
+              RESUMED_OVERRIDE_VERSIONS="$(printf '%s' "${RECONCILE_JSON}" | jq -r '[.resumed[] | select(.override) | .version] | join(",")')"
+              DETAIL="$(printf '%s' "${RECONCILE_JSON}" | jq -r '.detail // empty')"
+            fi
             gout "decision=inconclusive"
-            gout "reason=${REASON}"
             gout "target-sha="
+            gout "resumed-versions=${RESUMED_VERSIONS}"
+            gout "resumed-override-versions=${RESUMED_OVERRIDE_VERSIONS}"
+            if [ -n "${DETAIL}" ]; then
+              gout "partial-report=${DETAIL}"
+              REASON="reconcile-releases-unknown: ${DETAIL}"
+            fi
+            gout "reason=${REASON}"
             printf '%s' "${SKIPPED_JSON}" > "${ARTIFACT_DIR}/skipped.json"
             write_summary inconclusive "${REASON}"
             exit 0
           fi
-          PARTIAL_KIND="$(printf '%s' "${PARTIAL_JSON}" | jq -r '.kind')"
-          if [ "${PARTIAL_KIND}" = "partial-release" ]; then
-            VERSION="$(printf '%s' "${PARTIAL_JSON}" | jq -r '.version')"
-            TARGET_SHA="$(printf '%s' "${PARTIAL_JSON}" | jq -r '.sha')"
+          # Outside ARTIFACT_DIR: that directory is chmodded a+rwx and
+          # bind-mounted read-write into the eval containers below, so
+          # nothing trusted may be read back from it after evals. The
+          # resumed-override comment step reads this copy instead.
+          printf '%s' "${RECONCILE_JSON}" > "${RUNNER_TEMP}/reconcile.json"
+          gout "resumed-versions=$(printf '%s' "${RECONCILE_JSON}" | jq -r '[.resumed[].version] | join(",")')"
+          gout "resumed-override-versions=$(printf '%s' "${RECONCILE_JSON}" | jq -r '[.resumed[] | select(.override) | .version] | join(",")')"
+          RECONCILE_KIND="$(printf '%s' "${RECONCILE_JSON}" | jq -r '.kind')"
+          if [ "${RECONCILE_KIND}" = "hold" ]; then
+            VERSION="$(printf '%s' "${RECONCILE_JSON}" | jq -r '.heldVersion')"
+            TARGET_SHA="$(printf '%s' "${RECONCILE_JSON}" | jq -r '.heldSha')"
             gout "target-sha=${TARGET_SHA}"
             gout "version=${VERSION}"
-            gout "reviewer-digest=$(printf '%s' "${PARTIAL_JSON}" | jq -r '.tuple.reviewerDigest // ""')"
-            gout "worker-digest=$(printf '%s' "${PARTIAL_JSON}" | jq -r '.tuple.workerDigest // ""')"
-            gout "partial-report=$(printf '%s' "${PARTIAL_JSON}" | jq -r '.detail')"
-            REASON="partial-release: $(printf '%s' "${PARTIAL_JSON}" | jq -r '.detail')"
+            gout "partial-report=$(printf '%s' "${RECONCILE_JSON}" | jq -r '.detail')"
+            REASON="partial-release: $(printf '%s' "${RECONCILE_JSON}" | jq -r '.detail')"
             gout "decision=hold"
             gout "reason=${REASON}"
             write_summary hold "${REASON}"
@@ -424,7 +475,14 @@ jobs:
 
       - name: Mint release-issue token
         id: app-token
-        if: steps.gate.outputs.decision == 'inconclusive' || steps.gate.outputs.decision == 'hold' || steps.gate.outputs.decision == 'eval'
+        # always(): a resumed override release was already published by
+        # the gate, so its rolling-issue comment below must survive any
+        # later hard failure (invalid override, missing eval key,
+        # normalize error). Without it GitHub applies an implicit
+        # success() and the already-published release is never
+        # commented on again. Minting stays here, after the evals, so
+        # the token's lifetime is not spent waiting on them.
+        if: always() && (steps.gate.outputs.decision == 'inconclusive' || steps.gate.outputs.decision == 'hold' || steps.gate.outputs.decision == 'eval' || steps.gate.outputs.resumed-override-versions != '')
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
         with:
           app-id: ${{ vars.JUMI_AI_RELEASES_APP_ID }}
@@ -516,6 +574,147 @@ jobs:
             fi
           fi
 
+      - name: Comment a resumed override release on the rolling issue
+        # always(): the gate already published this release, so a hard
+        # failure in the eval/report steps above must not suppress the
+        # comment (see the token mint step). On later nights the
+        # release is no longer in .resumed, so a skipped comment here
+        # would be lost permanently.
+        if: always() && steps.gate.outputs.resumed-override-versions != ''
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          SERVER_URL: ${{ github.server_url }}
+        working-directory: scripts/opencode
+        run: |
+          set -euo pipefail
+          # A resumed override reservation keeps comment-only behaviour:
+          # link it on the rolling issue, never close it. One comment per
+          # resumed override version, in the reconcile's ascending order.
+          OPEN_ISSUES="$(bun src/nightly_release.ts open-issues)"
+          if [ "$(printf '%s' "${OPEN_ISSUES}" | jq 'length')" -eq 0 ]; then
+            echo "no open release-blocked issue"
+            exit 0
+          fi
+          ISSUE_NUMBER="$(printf '%s' "${OPEN_ISSUES}" | jq -r '.[0].number')"
+          # The reconcile record lives in RUNNER_TEMP, outside the
+          # eval-writable artifact directory bind-mounted at /nightly:
+          # provenance fields posted from it must not be rewritable by
+          # a run inside the eval containers.
+          jq -c '.resumed[] | select(.override)' "${RUNNER_TEMP}/reconcile.json" | while IFS= read -r ENTRY; do
+            bun src/nightly_release.ts override-comment \
+              --version "$(printf '%s' "${ENTRY}" | jq -r '.version')" \
+              --head-sha "$(printf '%s' "${ENTRY}" | jq -r '.sha')" \
+              --actor "$(printf '%s' "${ENTRY}" | jq -r '.override.actor')" \
+              --reason "$(printf '%s' "${ENTRY}" | jq -r '.override.reason')" \
+              --run-url "${SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/$(printf '%s' "${ENTRY}" | jq -r '.override.runId')" \
+              --out "${RUNNER_TEMP}/resumed-override-body.txt"
+            bun src/nightly_release.ts issue-comment \
+              --number "${ISSUE_NUMBER}" \
+              --body-file "${RUNNER_TEMP}/resumed-override-body.txt"
+          done
+
+      - name: Recheck the bound tuple before storing the verdict record
+        if: steps.eval.outputs.outcome == 'pass' || (steps.override.outputs.skipped == 'true' && steps.gate.outputs.decision == 'eval')
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+        working-directory: scripts/opencode
+        run: |
+          set -euo pipefail
+          # Preflight rechecks run BEFORE the verdict record is stored
+          # and uploaded below: an explicit veto here (candidate digest
+          # drift, another tag on the target, a freed earlier slot, a
+          # superseding release, a removed/replaced destination, or
+          # any changed plan) fails the night with no verdict artifact
+          # for this attempt, so nothing is left that could later prove
+          # a minted tag carrying this tuple. publish-github rechecks
+          # again as its step 1 before reserving the tag; that residual
+          # race between this preflight and that inner recheck is the
+          # accepted window (see the header and README).
+          CANDIDATES="$(bun src/nightly_release.ts candidate-status --sha "${{ steps.gate.outputs.target-sha }}")"
+          # The re-read candidates must still carry the exact digests the
+          # evals ran; a digest mismatch fails before anything is promoted.
+          bun src/nightly_release.ts check-publication-binding \
+            --target-sha "${{ steps.gate.outputs.target-sha }}" \
+            --version "${{ steps.gate.outputs.version }}" \
+            --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" \
+            --worker-digest "${{ steps.gate.outputs.worker-digest }}" \
+            --candidate-reviewer-digest "$(printf '%s' "${CANDIDATES}" | jq -r '.reviewer.digest')" \
+            --candidate-worker-digest "$(printf '%s' "${CANDIDATES}" | jq -r '.worker.digest')"
+          # Step 1 (recheck): check-gate-target recomputes the local plan
+          # from the same starting slot the gate used and reruns the same
+          # remote allocation (status source identities, canonical Git
+          # ownership, Release state, both version manifests), requiring
+          # exactly the gate-bound version with the per-image admission
+          # state bound (exact-then-absent vetoes; absent-at-admission is
+          # accepted absent or exact). Drift vetoes without retargeting.
+          bun src/release.ts check-gate-target \
+            --target-sha "${{ steps.gate.outputs.target-sha }}" \
+            --version "${{ steps.gate.outputs.version }}" \
+            --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" \
+            --worker-digest "${{ steps.gate.outputs.worker-digest }}" \
+            --reviewer-image "${REVIEWER_IMAGE}" \
+            --worker-image "${WORKER_IMAGE}" \
+            --reviewer-admission "${{ steps.gate.outputs.reviewer-admission }}" \
+            --worker-admission "${{ steps.gate.outputs.worker-admission }}"
+
+      - name: Store the passing verdict record
+        id: verdict
+        if: steps.eval.outputs.outcome == 'pass' || (steps.override.outputs.skipped == 'true' && steps.gate.outputs.decision == 'eval')
+        env:
+          TARGET_SHA: ${{ steps.gate.outputs.target-sha }}
+          VERSION: ${{ steps.gate.outputs.version }}
+          REVIEWER_DIGEST: ${{ steps.gate.outputs.reviewer-digest }}
+          WORKER_DIGEST: ${{ steps.gate.outputs.worker-digest }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          OVERRIDE_SKIPPED: ${{ steps.override.outputs.skipped }}
+          OVERRIDE_ACTOR: ${{ github.actor }}
+          OVERRIDE_REASON: ${{ inputs.reason }}
+        working-directory: scripts/opencode
+        run: |
+          set -euo pipefail
+          # Before the tag exists: the verdict record (tuple + outcome +
+          # override actor/reason) is written inside this run attempt
+          # and uploaded by the next step. Publication below only runs
+          # when both steps succeeded, so a reservation without a stored
+          # verdict can never be created by this workflow. The file
+          # lives in RUNNER_TEMP proper, outside ARTIFACT_DIR: that
+          # directory is chmodded a+rwx and bind-mounted read-write
+          # into both untrusted eval containers as /nightly, so a
+          # candidate could pre-create verdict.json there (symlink or
+          # read-only file) and redirect or fail this trusted write;
+          # the record also has no place in the eval artifact upload.
+          VERDICT_FILE="${RUNNER_TEMP}/verdict.json"
+          EXTRA_ARGS=()
+          if [ "${OVERRIDE_SKIPPED}" = "true" ]; then
+            EXTRA_ARGS+=(--outcome override --override-actor "${OVERRIDE_ACTOR}" --override-reason "${OVERRIDE_REASON}")
+          else
+            EXTRA_ARGS+=(--outcome pass)
+          fi
+          bun src/nightly_release.ts verdict-record \
+            --version "${VERSION}" \
+            --target-sha "${TARGET_SHA}" \
+            --reviewer-digest "${REVIEWER_DIGEST}" \
+            --worker-digest "${WORKER_DIGEST}" \
+            --run-id "${RUN_ID}" \
+            --run-attempt "${RUN_ATTEMPT}" \
+            "${EXTRA_ARGS[@]}" \
+            --out "${VERDICT_FILE}"
+          echo "verdict-file=${VERDICT_FILE}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the verdict record for this run attempt
+        if: steps.eval.outputs.outcome == 'pass' || (steps.override.outputs.skipped == 'true' && steps.gate.outputs.decision == 'eval')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jumi-nightly-verdict-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.verdict.outputs.verdict-file }}
+          retention-days: 30
+          if-no-files-found: error
+
       - name: Publish the release and promote the tested digests
         if: steps.eval.outputs.outcome == 'pass' || (steps.override.outputs.skipped == 'true' && steps.gate.outputs.decision == 'eval')
         env:
@@ -535,40 +734,19 @@ jobs:
         working-directory: scripts/opencode
         run: |
           set -euo pipefail
-          CANDIDATES="$(bun src/nightly_release.ts candidate-status --sha "${{ steps.gate.outputs.target-sha }}")"
-          # The re-read candidates must still carry the exact digests the
-          # evals ran; a digest mismatch fails before anything is promoted.
-          bun src/nightly_release.ts check-publication-binding \
-            --target-sha "${{ steps.gate.outputs.target-sha }}" \
-            --version "${{ steps.gate.outputs.version }}" \
-            --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" \
-            --worker-digest "${{ steps.gate.outputs.worker-digest }}" \
-            --candidate-reviewer-digest "$(printf '%s' "${CANDIDATES}" | jq -r '.reviewer.digest')" \
-            --candidate-worker-digest "$(printf '%s' "${CANDIDATES}" | jq -r '.worker.digest')"
-          # Step 1 (recheck): check-gate-target recomputes the local plan
-          # from the same starting slot the gate used and reruns the same
-          # remote allocation (status source identities, canonical Git
-          # ownership, Release state, both version manifests), requiring
-          # exactly the gate-bound version with the per-image admission
-          # state bound (exact-then-absent vetoes; absent-at-admission is
-          # accepted absent or exact). Drift vetoes without retargeting.
-          # publish-github then runs steps 1-6 in order: recheck again,
-          # reserve the annotated tag with its tuple, create any missing
-          # GHCR version ref from the tested candidate (never overwriting
-          # other bytes), read both version refs back, create the Release
-          # with both digests in its notes and read it back independently,
-          # and only then move `latest` (highest released version only),
-          # verifying each move. A step-3 conflict exits non-zero here
-          # with the tag left reserved and no Release or `latest` move.
-          bun src/release.ts check-gate-target \
-            --target-sha "${{ steps.gate.outputs.target-sha }}" \
-            --version "${{ steps.gate.outputs.version }}" \
-            --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" \
-            --worker-digest "${{ steps.gate.outputs.worker-digest }}" \
-            --reviewer-image "${REVIEWER_IMAGE}" \
-            --worker-image "${WORKER_IMAGE}" \
-            --reviewer-admission "${{ steps.gate.outputs.reviewer-admission }}" \
-            --worker-admission "${{ steps.gate.outputs.worker-admission }}"
+          # The preflight step above already rechecked the bound tuple
+          # (candidate-status, check-publication-binding and
+          # check-gate-target) before the verdict record was stored, so
+          # an explicit veto there left no verdict artifact. This step
+          # runs only publish-github, which runs steps 1-6 in order:
+          # recheck again as step 1, reserve the annotated tag with its
+          # tuple, create any missing GHCR version ref from the tested
+          # candidate (never overwriting other bytes), read both
+          # version refs back, create the Release with both digests in
+          # its notes and read it back independently, and only then
+          # move `latest` (highest released version only), verifying
+          # each move. A step-3 conflict exits non-zero here with the
+          # tag left reserved and no Release or `latest` move.
           EXTRA_ARGS=()
           if [ "${OVERRIDE_SKIPPED}" = "true" ]; then
             EXTRA_ARGS+=(--override-actor "${OVERRIDE_ACTOR}" --override-reason "${OVERRIDE_REASON}" --override-allowlist "${OVERRIDE_ALLOWLIST:-}")
@@ -609,7 +787,10 @@ jobs:
             --body-file "${RUNNER_TEMP}/override-body.txt"
 
       - name: Close the rolling issue on a passing night
-        if: success() && steps.eval.outputs.outcome == 'pass'
+        # A night that resumed an override reservation commented on the
+        # issue above and must not close it in the same run, even when
+        # its own evals also pass; the next passing night closes it.
+        if: success() && steps.eval.outputs.outcome == 'pass' && steps.gate.outputs.resumed-override-versions == ''
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
