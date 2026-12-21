@@ -88,6 +88,21 @@ export async function loadPiVerifyForJob(opts: {
   }
 }
 
+/**
+ * Carries a policy refusal classified on a verify-repair resume out of
+ * `runVerifyToPush` (which rethrows resume errors) so the attempt returns it
+ * as its adapter result. The existing refusal log and policy hop path then
+ * apply unchanged instead of turning it into a generic resume failure.
+ */
+class PiVerifyResumePolicyError extends Error {
+  readonly adapterResult: PiAdapterResult;
+  constructor(adapterResult: PiAdapterResult) {
+    super("pi verify repair policy refusal");
+    this.name = "PiVerifyResumePolicyError";
+    this.adapterResult = adapterResult;
+  }
+}
+
 /** Result of one Pi worker session plus its pre-push verify. */
 export interface PiWorkerVerifyOutcome {
   adapterResult: PiAdapterResult;
@@ -238,62 +253,75 @@ export async function invokePiWorkerWithVerify(opts: {
     // first turn, preserving the existing single-turn accounting.
     let latestProvider: PiProviderOutcome = first.provider;
     let creditExhausted: PiCreditExhaustedObservation | undefined;
-    const verified = await runVerifyToPush({
-      workdir: opts.workdir,
-      verify: opts.activeVerify!,
-      timeoutMs: opts.verifyTimeoutMs,
-      attempts: opts.verifyAttempts,
-      log: opts.log,
-      env: piVerifyEnv,
-      ...(opts.verifyRunScript !== undefined
-        ? { runScript: opts.verifyRunScript }
-        : piVerifyRunScript
-          ? { runScript: piVerifyRunScript }
-          : {}),
-      resume: async (prompt) => {
-        if (opts.abortSignal?.aborted) throw new EngineFailedError("pi worker cancelled", false);
-        const resumed = await handle.promptTurn(prompt);
-        latestProvider = resumed.provider;
-        // Cancellation takes precedence over any credit classification below.
-        if (opts.abortSignal?.aborted || resumed.callerAborted)
-          throw new EngineFailedError("pi worker cancelled", false);
-        if (resumed.escapedPath)
-          throw new EngineFailedError(
-            `Incomplete worker: codemode file write escaped scratch: ${resumed.escapedPath}`,
-            false
-          );
-        if (resumed.timedOut) throw new EngineFailedError("pi worker resume timed out", false);
-        const classified = classifyPiProviderOutcome(resumed.provider, Date.now());
-        if ((classified as { kind: string }).kind === "quota") {
-          const creditReason = piCreditReasonOf(classified);
-          if (creditReason) {
-            creditExhausted = { reason: creditReason, route: opts.routeName };
-            // Typed credit exhaustion settles with the fixed reason only
-            // (jumi#1417): never copy the provider error text into the skip
-            // reason that later lands in the ledger, intent, logs, board, or
-            // a reclaim comment. Ordinary quota keeps its existing reason.
-            return { status: "skipped" as const, reason: PI_VERIFY_REPAIR_CREDIT_SKIP_REASON };
+    const runVerify = () =>
+      runVerifyToPush({
+        workdir: opts.workdir,
+        verify: opts.activeVerify!,
+        timeoutMs: opts.verifyTimeoutMs,
+        attempts: opts.verifyAttempts,
+        log: opts.log,
+        env: piVerifyEnv,
+        ...(opts.verifyRunScript !== undefined
+          ? { runScript: opts.verifyRunScript }
+          : piVerifyRunScript
+            ? { runScript: piVerifyRunScript }
+            : {}),
+        resume: async (prompt) => {
+          if (opts.abortSignal?.aborted) throw new EngineFailedError("pi worker cancelled", false);
+          const resumed = await handle.promptTurn(prompt);
+          latestProvider = resumed.provider;
+          // Cancellation takes precedence over any credit classification below.
+          if (opts.abortSignal?.aborted || resumed.callerAborted)
+            throw new EngineFailedError("pi worker cancelled", false);
+          if (resumed.escapedPath)
+            throw new EngineFailedError(
+              `Incomplete worker: codemode file write escaped scratch: ${resumed.escapedPath}`,
+              false
+            );
+          if (resumed.timedOut) throw new EngineFailedError("pi worker resume timed out", false);
+          const classified = classifyPiProviderOutcome(resumed.provider, Date.now());
+          if ((classified as { kind: string }).kind === "policy") {
+            throw new PiVerifyResumePolicyError(classified);
           }
-          const reason = (classified as { message?: string }).message ?? resumed.provider.errorMessage ?? "quota";
-          return { status: "skipped" as const, reason: String(reason).slice(0, 500) };
-        }
-        if ((classified as { kind: string }).kind === "cancelled")
-          throw new EngineFailedError("pi worker cancelled", false);
-        if (resumed.provider.stopReason === "error" || resumed.provider.stopReason === "aborted") {
-          throw new EngineFailedError(
-            `pi worker resume failed: ${resumed.provider.errorMessage ?? "provider error"}`,
-            false
-          );
-        }
-        if (ambient(handle.destinations).length > 0)
-          throw new EngineFailedError(
-            `Incomplete worker: ambient network destinations observed: ${[...new Set(handle.destinations)].join(", ")}`,
-            false
-          );
-        return undefined;
-      },
-      recommit: async () => undefined,
-    });
+          if ((classified as { kind: string }).kind === "quota") {
+            const creditReason = piCreditReasonOf(classified);
+            if (creditReason) {
+              creditExhausted = { reason: creditReason, route: opts.routeName };
+              // Typed credit exhaustion settles with the fixed reason only
+              // (jumi#1417): never copy the provider error text into the skip
+              // reason that later lands in the ledger, intent, logs, board, or
+              // a reclaim comment. Ordinary quota keeps its existing reason.
+              return { status: "skipped" as const, reason: PI_VERIFY_REPAIR_CREDIT_SKIP_REASON };
+            }
+            const reason = (classified as { message?: string }).message ?? resumed.provider.errorMessage ?? "quota";
+            return { status: "skipped" as const, reason: String(reason).slice(0, 500) };
+          }
+          if ((classified as { kind: string }).kind === "cancelled")
+            throw new EngineFailedError("pi worker cancelled", false);
+          if (resumed.provider.stopReason === "error" || resumed.provider.stopReason === "aborted") {
+            throw new EngineFailedError(
+              `pi worker resume failed: ${resumed.provider.errorMessage ?? "provider error"}`,
+              false
+            );
+          }
+          if (ambient(handle.destinations).length > 0)
+            throw new EngineFailedError(
+              `Incomplete worker: ambient network destinations observed: ${[...new Set(handle.destinations)].join(", ")}`,
+              false
+            );
+          return undefined;
+        },
+        recommit: async () => undefined,
+      });
+    let verified: Awaited<ReturnType<typeof runVerifyToPush>>;
+    try {
+      verified = await runVerify();
+    } catch (err) {
+      if (err instanceof PiVerifyResumePolicyError) {
+        return { adapterResult: err.adapterResult };
+      }
+      throw err;
+    }
     if (verified.quotaSkip) {
       // Quota skip settles as skipped with the existing reason and an `ok`
       // attempt: carry the quota turn's cumulative usage without

@@ -148,6 +148,7 @@ export function classifyRunnerOutcome(result: {
   quota?: string | null;
   hopped?: boolean;
   message?: string | null;
+  claudeRefusal?: unknown;
 }): RunnerExitOutcome {
   if (result.status === "timeout") return "timeout";
   if (result.infra === true) return "infra";
@@ -158,7 +159,7 @@ export function classifyRunnerOutcome(result: {
   if (result.auth === true && result.quota == null) return "auth";
   if (result.quota != null) return "quota";
   if (result.status === "ok") return "ok";
-  if (result.status === "exit" && isPolicyRefusalText(result.message ?? "")) return "policy";
+  if (result.status === "exit" && (result.claudeRefusal || isPolicyRefusalText(result.message ?? ""))) return "policy";
   if (result.status === "exit" && looksLikeProviderUnavailable(result.message ?? "")) return "provider_down";
   return "incomplete";
 }
@@ -166,11 +167,19 @@ export function classifyRunnerOutcome(result: {
 /** Per-runner outcome for a thrown spawn error (no `EngineResult` to classify). */
 export function classifyThrownRunnerOutcome(err: unknown): RunnerExitOutcome {
   if (err !== null && typeof err === "object") {
-    const failure = err as { quota?: unknown; auth?: unknown; infra?: unknown; message?: unknown };
+    const failure = err as {
+      quota?: unknown;
+      auth?: unknown;
+      infra?: unknown;
+      message?: unknown;
+      claudeRefusal?: unknown;
+    };
     if (failure.quota === "resetting" || failure.quota === "hard") return "quota";
     if (failure.auth === true) return "auth";
     if (failure.infra === true) return "infra";
-    if (typeof failure.message === "string" && isPolicyRefusalText(failure.message)) return "policy";
+    if (failure.claudeRefusal || (typeof failure.message === "string" && isPolicyRefusalText(failure.message))) {
+      return "policy";
+    }
     if (typeof failure.message === "string" && looksLikeProviderUnavailable(failure.message)) return "provider_down";
   }
   return "incomplete";

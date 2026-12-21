@@ -17,6 +17,7 @@ import {
   inspectClaudeUsageLimit,
   runClaude,
 } from "../src/claude.ts";
+import { CLAUDE_SWITCH_MODELS_OFF_SETTINGS_JSON } from "../src/claude_refusal.ts";
 import { setClaudeTracingPluginDirForTests } from "../src/claude_tracing.ts";
 import { renderRunMetrics, resetControlMetricsForTests } from "../src/control_metrics.ts";
 import { runRegisteredEngine } from "../src/engine_dispatch.ts";
@@ -89,6 +90,8 @@ describe("claudeArgv", () => {
       "-p",
       "--setting-sources",
       CLAUDE_SETTING_SOURCES,
+      "--settings",
+      CLAUDE_SWITCH_MODELS_OFF_SETTINGS_JSON,
       "--permission-mode",
       CLAUDE_PERMISSION_MODE,
       "--allowedTools",

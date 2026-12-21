@@ -89,6 +89,9 @@ describe("pi claude route", () => {
     expect(argv[effortAt + 1]).toBe(PI_CLAUDE_EFFORT);
     const modelAt = argv.indexOf("--model");
     expect(argv[modelAt + 1]).toBe(PI_CLAUDE_MODEL);
+    const settingsAt = argv.indexOf("--settings");
+    expect(settingsAt).toBeGreaterThan(-1);
+    expect(JSON.parse(argv[settingsAt + 1] ?? "{}")).toEqual({ switchModelsOnFlag: false });
     expect(() => buildPiClaudeArgv({ model: PI_CLAUDE_MODEL, effort: "medium" })).toThrow(/high/);
   });
 

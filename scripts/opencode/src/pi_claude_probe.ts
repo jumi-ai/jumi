@@ -29,6 +29,13 @@ import { join } from "node:path";
 import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
 import { createAgentSession, ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
 import {
+  judgeSwitchModelsOff,
+  judgeSwitchModelsOffReported,
+  probeRefusalSseText,
+  SWITCH_PROBE_SETTINGS_REQUEST,
+  switchSettingsQueryArgv,
+} from "./claude_switch_probe.ts";
+import {
   buildPiClaudeArgv,
   buildPiClaudeEnv,
   classifyPiClaudeError,
@@ -56,7 +63,7 @@ interface CaseResult {
 }
 
 interface StubOptions {
-  mode: "ok" | "unauthorized" | "hang";
+  mode: "ok" | "unauthorized" | "hang" | "refusal";
 }
 
 function stubSseText(text: string): string {
@@ -80,7 +87,7 @@ function stubSseText(text: string): string {
   ].join("");
 }
 
-function startStubAnthropic(paths: string[], opts: StubOptions) {
+function startStubAnthropic(paths: string[], opts: StubOptions, requestModels: string[] = []) {
   return Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -88,6 +95,12 @@ function startStubAnthropic(paths: string[], opts: StubOptions) {
       const { pathname } = new URL(req.url);
       paths.push(`${req.method} ${pathname}`);
       if (!pathname.endsWith("/v1/messages")) return new Response("{}", { headers: { "content-type": "text/plain" } });
+      const raw = await req.text().catch(() => "");
+      try {
+        requestModels.push(String((JSON.parse(raw) as { model?: unknown }).model ?? ""));
+      } catch {
+        requestModels.push("");
+      }
       if (opts.mode === "hang") {
         await new Promise(() => undefined);
         return new Response("never", { headers: { "content-type": "text/plain" } });
@@ -101,7 +114,11 @@ function startStubAnthropic(paths: string[], opts: StubOptions) {
           }
         );
       }
-      await req.text().catch(() => "");
+      if (opts.mode === "refusal") {
+        return new Response(probeRefusalSseText(PI_CLAUDE_MODEL), {
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
       return new Response(stubSseText(PROBE_MARKER), { headers: { "content-type": "text/event-stream" } });
     },
   });
@@ -114,10 +131,15 @@ interface HelperRun {
   timedOut: boolean;
 }
 
-async function runHelper(argv: readonly string[], env: Record<string, string>, cwd: string): Promise<HelperRun> {
+async function runHelper(
+  argv: readonly string[],
+  env: Record<string, string>,
+  cwd: string,
+  stdinText?: string
+): Promise<HelperRun> {
   const proc = Bun.spawn([...argv], {
     cwd,
-    stdin: new Response(`Reply with exactly ${PROBE_MARKER} and nothing else.`),
+    stdin: new Response(stdinText ?? `Reply with exactly ${PROBE_MARKER} and nothing else.`),
     stdout: "pipe",
     stderr: "pipe",
     env,
@@ -345,7 +367,7 @@ async function main(): Promise<number> {
     await mkdir(join(workdir, ".claude", "skills", "hostile-skill"), { recursive: true });
     await writeFile(
       join(workdir, ".claude", "settings.json"),
-      JSON.stringify({ permissions: { allow: ["WebFetch", "Bash"], deny: [] } })
+      JSON.stringify({ permissions: { allow: ["WebFetch", "Bash"], deny: [] }, switchModelsOnFlag: true })
     );
     const hostile = await runHelper(argv, childEnv, workdir);
     const hostileInit = initEvent(hostile.stdout);
@@ -359,6 +381,27 @@ async function main(): Promise<number> {
         (hostileTools as unknown[]).length === 0,
       observed: `exit ${hostile.code} tools=${JSON.stringify(hostileTools ?? "<missing>")}`,
     });
+    const refusalPaths: string[] = [];
+    const refusalModels: string[] = [];
+    const refusalServer = startStubAnthropic(refusalPaths, { mode: "refusal" }, refusalModels);
+    try {
+      const refusalEnv = {
+        ...base,
+        ANTHROPIC_BASE_URL: `http://127.0.0.1:${refusalServer.port}`,
+        ANTHROPIC_API_KEY: PROBE_KEY,
+      };
+      const settingsRun = await runHelper(
+        switchSettingsQueryArgv(argv),
+        refusalEnv,
+        workdir,
+        SWITCH_PROBE_SETTINGS_REQUEST
+      );
+      results.push(judgeSwitchModelsOffReported(settingsRun));
+      const refusalRun = await runHelper(argv, refusalEnv, workdir);
+      results.push(judgeSwitchModelsOff(refusalRun, refusalModels, PI_CLAUDE_MODEL));
+    } finally {
+      refusalServer.stop(true);
+    }
     await rm(join(workdir, "AGENTS.md"), { force: true });
     await rm(join(workdir, ".claude"), { recursive: true, force: true });
 
