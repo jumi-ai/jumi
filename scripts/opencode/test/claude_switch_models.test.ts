@@ -115,6 +115,27 @@ fi
 `;
 }
 
+function scheduledScript(logPath: string, branches: readonly string[]): string {
+  const first = branches[0] ?? "exit 1";
+  const last = branches.at(-1) ?? first;
+  const middle = branches
+    .slice(1, -1)
+    .map((body, index) => `elif [ "$count" = "${index + 2}" ]; then\n${body}`)
+    .join("\n");
+  return `#!/bin/sh
+log='${logPath}'
+count=0
+if [ -f "$log" ]; then count=$(wc -l < "$log" | tr -d ' '); fi
+count=$((count + 1))
+printf '%s\\n' "$*" >> "$log"
+if [ "$count" = "1" ]; then
+${first}
+${middle ? `${middle}\n` : ""}else
+${last}
+fi
+`;
+}
+
 function successReviewBranch(models: readonly string[], writeFile = true): string {
   return `${writeFile ? `${writeReviewArtifact()}\n` : ""}${reviewResultEvent(models)}\nexit 0`;
 }
@@ -142,6 +163,22 @@ async function withCountedClaude(
         home,
         workdir,
         logPath,
+        calls: async () => (await readFile(logPath, "utf8").catch(() => "")).trim().split("\n").filter(Boolean),
+      });
+    });
+  });
+}
+
+async function withScheduledClaude(
+  branches: readonly string[],
+  run: (ctx: { home: string; workdir: string; calls: () => Promise<string[]> }) => Promise<void>
+): Promise<void> {
+  await withTempDirs(["jumi-claude-switch-log-"], async (logDir) => {
+    const logPath = join(logDir!, "calls.log");
+    await withFakeBins({ claude: scheduledScript(logPath, branches) }, async ({ home, workdir }) => {
+      await run({
+        home,
+        workdir,
         calls: async () => (await readFile(logPath, "utf8").catch(() => "")).trim().split("\n").filter(Boolean),
       });
     });
@@ -714,6 +751,122 @@ describe("switchModelsOnFlag probe judge", () => {
   });
 });
 
+async function runPiWorkerVerifyRefusal(opts: {
+  branches: readonly string[];
+  routes: readonly string[];
+  verifyStatuses?: readonly ("failed" | "ok")[];
+}) {
+  let outcome!: {
+    result?: Awaited<ReturnType<typeof runPiWorkerJob>>;
+    error?: unknown;
+    logs: string[];
+    saved: Array<{ kind: string; error?: string; piAttempt?: { usage?: { inputTokens?: number } } }>;
+    calls: string[];
+    verifyCalls: string[];
+    pullRequests: number;
+  };
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: undefined, CLAUDE_CODE_OAUTH_TOKEN: "dummy-token" }, async () => {
+    await withTempDirs(
+      ["jumi-claude-verify-bare-", "jumi-claude-verify-seed-", "jumi-claude-verify-work-"],
+      async (bare, seed, workroot) => {
+        git(process.cwd(), ["init", "-q", seed!]);
+        git(seed!, ["config", "user.email", "test@example.com"]);
+        git(seed!, ["config", "user.name", "test"]);
+        await Bun.write(join(seed!, "app.txt"), "broken\n");
+        git(seed!, ["add", "-A"]);
+        git(seed!, ["commit", "-qm", "seed"]);
+        git(seed!, ["branch", "-M", "main"]);
+        git(process.cwd(), ["clone", "-q", "--bare", seed!, bare!]);
+        await withScheduledClaude(opts.branches, async ({ home, calls }) => {
+          const logs: string[] = [];
+          const saved: Array<{
+            kind: string;
+            error?: string;
+            piAttempt?: { usage?: { inputTokens?: number } };
+          }> = [];
+          const verifyCalls: string[] = [];
+          const api = makeIssueApi({
+            getRepo: async () => ({
+              name: "r",
+              full_name: "o/r",
+              html_url: "https://example/o/r",
+              clone_url: "https://example/o/r.git",
+              default_branch: "main",
+              owner: { login: "o" },
+              private: false,
+            }),
+            getRepoFile: async (_owner: string, repo: string) => {
+              if (repo === "jumi-config" || repo === ".jumi") return { found: true as const, content: "{}\n" };
+              return { found: true as const, content: "verify:\n  run: sh check.sh\n" };
+            },
+            ...emptyCiMethods(),
+          });
+          let result: Awaited<ReturnType<typeof runPiWorkerJob>> | undefined;
+          let error: unknown;
+          try {
+            result = await runPiWorkerJob({
+              kind: "implement",
+              owner: "o",
+              repo: "r",
+              issueNumber: 12,
+              title: "Fix the thing",
+              body: "Please implement this.",
+              defaultBranch: "main",
+              config: {
+                workdir: workroot!,
+                home,
+                giteaUrl: "https://example",
+                giteaToken: "test-token",
+                botUsername: "jumi",
+              },
+              api,
+              logger: (line: string) => logs.push(line),
+              deployment: piDeployment(opts.routes),
+              save: async (row) => {
+                saved.push(row as { kind: string; error?: string; piAttempt?: { usage?: { inputTokens?: number } } });
+              },
+              seams: {
+                sandboxAvailable: true,
+                verifyRunScript: async () => {
+                  const index = verifyCalls.length;
+                  const status = opts.verifyStatuses?.[index] ?? "ok";
+                  verifyCalls.push(status);
+                  return status === "failed"
+                    ? { status: "failed" as const, exitCode: 1, output: "still broken", durationMs: 1 }
+                    : { status: "ok" as const, exitCode: 0, output: "ok", durationMs: 1 };
+                },
+                prepareCheckout: async (workdir) => {
+                  git(process.cwd(), ["clone", "-q", bare!, workdir]);
+                  const branch = "jumi/issue-12-fix-the-thing";
+                  git(workdir, ["checkout", "-qb", branch, "origin/main"]);
+                  await Bun.write(join(workdir, "app.txt"), "fixed\n");
+                  return {
+                    branch,
+                    env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                    cleanup: async () => undefined,
+                  };
+                },
+              } as PiJobSeams,
+            });
+          } catch (err) {
+            error = err;
+          }
+          outcome = {
+            result,
+            error,
+            logs,
+            saved,
+            calls: await calls(),
+            verifyCalls,
+            pullRequests: api.callsTo("createPullRequest").length,
+          };
+        });
+      }
+    );
+  });
+  return outcome;
+}
+
 describe("Pi Claude route safety-flag refusal", () => {
   test.each([1, 0])(
     "structured refusal (exit %i) hops through the policy path when a route remains",
@@ -790,4 +943,57 @@ describe("Pi Claude route safety-flag refusal", () => {
     expect(saved).toBeDefined();
     expect((saved?.piAttempt?.usage?.inputTokens ?? 0) > 10).toBe(true);
   });
+
+  test.each([1, 0])(
+    "verify repair resume structured refusal (exit %i) hops through the policy path",
+    async (exitCode) => {
+      const outcome = await runPiWorkerVerifyRefusal({
+        branches: [
+          successReviewBranch([PI_CLAUDE_MODEL], false),
+          refusalBranch(exitCode),
+          successReviewBranch([PI_CLAUDE_MODEL], false),
+        ],
+        routes: ["route-a", "route-b"],
+        verifyStatuses: ["failed", "ok"],
+      });
+      expect(outcome.error).toBeUndefined();
+      expect(outcome.verifyCalls).toEqual(["failed", "ok"]);
+      expect(outcome.calls).toHaveLength(3);
+      expect(outcome.calls[0]).toContain("claude-opus-5-5");
+      const text = outcome.logs.join("\n");
+      expect(text).toContain("claude refusal:");
+      expect(text).toContain("runner=route-a");
+      expect(text).toContain("requested_model=claude-opus-5-5");
+      expect(text).toContain("category=cyber");
+      expect(outcome.pullRequests).toBe(1);
+      expect(outcome.saved.some((row) => row.kind === "markdown")).toBe(true);
+    }
+  );
+
+  test.each([1, 0])(
+    "verify repair resume structured refusal (exit %i) with no route left fails as policy",
+    async (exitCode) => {
+      const outcome = await runPiWorkerVerifyRefusal({
+        branches: [successReviewBranch([PI_CLAUDE_MODEL], false), refusalBranch(exitCode)],
+        routes: ["route-a"],
+        verifyStatuses: ["failed"],
+      });
+      expect(outcome.error).toBeDefined();
+      expect(String((outcome.error as Error).message)).toMatch(/safety classifier refused the request/i);
+      expect(outcome.verifyCalls).toEqual(["failed"]);
+      expect(outcome.calls).toHaveLength(2);
+      const text = outcome.logs.join("\n");
+      expect(text).toContain("claude refusal:");
+      expect(text).toContain("runner=route-a");
+      expect(text).toContain("category=cyber");
+      expect(outcome.pullRequests).toBe(0);
+      expect(outcome.saved).toContainEqual(
+        expect.objectContaining({
+          kind: "error",
+          error: expect.stringMatching(/safety classifier refused the request/i),
+        })
+      );
+      expect(outcome.saved.some((row) => row.kind === "markdown")).toBe(false);
+    }
+  );
 });
