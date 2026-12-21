@@ -989,6 +989,12 @@ describe("nightly releasable target", () => {
     expect(yaml.indexOf("write_summary() {")).toBeLessThan(yaml.indexOf("reconcile-releases"));
     expect(yaml).toContain('gout "decision=hold"');
     expect(yaml).toContain("partial-release: $(printf");
+    expect(yaml).toContain(
+      'gout "reviewer-digest=$(printf \'%s\' "${RECONCILE_JSON}" | jq -r \'.heldReviewerDigest // ""\')"'
+    );
+    expect(yaml).toContain(
+      'gout "worker-digest=$(printf \'%s\' "${RECONCILE_JSON}" | jq -r \'.heldWorkerDigest // ""\')"'
+    );
     expect(yaml).toContain("steps.gate.outputs.partial-report");
     expect(yaml).toContain("printf 'partial-release: %s\\n'");
     // A resumed override is commented on (never closed that night): the

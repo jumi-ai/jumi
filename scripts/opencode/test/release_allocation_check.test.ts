@@ -1898,6 +1898,8 @@ describe("publication order 1-6 and half-finished holds over HTTP fakes", () => 
           kind: string;
           heldVersion: string;
           heldSha: string;
+          heldReviewerDigest: string;
+          heldWorkerDigest: string;
           detail: string;
         };
         // No verdict artifact exists for run 7/2: held unproven (never
@@ -1905,6 +1907,10 @@ describe("publication order 1-6 and half-finished holds over HTTP fakes", () => 
         expect(outcome.kind).toBe("hold");
         expect(outcome.heldVersion).toBe("v1.0.1");
         expect(outcome.heldSha).toBe(target);
+        // The held tuple's exact tested digests ride the structured
+        // outcome fields; the hold still writes nothing and publishes nothing.
+        expect(outcome.heldReviewerDigest).toBe(reviewerDigest);
+        expect(outcome.heldWorkerDigest).toBe(workerDigest);
         expect(outcome.detail).toContain("run=7 attempt=2");
         expect(outcome.detail).toContain("3 create GHCR version ref");
         expect(outcome.detail).toContain("5 create GitHub Release");
@@ -1931,9 +1937,17 @@ describe("publication order 1-6 and half-finished holds over HTTP fakes", () => 
           base,
         });
         expect(partial.code).toBe(0);
-        const outcome = JSON.parse(partial.stdout) as { kind: string; heldVersion: string; detail: string };
+        const outcome = JSON.parse(partial.stdout) as {
+          kind: string;
+          heldVersion: string;
+          heldReviewerDigest: string;
+          heldWorkerDigest: string;
+          detail: string;
+        };
         expect(outcome.kind).toBe("hold");
         expect(outcome.heldVersion).toBe("v1.0.2");
+        expect(outcome.heldReviewerDigest).toBe("");
+        expect(outcome.heldWorkerDigest).toBe("");
         expect(outcome.detail).toContain("tuple none");
         expect(outcome.detail).toContain("5 create GitHub Release");
         expect(writes(state)).toEqual([]);
@@ -2053,6 +2067,50 @@ describe("publication order 1-6 and half-finished holds over HTTP fakes", () => 
         expect(state.calls.some((c) => c.method === "PUT" && c.url.includes("/manifests/latest"))).toBe(false);
         expect(state.manifests.get(`${repoOf(reviewerImage)}@latest`)).toBeUndefined();
         expect(state.manifests.get(`${repoOf(reviewerImage)}@v1.0.1`)?.body).toBe(reviewerBody);
+      }
+    );
+  });
+
+  test("a hold whose tag tuple carries an invalid digest reports neither structured field and writes nothing", async () => {
+    await withServerRepo(
+      (state) => {
+        seedSources(state);
+        state.releases.set("v1.0.0", { tag_name: "v1.0.0", draft: false });
+        state.refs.set("v1.0.2", { sha: "tagobj-bad", type: "tag" });
+      },
+      async ({ state, base, dir, target }) => {
+        state.tagObjects.set("tagobj-bad", target);
+        state.tagMessages.set(
+          "tagobj-bad",
+          `v1.0.2\n\njumi-release-tuple: ${JSON.stringify({
+            version: "v1.0.2",
+            sha: target,
+            reviewerDigest: "<reviewer>@evil",
+            workerDigest: workerDigest,
+            runId: "42",
+            attempt: "1",
+          })}\n`
+        );
+        state.calls.length = 0;
+        const partial = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+          cwd: dir,
+          base,
+        });
+        expect(partial.code).toBe(0);
+        const outcome = JSON.parse(partial.stdout) as {
+          kind: string;
+          heldVersion: string;
+          heldReviewerDigest: string;
+          heldWorkerDigest: string;
+          detail: string;
+        };
+        expect(outcome.kind).toBe("hold");
+        expect(outcome.heldVersion).toBe("v1.0.2");
+        expect(outcome.heldReviewerDigest).toBe("");
+        expect(outcome.heldWorkerDigest).toBe("");
+        expect(outcome.detail).not.toContain("<reviewer>");
+        expect(outcome.detail).not.toContain("@evil");
+        expect(writes(state)).toEqual([]);
       }
     );
   });

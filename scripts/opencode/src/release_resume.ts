@@ -31,6 +31,7 @@ import {
 } from "./nightly_verdict.ts";
 import { candidateDetail, enumerateRemoteReleaseCandidates, type ReleaseEnumeration } from "./partial_release.ts";
 import type { AllocationSide } from "./release_allocation_check.ts";
+import { PROMOTE_DIGEST_RE } from "./release_publication.ts";
 import type { ReleaseTagTuple } from "./release_receipt.ts";
 import { safeDetailFromError } from "./safe_detail.ts";
 import { compareVersions } from "./semver.ts";
@@ -45,7 +46,16 @@ interface ResumedRelease {
 
 export type ReconcileOutcome =
   | { kind: "clear"; resumed: ResumedRelease[]; detail: string }
-  | { kind: "hold"; resumed: ResumedRelease[]; heldVersion: string; heldSha: string; detail: string }
+  | {
+      kind: "hold";
+      resumed: ResumedRelease[];
+      heldVersion: string;
+      heldSha: string;
+      /** Tested digests from the held candidate's tuple; empty when absent or not a valid sha256 digest. */
+      heldReviewerDigest: string;
+      heldWorkerDigest: string;
+      detail: string;
+    }
   | { kind: "unknown"; resumed: ResumedRelease[]; detail: string };
 
 type FinishOutcome = { kind: "finished" } | { kind: "conflict"; detail: string } | { kind: "failed"; detail: string };
@@ -68,6 +78,12 @@ export interface ReconcileDeps {
 
 function flat(text: string): string {
   return text.replace(/[\r\n]+/g, " ").trim();
+}
+
+/** A held candidate's digest is echoed only in the exact tested digest shape, else empty. */
+function heldDigest(value: string | undefined): string {
+  const trimmed = value?.trim() ?? "";
+  return PROMOTE_DIGEST_RE.test(trimmed) ? trimmed : "";
 }
 
 /**
@@ -163,11 +179,13 @@ export async function reconcileReleases(deps: ReconcileDeps): Promise<ReconcileO
     return { kind: "unknown", resumed: [], detail: sanitizedDetail(enumeration.detail) };
   }
   const resumed: ResumedRelease[] = [];
-  const hold = (version: string, sha: string, detail: string): ReconcileOutcome => ({
+  const hold = (version: string, sha: string, detail: string, tuple: ReleaseTagTuple | null): ReconcileOutcome => ({
     kind: "hold",
     resumed,
     heldVersion: version,
     heldSha: sha,
+    heldReviewerDigest: heldDigest(tuple?.reviewerDigest),
+    heldWorkerDigest: heldDigest(tuple?.workerDigest),
     // Final backstop: every component was sanitized at its compose
     // site below, and the composed detail passes the same collapse.
     detail: sanitizedDetail(detail),
@@ -180,11 +198,17 @@ export async function reconcileReleases(deps: ReconcileDeps): Promise<ReconcileO
       return hold(
         candidate.version,
         candidate.sha,
-        `${base}; unproven: the tag carries no release tuple, so no verdict can be matched to it`
+        `${base}; unproven: the tag carries no release tuple, so no verdict can be matched to it`,
+        null
       );
     }
     if (tuple.version !== candidate.version || tuple.sha.trim().toLowerCase() !== candidate.sha.trim().toLowerCase()) {
-      return hold(candidate.version, candidate.sha, `${base}; unproven: the tuple does not match the tag it rides on`);
+      return hold(
+        candidate.version,
+        candidate.sha,
+        `${base}; unproven: the tuple does not match the tag it rides on`,
+        tuple
+      );
     }
     // Numeric run/attempt gate before any provenance read keyed on
     // them: the raw tuple values are caller-supplied tag text and
@@ -193,7 +217,8 @@ export async function reconcileReleases(deps: ReconcileDeps): Promise<ReconcileO
       return hold(
         candidate.version,
         candidate.sha,
-        `${base}; unproven: tag tuple run/attempt is not a workflow run id + attempt`
+        `${base}; unproven: tag tuple run/attempt is not a workflow run id + attempt`,
+        tuple
       );
     }
     const branch = await deps.defaultBranch();
@@ -201,26 +226,33 @@ export async function reconcileReleases(deps: ReconcileDeps): Promise<ReconcileO
       return hold(
         candidate.version,
         candidate.sha,
-        `${base}; provenance unreadable: ${sanitizedDetail(branch.detail)}`
+        `${base}; provenance unreadable: ${sanitizedDetail(branch.detail)}`,
+        tuple
       );
     }
     const run = await deps.runAttempt(tuple);
     if (run.kind === "unknown") {
-      return hold(candidate.version, candidate.sha, `${base}; provenance unreadable: ${sanitizedDetail(run.detail)}`);
+      return hold(
+        candidate.version,
+        candidate.sha,
+        `${base}; provenance unreadable: ${sanitizedDetail(run.detail)}`,
+        tuple
+      );
     }
     const runFailure = runProvenanceFailure(tuple, run.run, {
       repoFullName: deps.repoFullName,
       defaultBranch: branch.branch,
     });
     if (runFailure) {
-      return hold(candidate.version, candidate.sha, `${base}; unproven: ${sanitizedDetail(runFailure)}`);
+      return hold(candidate.version, candidate.sha, `${base}; unproven: ${sanitizedDetail(runFailure)}`, tuple);
     }
     const verdict = await deps.verdict(tuple);
     if (verdict.kind === "unknown") {
       return hold(
         candidate.version,
         candidate.sha,
-        `${base}; provenance unreadable: ${sanitizedDetail(verdict.detail)}`
+        `${base}; provenance unreadable: ${sanitizedDetail(verdict.detail)}`,
+        tuple
       );
     }
     const verdictFailure = verdictProvenanceFailure(tuple, verdict.kind === "ok" ? verdict.record : null, {
@@ -228,14 +260,20 @@ export async function reconcileReleases(deps: ReconcileDeps): Promise<ReconcileO
     });
     if (verdictFailure) {
       const extra = verdict.kind === "missing" ? ` (${sanitizedDetail(verdict.detail)})` : "";
-      return hold(candidate.version, candidate.sha, `${base}; unproven: ${sanitizedDetail(verdictFailure)}${extra}`);
+      return hold(
+        candidate.version,
+        candidate.sha,
+        `${base}; unproven: ${sanitizedDetail(verdictFailure)}${extra}`,
+        tuple
+      );
     }
     const finished = await deps.finish(tuple);
     if (finished.kind !== "finished") {
       return hold(
         candidate.version,
         candidate.sha,
-        `${base}; finish stopped (${finished.kind}): ${sanitizedDetail(finished.detail)}`
+        `${base}; finish stopped (${finished.kind}): ${sanitizedDetail(finished.detail)}`,
+        tuple
       );
     }
     resumed.push(resumedEntry(tuple));
@@ -256,7 +294,8 @@ export async function reconcileReleases(deps: ReconcileDeps): Promise<ReconcileO
         return hold(
           highest.version,
           highest.sha,
-          `stale latest for highest published release ${highest.version}: ${sanitizedDetail(repair.detail)}`
+          `stale latest for highest published release ${highest.version}: ${sanitizedDetail(repair.detail)}`,
+          highest.tuple
         );
       }
       if (repair.movedSides.length > 0) {
