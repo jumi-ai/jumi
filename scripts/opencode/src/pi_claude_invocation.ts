@@ -12,6 +12,7 @@
  * copied and nothing refreshes or mints a credential.
  */
 
+import { CLAUDE_SWITCH_MODELS_OFF_SETTINGS_JSON } from "./claude_refusal.ts";
 import {
   PI_CLAUDE_COMMAND,
   PI_CLAUDE_EFFORT,
@@ -55,6 +56,10 @@ export function buildPiClaudeArgv(opts: { model?: string; effort?: string } = {}
     "-p",
     "--model",
     model,
+    // Command-line settings outrank checkout/user files: a safety-flagged
+    // request must end as an error, never switch to an older Claude model.
+    "--settings",
+    CLAUDE_SWITCH_MODELS_OFF_SETTINGS_JSON,
     "--no-session-persistence",
     "--permission-mode",
     "dontAsk",

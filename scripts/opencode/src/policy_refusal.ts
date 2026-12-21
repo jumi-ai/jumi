@@ -37,6 +37,7 @@ export function isPolicyRefusalResult(result: EngineResult): boolean {
   if (result.auth === true) return false;
   if (result.exitCode === 143) return false;
   if (result.quota != null) return false;
+  if (result.claudeRefusal) return true;
   return isPolicyRefusalText(result.message ?? "");
 }
 
@@ -46,6 +47,7 @@ export function isPolicyRefusalError(err: unknown): boolean {
   if (err.infra) return false;
   if (err.auth) return false;
   if (err.quota != null) return false;
+  if (err.claudeRefusal) return true;
   return isPolicyRefusalText(err.message ?? "");
 }
 

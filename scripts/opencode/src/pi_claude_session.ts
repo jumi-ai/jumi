@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { claudeRefusalMessage } from "./claude_refusal.ts";
 import {
   PI_CLAUDE_EFFORT,
   PI_CLAUDE_ENDPOINT,
@@ -26,6 +27,7 @@ import {
   resolvePiClaudeToken,
 } from "./pi_claude_invocation.ts";
 import { assertPiClaudeRequest, withPiClaudeTransport } from "./pi_claude_routing.ts";
+import { type PiClaudeStreamUsage, parsePiClaudeHelperStream } from "./pi_claude_stream.ts";
 
 export interface PiClaudeSessionDeps {
   modelRuntime: unknown;
@@ -38,35 +40,17 @@ export interface PiClaudeSessionDeps {
   homeDir: string;
 }
 
-function claudeTextFromStreamJson(stdout: string): string {
-  const texts: string[] = [];
-  for (const line of stdout.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("{")) continue;
-    try {
-      const event = JSON.parse(trimmed) as Record<string, unknown>;
-      const type = event["type"];
-      if (type === "assistant") {
-        const message = event["message"] as Record<string, unknown> | undefined;
-        const content = message?.["content"];
-        if (Array.isArray(content)) {
-          for (const block of content) {
-            if (block && typeof block === "object" && (block as Record<string, unknown>)["type"] === "text") {
-              const text = (block as Record<string, unknown>)["text"];
-              if (typeof text === "string" && text) texts.push(text);
-            }
-          }
-        }
-      } else if (type === "result") {
-        const result = event["result"];
-        if (typeof result === "string" && result.trim()) texts.push(result);
-      }
-    } catch {
-      // Not stream-json; ignore.
-    }
-  }
-  const joined = texts.join("\n").trim();
-  return joined || "done";
+function messageUsage(usage: PiClaudeStreamUsage | undefined): Record<string, number> {
+  if (!usage) return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 };
+  const total = usage.inputTokens + usage.outputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+  return {
+    input: usage.inputTokens,
+    output: usage.outputTokens,
+    cacheRead: usage.cacheReadTokens ?? 0,
+    cacheWrite: usage.cacheWriteTokens ?? 0,
+    ...(usage.reasoningTokens !== undefined ? { reasoning: usage.reasoningTokens } : {}),
+    totalTokens: total,
+  };
 }
 
 /**
@@ -103,18 +87,76 @@ export async function createPiClaudeSessionDeps(opts: {
   const helperEnvBase = buildPiClaudeEnv(homeDir, env, {
     ...(opts.anthropicBaseUrl ? { anthropicBaseUrl: opts.anthropicBaseUrl } : {}),
   });
-  const api = {
-    streamSimple: (
-      model: never,
-      context: { messages: Array<{ role: string; content?: unknown }> },
-      streamOptions?: Record<string, unknown>
-    ) => {
-      const stream = createAssistantMessageEventStream();
-      queueMicrotask(async () => {
-        try {
-          assertPiClaudeRequest(model, streamOptions);
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
+  const streamSimple = (
+    model: never,
+    context: { messages: Array<{ role: string; content?: unknown }> },
+    streamOptions?: Record<string, unknown>
+  ) => {
+    const stream = createAssistantMessageEventStream();
+    queueMicrotask(async () => {
+      try {
+        assertPiClaudeRequest(model, streamOptions);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        stream.push({
+          type: "error",
+          reason: "error",
+          error: { role: "assistant", content: [], stopReason: "error", errorMessage: message },
+        } as never);
+        stream.end(message as never);
+        return;
+      }
+      const prompt = context.messages
+        .map((message) => {
+          const content = message.content;
+          if (typeof content === "string") return `${message.role}: ${content}`;
+          try {
+            return `${message.role}: ${JSON.stringify(content) ?? ""}`;
+          } catch {
+            return `${message.role}: [unserializable]`;
+          }
+        })
+        .join("\n\n");
+      const argv = buildPiClaudeArgv({ model: PI_CLAUDE_MODEL, effort: PI_CLAUDE_EFFORT });
+      let proc:
+        | { stdout: ReadableStream; stderr: ReadableStream; exited: Promise<number>; kill: () => void }
+        | undefined;
+      try {
+        proc = Bun.spawn([...argv], {
+          stdin: new Response(prompt),
+          stdout: "pipe",
+          stderr: "pipe",
+          env: helperEnvBase,
+        }) as unknown as {
+          stdout: ReadableStream;
+          stderr: ReadableStream;
+          exited: Promise<number>;
+          kill: () => void;
+        };
+        const [stdoutRaw, stderrRaw] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+        ]);
+        const code = await proc.exited;
+        const parsed = parsePiClaudeHelperStream(stdoutRaw, PI_CLAUDE_MODEL);
+        if (parsed.refusal) {
+          const message = redactPiClaudeText(claudeRefusalMessage(parsed.refusal), token);
+          stream.push({
+            type: "error",
+            reason: "error",
+            error: {
+              role: "assistant",
+              content: [],
+              stopReason: "error",
+              errorMessage: message,
+              claudeRefusal: parsed.refusal,
+            },
+          } as never);
+          stream.end(message as never);
+          return;
+        }
+        if (code === 0 && parsed.errorResult) {
+          const message = "claude helper reported an error result";
           stream.push({
             type: "error",
             reason: "error",
@@ -123,100 +165,71 @@ export async function createPiClaudeSessionDeps(opts: {
           stream.end(message as never);
           return;
         }
-        const prompt = context.messages
-          .map((message) => {
-            const content = message.content;
-            if (typeof content === "string") return `${message.role}: ${content}`;
-            try {
-              return `${message.role}: ${JSON.stringify(content) ?? ""}`;
-            } catch {
-              return `${message.role}: [unserializable]`;
-            }
-          })
-          .join("\n\n");
-        const argv = buildPiClaudeArgv({ model: PI_CLAUDE_MODEL, effort: PI_CLAUDE_EFFORT });
-        let proc:
-          | { stdout: ReadableStream; stderr: ReadableStream; exited: Promise<number>; kill: () => void }
-          | undefined;
-        try {
-          proc = Bun.spawn([...argv], {
-            stdin: new Response(prompt),
-            stdout: "pipe",
-            stderr: "pipe",
-            env: helperEnvBase,
-          }) as unknown as {
-            stdout: ReadableStream;
-            stderr: ReadableStream;
-            exited: Promise<number>;
-            kill: () => void;
-          };
-          const [stdoutRaw, stderrRaw] = await Promise.all([
-            new Response(proc.stdout).text(),
-            new Response(proc.stderr).text(),
-          ]);
-          const code = await proc.exited;
-          const stdout = redactPiClaudeText(stdoutRaw, token);
-          const stderr = redactPiClaudeText(stderrRaw, token);
-          if (code !== 0) {
-            const combined = `${stdout}\n${stderr}`.trim() || `helper exited ${code}`;
-            const kind = classifyPiClaudeError(`${stdoutRaw}\n${stderrRaw}`);
-            const suffix =
-              kind === "quota"
-                ? " (quota: holds claude-subscription-pool and hops)"
-                : kind === "auth-expired"
-                  ? " (auth failure: terminal for the route and hops)"
-                  : kind === "cancelled"
-                    ? " (cancelled)"
-                    : " (provider failure)";
-            const message = `${redactPiClaudeText(combined.slice(-2000), token)}${suffix}`;
-            stream.push({
-              type: "error",
-              reason: "error",
-              error: { role: "assistant", content: [], stopReason: "error", errorMessage: message },
-            } as never);
-            stream.end(message as never);
-            return;
-          }
-          const text = redactPiClaudeText(claudeTextFromStreamJson(stdout), token);
-          const msg = {
-            role: "assistant",
-            content: [{ type: "text", text }],
-            api: (model as { api: string }).api,
-            provider: (model as { provider: string }).provider,
-            model: (model as { id: string }).id,
-            usage: {
-              input: 1,
-              output: 1,
-              cacheRead: 0,
-              cacheWrite: 0,
-              totalTokens: 2,
-              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-            },
-            stopReason: "stop",
-            timestamp: Date.now(),
-          };
-          stream.push({ type: "start", partial: msg } as never);
-          stream.push({ type: "done", reason: "stop", message: msg } as never);
-          stream.end(msg as never);
-        } catch (err) {
-          const raw = err instanceof Error ? err.message : String(err);
-          const message = redactPiClaudeText(raw, token);
+        const stdout = redactPiClaudeText(stdoutRaw, token);
+        const stderr = redactPiClaudeText(stderrRaw, token);
+        if (code !== 0) {
+          const combined = `${stdout}\n${stderr}`.trim() || `helper exited ${code}`;
+          const kind = classifyPiClaudeError(`${stdoutRaw}\n${stderrRaw}`);
+          const suffix =
+            kind === "quota"
+              ? " (quota: holds claude-subscription-pool and hops)"
+              : kind === "auth-expired"
+                ? " (auth failure: terminal for the route and hops)"
+                : kind === "cancelled"
+                  ? " (cancelled)"
+                  : " (provider failure)";
+          const message = `${redactPiClaudeText(combined.slice(-2000), token)}${suffix}`;
           stream.push({
             type: "error",
             reason: "error",
             error: { role: "assistant", content: [], stopReason: "error", errorMessage: message },
           } as never);
           stream.end(message as never);
-        } finally {
-          try {
-            proc?.kill();
-          } catch {
-            // Best effort; the helper already exited.
-          }
+          return;
         }
-      });
-      return stream;
-    },
+        const text = redactPiClaudeText(parsed.text, token);
+        const msg = {
+          role: "assistant",
+          content: [{ type: "text", text }],
+          api: (model as { api: string }).api,
+          provider: (model as { provider: string }).provider,
+          model: (model as { id: string }).id,
+          usage: {
+            ...messageUsage(parsed.usage),
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+        stream.push({ type: "start", partial: msg } as never);
+        stream.push({ type: "done", reason: "stop", message: msg } as never);
+        stream.end(msg as never);
+      } catch (err) {
+        const raw = err instanceof Error ? err.message : String(err);
+        const message = redactPiClaudeText(raw, token);
+        stream.push({
+          type: "error",
+          reason: "error",
+          error: { role: "assistant", content: [], stopReason: "error", errorMessage: message },
+        } as never);
+        stream.end(message as never);
+      } finally {
+        try {
+          proc?.kill();
+        } catch {
+          // Best effort; the helper already exited.
+        }
+      }
+    });
+    return stream;
+  };
+  const api = {
+    streamSimple,
+    stream: (
+      model: never,
+      context: { messages: Array<{ role: string; content?: unknown }> },
+      options?: Record<string, unknown>
+    ) => streamSimple(model, context, options),
   };
   const wrapped = withPiClaudeTransport(api);
   const provider = createProvider({

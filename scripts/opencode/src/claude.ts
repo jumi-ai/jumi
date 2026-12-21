@@ -22,6 +22,12 @@ import {
   RUNNER_AUTH_API_KEY,
   resolveClaudeApiKey,
 } from "./claude_credentials.ts";
+import {
+  CLAUDE_SWITCH_MODELS_OFF_SETTINGS_JSON,
+  checkClaudeRefusal,
+  claudeRefusalMessage,
+  formatClaudeRefusalLog,
+} from "./claude_refusal.ts";
 import { claudeTracingEnv, claudeTracingPluginDir } from "./claude_tracing.ts";
 import { type ClaudeHookNoVerdict, ClaudeStreamParser } from "./claude_usage.ts";
 import { observeEngineRun } from "./control_metrics.ts";
@@ -428,6 +434,10 @@ export function claudeArgv(
     "-p",
     "--setting-sources",
     isReview ? CLAUDE_REVIEW_SETTING_SOURCES : CLAUDE_SETTING_SOURCES,
+    // Command-line settings outrank HOME and checkout `.claude/settings.json`:
+    // a safety-flagged request must end as an error, never switch models.
+    "--settings",
+    CLAUDE_SWITCH_MODELS_OFF_SETTINGS_JSON,
     "--permission-mode",
     CLAUDE_PERMISSION_MODE,
     "--allowedTools",
@@ -696,7 +706,8 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
 
     // Parent-held usage at child end, whatever the outcome (ok, non-zero,
     // timeout, 143, cancel). Fail-open: no usage records nothing.
-    recordClaudeUsage(parser.usage());
+    const parsedUsage = parser.usage();
+    recordClaudeUsage(parsedUsage);
     // The API key gets the same redaction as the setup token wherever the
     // parent publishes child text: logs, traces, diary, board, issue and PR
     // text. The value is resolved from the parent env, never from the child.
@@ -776,6 +787,40 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
         stdout,
         message: redact(sandboxHookFailure),
         infra: true,
+        durationMs,
+      });
+    }
+
+    const refusalCheck = checkClaudeRefusal({
+      requestedModel: opts.model,
+      inspection: parser.inspection(),
+      usageModels: parsedUsage ? [...parsedUsage.keys()] : [],
+    });
+    if (refusalCheck.aliasSkipped) {
+      log(
+        `claude runner ${claudeRunnerDisplayName(opts)}: Opus model usage check skipped for alias model ${opts.model}`
+      );
+    }
+    if (refusalCheck.refusal) {
+      const refusal = refusalCheck.refusal;
+      log(redact(formatClaudeRefusalLog(refusal, claudeRunnerDisplayName(opts))));
+      return observeEngineRun(opts, {
+        status: "exit",
+        exitCode,
+        stdout,
+        message: redact(claudeRefusalMessage(refusal)),
+        infra: false,
+        durationMs,
+        claudeRefusal: refusal,
+      });
+    }
+    if (exitCode === 0 && parser.inspection().errorResult) {
+      return observeEngineRun(opts, {
+        status: "exit",
+        exitCode,
+        stdout,
+        message: `claude reported an error result (model ${opts.model})`,
+        infra: false,
         durationMs,
       });
     }

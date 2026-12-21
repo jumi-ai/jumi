@@ -36,6 +36,7 @@
 
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { type ClaudeRefusal, formatClaudeRefusalLog } from "./claude_refusal.ts";
 import { EngineFailedError } from "./engine.ts";
 import {
   attachmentsTrackedReason,
@@ -282,6 +283,12 @@ async function depsForRoute(
   return createPiSessionDepsForRoute(route, sessionId);
 }
 
+function logPiClaudeRefusal(log: (message: string) => void, route: PiResolvedRoute, result: PiAdapterResult): void {
+  if (result.kind !== "policy") return;
+  const refusal: ClaudeRefusal = result.claudeRefusal ?? { reason: "refusal", requestedModel: route.model };
+  log(formatClaudeRefusalLog(refusal, route.name));
+}
+
 /**
  * Map one finished Pi session to the shared adapter result. Classification
  * comes from the provider outcome only (last assistant `stopReason` /
@@ -317,7 +324,7 @@ export function piSessionToAdapterResult(
     if (timeoutResult) return timeoutResult;
   }
   if (status === "complete") {
-    if (provider?.stopReason === "error" || provider?.stopReason === "aborted") {
+    if (provider?.claudeRefusal || provider?.stopReason === "error" || provider?.stopReason === "aborted") {
       return classifyPiProviderOutcome(provider ?? null);
     }
     return {
@@ -357,7 +364,8 @@ export function piSessionToAdapterResult(
       provider.usage !== undefined ||
       provider.allowanceUsd !== undefined ||
       provider.tokenComplete !== undefined ||
-      provider.allowanceComplete !== undefined)
+      provider.allowanceComplete !== undefined ||
+      provider.claudeRefusal !== undefined)
   ) {
     const guardRace = piReviewGuardRaceResult({ reason, message, provider, timeout, classified, telemetry });
     return guardRace ?? classified;
@@ -1036,6 +1044,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
           result.provider,
           result.timedOut ? { timedOut: true, timeoutMs: result.timeoutMs } : undefined
         );
+        logPiClaudeRefusal(log, route, adapterResult);
         notePiCreditExhausted(creditObservations, opts.seams, log, role, route, piCreditReasonOf(adapterResult));
         return adapterResult;
       },
@@ -2181,6 +2190,7 @@ export async function runPiWorkerJob(
           );
           if (invoked.creditExhausted) await piCredit.recordCredit(route);
           piResult = invoked.adapterResult;
+          logPiClaudeRefusal(log, route, piResult);
           return piResult;
         } finally {
           const piAfter = await snapshotPiHopWorktree(workdir, seamWorkdir);

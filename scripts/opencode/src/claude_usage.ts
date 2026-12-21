@@ -8,6 +8,11 @@
  * that are not stream-json are kept as plain output text.
  */
 
+import {
+  type ClaudeStreamInspection,
+  createClaudeStreamInspection,
+  inspectClaudeStreamEvent,
+} from "./claude_refusal.ts";
 import { type ModelTokenUsage, TOKEN_TYPES, type TokenType } from "./token_metrics.ts";
 import { isRecord } from "./util/object.ts";
 
@@ -70,6 +75,7 @@ export class ClaudeStreamParser {
   private readonly noVerdictHooks: ClaudeHookNoVerdict[] = [];
   private resultUsage: ModelTokenUsage | undefined;
   private readonly assistantUsage = new Map<string, { model: string; tokens: Record<TokenType, number> }>();
+  private readonly streamInspection = createClaudeStreamInspection();
   private anonymousMessages = 0;
 
   push(chunk: Uint8Array): void {
@@ -106,6 +112,11 @@ export class ClaudeStreamParser {
     return usage;
   }
 
+  /** Structured refusal signals collected from the stream-json events. */
+  inspection(): ClaudeStreamInspection {
+    return this.streamInspection;
+  }
+
   private parseLine(rawLine: string): void {
     const line = rawLine.replace(/\r$/, "");
     if (!line.trim()) return;
@@ -120,6 +131,7 @@ export class ClaudeStreamParser {
       this.textParts.push(line);
       return;
     }
+    inspectClaudeStreamEvent(event, this.streamInspection);
     if (event.tag === "hook_no_verdict" && isRecord(event.hook_no_verdict)) {
       const noVerdict = event.hook_no_verdict;
       this.noVerdictHooks.push({
