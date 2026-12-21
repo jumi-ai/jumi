@@ -264,6 +264,37 @@ export function suggestionHoldEnabledFor(input: {
   );
 }
 
+/**
+ * Whether an unreadable `automerge`-label admission lookup could change
+ * the derived final status under these readable settings if the label
+ * were admitted (`holdOptedIn` + `holdForcedByLabel`): the suggestion
+ * hold itself, or either `deriveFinalReviewStatus` skip-note branch
+ * (follow-up off, restricted mode), which also read `holdOptedIn`.
+ * Settings that rule every branch out (an invalid file, or a valid
+ * `suggestions_hold_merge: false` file in full mode with follow-up on)
+ * make the admission answer immaterial to the outcome.
+ */
+export function suggestionHoldLabelAdmissionMaterial(input: {
+  settingsForHold?: RepoSettingsLoad;
+  automergeEnabled?: boolean;
+}): boolean {
+  const settingsForHold = input.settingsForHold;
+  if (settingsForHold == null) return false;
+  const automergeEnabled = input.automergeEnabled ?? true;
+  return (
+    suggestionHoldEnabledFor({
+      holdSuggestionCount: 1,
+      settingsForHold,
+      holdOptedIn: true,
+      holdForcedByLabel: true,
+      automergeEnabled,
+    }) ||
+    (automergeEnabled &&
+      settingsForHold.state === "valid" &&
+      (!isSuggestionFollowupEnabled(settingsForHold) || settingsForHold.mode !== "full"))
+  );
+}
+
 export interface FinalReviewStatus {
   state: "success" | "failure" | "pending";
   description: string;

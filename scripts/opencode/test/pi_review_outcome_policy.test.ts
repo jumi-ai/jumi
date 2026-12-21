@@ -791,6 +791,62 @@ describe("Pi review policy recovery (jumi#1382)", () => {
     await expect(resolve(false)).resolves.toMatchObject({ holdOptedIn: false, holdForcedByLabel: false });
   });
 
+  test("strict hold resolution keeps the fail-closed answer when readable settings rule out every hold branch", async () => {
+    // Same unreadable timeline read as above, but the readable settings
+    // already decide the outcome: an invalid file never opts in and
+    // follow-up stays on, and a valid `suggestions_hold_merge: false`
+    // file with follow-up on can neither hold nor post a skip note
+    // (`deriveFinalReviewStatus` reads `holdOptedIn` only in those
+    // branches). Admission therefore cannot change the derived status,
+    // so strict recovery resolves the fail-closed no-hold answer
+    // instead of withholding on a conclusive policy until the row
+    // exhausts its reclaim budget (jumi#1443 follow-up).
+    const timelineDown = {
+      listIssueTimeline: async () => {
+        throw new Error("503 timeline down");
+      },
+      getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
+    };
+    const resolve = (settingsForHold: Parameters<typeof resolveReviewStatusHold>[0]["policy"]["settingsForHold"]) =>
+      resolveReviewStatusHold({
+        api: timelineDown,
+        owner: OWNER,
+        repo: REPO,
+        prNumber: 7,
+        botUsername: BOT,
+        pr: { labels: [{ name: "automerge" }], title: "Add thing", body: "", head: { ref: "feat" } },
+        policy: {
+          blockingQuestionAuthors: [],
+          suggestionCap: 5,
+          settingsForHold,
+          holdTrusted: [],
+          defaultBranch: "main",
+        },
+        automergeEnabled: true,
+        strictLatch: true,
+      });
+    await expect(resolve({ state: "invalid", error: "bad .jumi.yml" })).resolves.toMatchObject({
+      holdOptedIn: false,
+      holdForcedByLabel: false,
+    });
+    await expect(resolve(validSettings("automerge: true\nsuggestions_hold_merge: false\n"))).resolves.toMatchObject({
+      holdOptedIn: false,
+      holdForcedByLabel: false,
+    });
+    // Admission stays material where a skip-note branch reads it:
+    // follow-up off posts the suggestions-disabled note and a
+    // restricted mode posts the mode-restricted note, so an admitted
+    // label would change the derived description and strict recovery
+    // still withholds. A missing file can hold through the label alone.
+    await expect(resolve(validSettings("automerge: true\nfollowup_on_suggestions: false\n"))).rejects.toThrow(
+      /label admission unreadable/
+    );
+    await expect(resolve(validSettings("automerge: true\nmode: review-only\n"))).rejects.toThrow(
+      /label admission unreadable/
+    );
+    await expect(resolve({ state: "missing" })).rejects.toThrow(/label admission unreadable/);
+  });
+
   test("strict hold resolution throws when the collaborator permission lookup is unreadable", async () => {
     // The collaborator half of the timeline case above (jumi#1443): with
     // no configured trust list (`holdTrusted: undefined`, e.g. an unset

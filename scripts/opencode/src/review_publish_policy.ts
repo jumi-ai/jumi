@@ -29,6 +29,7 @@ import {
   type EffectiveReviewPolicy,
   type ReviewStatusHoldInput,
   suggestionHoldEnabledFor,
+  suggestionHoldLabelAdmissionMaterial,
 } from "./review_effective.ts";
 import type { SkipLatchStore } from "./skip_latches.ts";
 import { readSuggestionHold, suggestionHoldIssueNumber, suggestionHoldLatchKey } from "./suggestion_hold.ts";
@@ -260,10 +261,16 @@ export async function resolveReviewStatusHold(input: ReviewStatusHoldResolveInpu
     });
     // A thrown timeline/collaborator read behind the `automerge` label
     // must not stand in for a conclusive "label not admitted" under
-    // strict recovery (jumi#1443): that would derive plain success
-    // where a label-forced suggestion hold should have withheld.
-    // Non-strict resolution keeps the publisher's fail-closed answer.
-    if (optIn.unreadable === true && input.strictLatch === true) {
+    // strict recovery (jumi#1443) when admission could change the derived
+    // status (`suggestionHoldLabelAdmissionMaterial`): readable settings
+    // ruling every hold/skip branch out keep the fail-closed no-hold
+    // answer instead of withholding on conclusive policy, as with the
+    // latch guard below. Non-strict resolution always keeps that answer.
+    if (
+      optIn.unreadable === true &&
+      input.strictLatch === true &&
+      suggestionHoldLabelAdmissionMaterial({ settingsForHold, automergeEnabled })
+    ) {
       throw new Error(`suggestion hold label admission unreadable for ${input.owner}/${input.repo}#${input.prNumber}`);
     }
     holdOptedIn = optIn.optedIn;
