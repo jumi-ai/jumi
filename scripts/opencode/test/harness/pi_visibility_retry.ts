@@ -5,6 +5,7 @@ import { forgeRequestError } from "../../src/forge_errors.ts";
 import { makeForgeApi } from "../../src/forge_fake.ts";
 import {
   attachGithubRateLimitInfo,
+  encodeGithubRateLimitMarker,
   githubRateLimitInfoFromParts,
   isGithubRateLimitWaitMarker,
 } from "../../src/github_rate_limit.ts";
@@ -27,11 +28,11 @@ import { type LoopbackStep, makeLoopback } from "./loopback.ts";
 import { withTempDirs } from "./temp.ts";
 
 const GO_ENDPOINT = "https://opencode.ai/zen/go/v1";
-const OWNER = "kirmanak";
-const REPO = "demo";
-const PR = 7;
-const ISSUE = 12;
-const HEAD = "headsha";
+export const OWNER = "kirmanak";
+export const REPO = "demo";
+export const PR = 7;
+export const ISSUE = 12;
+export const HEAD = "headsha";
 const BOT = "jumi";
 
 function goCatalog(): PiProfileCatalog {
@@ -76,7 +77,7 @@ function privateCapableDeployment(): PiDeployment {
 
 let loopbackSeq = 0;
 
-function forgeError(status: number, body: string, url = `https://api.github.com/repos/${OWNER}/${REPO}`): Error {
+export function forgeError(status: number, body: string, url = `https://api.github.com/repos/${OWNER}/${REPO}`): Error {
   return forgeRequestError({ service: "GitHub API", method: "GET", url, status, body, secrets: [] });
 }
 
@@ -104,7 +105,7 @@ function secondary429(nowMs: number, retryAfterSec: number): Error {
   );
 }
 
-type RepoResult = { kind: "value"; value: unknown } | { kind: "throw"; error: unknown };
+export type RepoResult = { kind: "value"; value: unknown } | { kind: "throw"; error: unknown };
 
 function publicRepo() {
   return {
@@ -127,7 +128,7 @@ function internalRepo() {
   return { ...publicRepo(), private: false, visibility: "internal" };
 }
 
-function openPr(overrides: Record<string, unknown> = {}) {
+export function openPr(overrides: Record<string, unknown> = {}) {
   return {
     number: PR,
     title: "Fix the thing",
@@ -172,6 +173,8 @@ interface FakeState {
   ownerRepoError?: unknown;
   ownerRepoErrorAtRead?: number;
   ownerRepoReads: number;
+  ownerRepoErrorThrows: number;
+  onOwnerRepoRead?: (repo: string) => void;
   commentsError?: unknown;
   createIssueCommentError?: unknown;
   commitStatuses?: Array<{
@@ -183,6 +186,8 @@ interface FakeState {
   commitStatusesError?: unknown;
   createCommitStatusError?: unknown;
   pruneComments?: boolean;
+  prError?: unknown;
+  prReads: number;
 }
 
 function defaultState(nowMs: () => number): FakeState {
@@ -190,6 +195,7 @@ function defaultState(nowMs: () => number): FakeState {
     repoResults: [{ kind: "value", value: publicRepo() }],
     repoReads: 0,
     ownerRepoReads: 0,
+    ownerRepoErrorThrows: 0,
     repoSawUnreadable: false,
     readsAfterUnknown: 0,
     unknownSeen: false,
@@ -208,6 +214,8 @@ function defaultState(nowMs: () => number): FakeState {
     statuses: [],
     reviews: [],
     nowMs,
+    prError: undefined,
+    prReads: 0,
   };
 }
 
@@ -216,7 +224,7 @@ function nextRepoResult(state: FakeState): RepoResult {
   return next;
 }
 
-type HarnessForge = "github" | "gitea";
+export type HarnessForge = "github" | "gitea";
 
 function makeGitHubFake(state: FakeState, forge: HarnessForge = "github") {
   return makeForgeApi({
@@ -249,10 +257,12 @@ function makeGitHubFake(state: FakeState, forge: HarnessForge = "github") {
     getRepo: async (owner: string, repo: string) => {
       if (repo !== REPO) {
         state.ownerRepoReads++;
+        state.onOwnerRepoRead?.(repo);
         if (
           state.ownerRepoError !== undefined &&
           (state.ownerRepoErrorAtRead === undefined || state.ownerRepoReads >= state.ownerRepoErrorAtRead)
         ) {
+          state.ownerRepoErrorThrows++;
           await state.onOwnerRepoLimitRead?.();
           throw state.ownerRepoError;
         }
@@ -286,7 +296,9 @@ function makeGitHubFake(state: FakeState, forge: HarnessForge = "github") {
     },
     getRepoFile: async () => ({ found: false }),
     getPR: async () => {
+      state.prReads++;
       await state.onPrRead?.();
+      if (state.prError !== undefined) throw state.prError;
       return state.pr as never;
     },
     createCommitStatus: async (_o: string, _r: string, _sha: string, payload: CheckPayload) => {
@@ -301,7 +313,7 @@ function makeGitHubFake(state: FakeState, forge: HarnessForge = "github") {
   } as never);
 }
 
-interface RunContext {
+export interface RunContext {
   store: ReviewJobStore;
   api: ReturnType<typeof makeGitHubFake>;
   state: FakeState;
@@ -341,7 +353,7 @@ async function seed(store: ReviewJobStore, kind: "review" | "follow-up"): Promis
   return row.id;
 }
 
-async function makeContext(
+export async function makeContext(
   store: ReviewJobStore,
   opts: {
     kind: "review" | "follow-up";
@@ -352,6 +364,7 @@ async function makeContext(
     onIssueRead?: () => Promise<void> | void;
     forge?: HarnessForge;
     deployment?: PiDeployment;
+    prError?: unknown;
   }
 ): Promise<RunContext> {
   const jobId = await seed(store, opts.kind);
@@ -361,6 +374,7 @@ async function makeContext(
   if (opts.onRepoRead) state.onRepoRead = opts.onRepoRead;
   if (opts.onPrRead) state.onPrRead = opts.onPrRead;
   if (opts.onIssueRead) state.onIssueRead = opts.onIssueRead;
+  if (opts.prError !== undefined) state.prError = opts.prError;
   const forge = opts.forge ?? "github";
   const api = makeGitHubFake(state, forge);
   return {
@@ -378,7 +392,7 @@ async function makeContext(
   };
 }
 
-async function runJob(ctx: RunContext, store: ReviewJobStore = ctx.store) {
+export async function runJob(ctx: RunContext, store: ReviewJobStore = ctx.store, jobId: number = ctx.jobId) {
   const sessionDepsFor = async () => {
     ctx.sessions.count++;
     const steps: LoopbackStep[] =
@@ -390,7 +404,7 @@ async function runJob(ctx: RunContext, store: ReviewJobStore = ctx.store) {
   };
   return runOneShotJob({
     store,
-    jobId: ctx.jobId,
+    jobId,
     engineConfig: makeConfig({
       workdir: ctx.workdir,
       home: ctx.workdir,
@@ -428,7 +442,10 @@ async function runJob(ctx: RunContext, store: ReviewJobStore = ctx.store) {
   });
 }
 
-async function withRunDirs<T>(ctx: Omit<RunContext, "checkout" | "workdir">, run: (ctx: RunContext) => Promise<T>) {
+export async function withRunDirs<T>(
+  ctx: Omit<RunContext, "checkout" | "workdir">,
+  run: (ctx: RunContext) => Promise<T>
+) {
   return withTempDirs(["jumi-pi-visibility-"], async (workdir) => {
     const checkout = join(workdir, "checkout");
     await Bun.write(join(checkout, "src", "demo.ts"), "old\n");
@@ -449,13 +466,13 @@ function assertWaiting(row: ReviewJobRecord | undefined, expectedMs: number, now
   if (row.resultMarkdown != null || row.resultReason != null) throw new Error("unexpected saved result");
 }
 
-async function advanceToDue(ctx: RunContext) {
+export async function advanceToDue(ctx: RunContext) {
   const row = await ctx.store.get(ctx.jobId);
   if (row?.leasedUntil == null) throw new Error("no due time to advance to");
   ctx.now.ms = row.leasedUntil;
 }
 
-function sessionCount(ctx: RunContext): number {
+export function sessionCount(ctx: RunContext): number {
   return ctx.sessions.count;
 }
 
@@ -1464,6 +1481,96 @@ export async function followUpRateLimitAfterVisibilityPreservesUnknownBudget(sto
       }
       assertWaiting(after, 120_000, runCtx.now.ms);
       if (sessionCount(runCtx) !== 0) throw new Error("follow-up ran inference on unknown");
+    });
+  });
+}
+
+export async function followUpSecondOwnerLimitKeepsCarriedWait(
+  store: ReviewJobStore,
+  variant: "primary" | "secondary",
+  carried: "rate" | "unknown"
+): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, { kind: "follow-up", baseNow });
+    await withRunDirs(ctx, async (runCtx) => {
+      // The previous lease deferred before the second owner check: either a raw
+      // preflight GitHub limit (#1041 marker) or one unknown visibility read.
+      const seedLease = "visibility-seed";
+      const leased = await store.leaseJobById(runCtx.jobId, seedLease, 60_000, new Date(baseNow - 120_000));
+      if (!leased.leased) throw new Error(`seeded row could not be leased: ${leased.reason}`);
+      const seeded = await store.requeueInfra(
+        runCtx.jobId,
+        seedLease,
+        0,
+        carried === "rate"
+          ? encodeGithubRateLimitMarker(1, baseNow, baseNow + 90_000)
+          : "visibility-wait:1:0:0:-:read-error",
+        new Date(baseNow - 1)
+      );
+      if (!seeded) throw new Error("seeded row could not be requeued with the carried wait");
+      runCtx.now.ms = baseNow;
+      let jumiOwnerReads = 0;
+      let readsAtLimit = 0;
+      runCtx.state.onOwnerRepoRead = (repo) => {
+        if (repo !== ".jumi") return;
+        jumiOwnerReads++;
+        if (jumiOwnerReads !== 2) return;
+        readsAtLimit = runCtx.state.ownerRepoReads;
+        runCtx.state.ownerRepoError =
+          variant === "primary" ? primary403(baseNow, baseNow + 90_000) : secondary429(baseNow, 75);
+      };
+      const due = await runJob(runCtx);
+      if (due.exitCode !== 0) throw new Error(`${variant}/${carried} due exit ${due.exitCode}: ${due.reason}`);
+      const row = await store.get(runCtx.jobId);
+      if (row?.state !== "queued") {
+        throw new Error(`${variant}/${carried} expected queued wait, got ${row?.state}: ${row?.error}`);
+      }
+      if (!row.error || !isGithubRateLimitWaitMarker(row.error) || !isVisibilityWaitMarker(row.error)) {
+        throw new Error(`${variant}/${carried} second owner limit downgraded marker: ${row.error}`);
+      }
+      const expectedRateCount = carried === "rate" ? 2 : 1;
+      const expectedUnknownCount = carried === "rate" ? 0 : 1;
+      if (
+        !row.error.startsWith(`github-rate-limit-wait:${expectedRateCount}:`) ||
+        !row.error.includes(`:vis:${expectedUnknownCount}:`)
+      ) {
+        throw new Error(`${variant}/${carried} unexpected carried counts: ${row.error}`);
+      }
+      if (jumiOwnerReads !== 2) {
+        throw new Error(`${variant}/${carried} second owner limit read ${jumiOwnerReads} settings repositories`);
+      }
+      if (runCtx.state.ownerRepoReads !== readsAtLimit) {
+        throw new Error(
+          `${variant}/${carried} read owner settings after the limit (${runCtx.state.ownerRepoReads} > ${readsAtLimit})`
+        );
+      }
+      if (runCtx.state.ownerRepoErrorThrows !== 1) {
+        throw new Error(
+          `${variant}/${carried} expected one limited owner call, got ${runCtx.state.ownerRepoErrorThrows}`
+        );
+      }
+      if (row.attempt !== 0) throw new Error(`${variant}/${carried} second owner limit changed attempt`);
+      if (sessionCount(runCtx) !== 0) throw new Error(`${variant}/${carried} second owner limit ran inference`);
+      const wait = (row.leasedUntil ?? 0) - runCtx.now.ms;
+      if (wait < (variant === "primary" ? 88_000 : 73_000)) {
+        throw new Error(`${variant}/${carried} second owner limit lost stated wait: ${wait}`);
+      }
+      await advanceToDue(runCtx);
+      runCtx.state.ownerRepoError = undefined;
+      runCtx.state.ownerRepoErrorAtRead = undefined;
+      runCtx.state.onOwnerRepoRead = undefined;
+      runCtx.state.repoResults = [{ kind: "throw", error: new Error("network down") }];
+      const next = await runJob(runCtx);
+      if (next.exitCode !== 0) throw new Error(`${variant}/${carried} next exit ${next.exitCode}: ${next.reason}`);
+      const after = await store.get(runCtx.jobId);
+      const nextUnknown = carried === "rate" ? 1 : 2;
+      const nextRate = carried === "rate" ? 2 : 1;
+      if (!after || !String(after.error ?? "").startsWith(`visibility-wait:${nextUnknown}:${nextRate}:`)) {
+        throw new Error(`${variant}/${carried} expected unknown count ${nextUnknown}, got ${after?.error}`);
+      }
+      assertWaiting(after, nextUnknown === 1 ? 60_000 : 120_000, runCtx.now.ms);
+      if (sessionCount(runCtx) !== 0) throw new Error(`${variant}/${carried} ran inference on next unknown`);
     });
   });
 }

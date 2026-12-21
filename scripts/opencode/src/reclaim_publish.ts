@@ -1,3 +1,4 @@
+import { isGithubPrReadExhaustedReason } from "./github_pr_read.ts";
 import { isPiReviewTimeoutReason } from "./pi_profiles.ts";
 import type { ReviewApi } from "./ports.ts";
 import { RECLAIM_PUBLISH_MAX_FAILURES, type ReviewJobRecord, type ReviewJobStore } from "./review_jobs.ts";
@@ -82,7 +83,15 @@ export async function handleReclaimPublishFailure(
       permanent = false;
     }
   }
-  const settleReason = isPiReviewTimeoutReason(row.error) ? row.error : publishError;
+  // Retain a saved PR-read exhaustion reason (jumi#1445) through bounded
+  // publication retries, like a Pi review timeout: the row's exact reason
+  // is what the follow-up kick gate reads after recovery settles it.
+  const settleReason =
+    isPiReviewTimeoutReason(row.error) || isGithubPrReadExhaustedReason(row.error)
+      ? (row.error as string)
+      : isGithubPrReadExhaustedReason(row.resultReason)
+        ? (row.resultReason as string)
+        : publishError;
   if (permanent) {
     try {
       await store.markPublished(row.id, token, { state: "failed", reason: settleReason });

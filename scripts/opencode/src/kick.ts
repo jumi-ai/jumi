@@ -1,5 +1,6 @@
 import { AUTH_DEATH_REASON, looksLikeProviderAuthDeath } from "./auth.ts";
 import { isCiWaitSkipReason } from "./ci.ts";
+import { isGithubPrReadExhaustedReason } from "./github_pr_read.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import { isHeadSettingsFailureReason } from "./repo_settings.ts";
 import type { ReviewRecord } from "./review_verdict_store.ts";
@@ -112,7 +113,7 @@ function isRepoMutexReason(reason: string): boolean {
   return reason === "claim is live" || reason === "repo-mutex";
 }
 
-export function isStalledOrKilledReason(reason: string): boolean {
+function isStalledOrKilledReason(reason: string): boolean {
   const text = reason.toLowerCase();
   if (text.includes("stalled")) return true;
   if (text.includes("killed")) return true;
@@ -202,11 +203,13 @@ export function disabledKickWhy(reason: string): string | undefined {
  * its reason may be kicked. Only a stalled or killed reason qualifies
  * (`max attempts exceeded` included): the row already spent its automatic
  * attempts, so nothing reclaims it and an operator kick is the only way
- * back. Every other disabled reason still refuses.
+ * back. The exact GitHub PR-read exhaustion reason (jumi#1445) qualifies
+ * the same way: its row already spent the shared infra budget. Every
+ * other disabled reason still refuses, generic `infra/spawn` included.
  */
 export function followUpKickWhy(reason: string): string | undefined {
-  if (!isStalledOrKilledReason(reason)) {
-    return "No kick: only a failed follow-up with a stalled or killed reason can be queued again.";
+  if (!isStalledOrKilledReason(reason) && !isGithubPrReadExhaustedReason(reason)) {
+    return "No kick: only a failed follow-up with a stalled or killed reason or the exact GitHub PR read retries exhausted reason can be queued again.";
   }
   return disabledKickWhyMode(reason, true);
 }

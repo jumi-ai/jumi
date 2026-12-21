@@ -56,17 +56,35 @@ export function isInfraRetryMarker(error: string | null | undefined): boolean {
   return Boolean(error?.startsWith(INFRA_RETRY_PREFIX));
 }
 
-export function parseInfraMarker(error: string | null | undefined): { count: number; firstFailAt: number } | undefined {
+/**
+ * Suffix marking infra markers written for GitHub PR-detail deferrals
+ * (jumi#1445). Lease recovery preserves suffixed markers (plain infra
+ * markers still clear on reclaim) so a reclaimed row that was waiting on a
+ * PR read repeats the fresh-detail checks instead of losing them. The
+ * suffix carries no LIKE wildcards (`%`/`_`/`\\`), so the Postgres twin
+ * can match it literally. Count and first-failure parsing are unchanged.
+ */
+export const GITHUB_PR_READ_INFRA_MARKER_SUFFIX = ":github-pr-read";
+
+export type InfraMarker = { count: number; firstFailAt: number; githubPrReadRetry?: boolean };
+
+export function parseInfraMarker(error: string | null | undefined): InfraMarker | undefined {
   if (!isInfraRetryMarker(error) || !error) return undefined;
   const parts = error.slice(INFRA_RETRY_PREFIX.length).split(":");
   const count = Number(parts[0]);
   const firstFailAt = Number(parts[1]);
   if (!Number.isFinite(count) || count < 1 || !Number.isFinite(firstFailAt)) return undefined;
-  return { count, firstFailAt };
+  const githubPrReadRetry = error.endsWith(GITHUB_PR_READ_INFRA_MARKER_SUFFIX);
+  return { count, firstFailAt, ...(githubPrReadRetry ? { githubPrReadRetry: true } : {}) };
 }
 
-export function encodeInfraMarker(count: number, firstFailAt: number): string {
-  return `${INFRA_RETRY_PREFIX}${count}:${firstFailAt}`;
+/** True only for a well-formed infra marker carrying the GitHub PR-read suffix. */
+export function isGithubPrReadInfraMarker(error: string | null | undefined): boolean {
+  return parseInfraMarker(error)?.githubPrReadRetry === true;
+}
+
+export function encodeInfraMarker(count: number, firstFailAt: number, opts?: { githubPrReadRetry?: boolean }): string {
+  return `${INFRA_RETRY_PREFIX}${count}:${firstFailAt}${opts?.githubPrReadRetry ? GITHUB_PR_READ_INFRA_MARKER_SUFFIX : ""}`;
 }
 
 function infraBackoffMs(count: number): number {
@@ -85,12 +103,16 @@ export type InfraDecision =
  * Decide the next infra-ladder step. A stated `Retry-After` (capped at 60s)
  * raises the floor: the next attempt waits at least that long, never less
  * than the ladder backoff. The marker itself is unchanged so attempt
- * counting and the budget stay exactly as before.
+ * counting and the budget stay exactly as before. A GitHub PR-read
+ * deferral (or a previous marker already carrying that suffix) keeps the
+ * suffix, so the shared ladder stays recognisable as a PR-read retry
+ * across later deferrals and lease reclaim.
  */
 export function decideInfraRetry(
   prevError: string | null | undefined,
   nowMs: number,
-  retryAfterMs?: number | null
+  retryAfterMs?: number | null,
+  opts?: { githubPrReadRetry?: boolean }
 ): InfraDecision {
   const prev = parseInfraMarker(prevError);
   const count = (prev?.count ?? 0) + 1;
@@ -102,12 +124,13 @@ export function decideInfraRetry(
     typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs)
       ? Math.min(Math.max(0, retryAfterMs), INFRA_RETRY_AFTER_MAX_MS)
       : 0;
+  const githubPrReadRetry = opts?.githubPrReadRetry === true || prev?.githubPrReadRetry === true;
   return {
     action: "requeue",
     count,
     firstFailAt,
     backoffMs: Math.max(infraBackoffMs(count), floor),
-    marker: encodeInfraMarker(count, firstFailAt),
+    marker: encodeInfraMarker(count, firstFailAt, githubPrReadRetry ? { githubPrReadRetry: true } : undefined),
   };
 }
 

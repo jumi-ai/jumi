@@ -1,22 +1,24 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { type PublishGitHubResult, publishGateReleaseInOrder } from "./gate_release_order.ts";
 import { validateEvalSkipOverride, withOverrideNote } from "./nightly_release.ts";
 import { describeCandidateIdentifier } from "./release_allocation.ts";
 import {
+  type AdmissionState,
   assertAllocatedGateTarget,
   gateVersionOutsidePlan,
   runCheckGateTargetCli,
 } from "./release_allocation_check.ts";
 import { describeShaBinding } from "./release_binding.ts";
-import { publishGitHubRelease, verifyPublishedGitHubRelease } from "./release_publication.ts";
+import { type ReleaseTagTuple, verifyPublishedGitHubRelease } from "./release_publication.ts";
+import { parseVersionTag } from "./semver.ts";
 
 export { publishGitHubRelease, verifyPublishedGitHubRelease } from "./release_publication.ts";
 
 export const CONTRACT_PATH = "deploy/contract.md";
 export const REVIEWER_LOADER_PATH = "scripts/opencode/src/config.ts";
 export const WORKER_LOADER_PATH = "scripts/opencode/src/worker_config.ts";
-const SEMVER_TAG = /^v(\d+)\.(\d+)\.(\d+)$/;
 /** Env helpers the loaders call; their own declarations read the caller's `name`, not an env name. */
 const ENV_HELPERS = ["requireEnv", "requirePem", "optionalEnv", "intEnv", "csvEnv"];
 /** Call site of an env helper; the arguments are split by a paren scan, not by the regex. */
@@ -97,9 +99,7 @@ export interface ReleasePlan {
 }
 
 export function parseSemVerTag(tag: string): SemVer | null {
-  const match = SEMVER_TAG.exec(tag.trim());
-  if (!match) return null;
-  return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]) };
+  return parseVersionTag(tag);
 }
 
 export function formatSemVerTag(version: SemVer): string {
@@ -1177,19 +1177,6 @@ export function releaseBodyForTag(repoDir: string, tag: string): string {
   });
 }
 
-export type PublishGitHubOutcome = "published" | "already-published";
-
-export interface PublishGitHubResult {
-  outcome: PublishGitHubOutcome;
-  sha: string;
-  /** Gate-bound version this call published or confirmed. */
-  version: string;
-  tagCreated: boolean;
-  releaseCreated: boolean;
-  /** True after the gate-target path read back tag + Release following publication. */
-  verified: boolean;
-}
-
 /**
  * Local gate-target check: the SHA resolves, does not touch workflows, and
  * `expectedVersion` is the plan version or a later patch in its
@@ -1240,6 +1227,11 @@ export async function runPublishGitHub(opts: {
   workerImage?: string;
   ghcrBaseUrl?: string;
   ghcrActor?: string;
+  /** Per-image GHCR admission state recorded by the gate; bound into the step-1 recheck. */
+  admission?: Partial<AdmissionState>;
+  /** Workflow run id + attempt carried in the reserved tag's tuple message. */
+  runId?: string;
+  runAttempt?: string;
   override?: { actor: string; actorType?: string; reason: string; allowlist?: string };
   fetchImpl?: (input: string, init?: RequestInit) => Promise<Response>;
   ghcrFetchImpl?: (input: string, init?: RequestInit) => Promise<Response>;
@@ -1269,8 +1261,15 @@ export async function runPublishGitHub(opts: {
   // only then advance `:latest`.
   const expectedVersion = opts.expectedVersion?.trim() ?? "";
   if (expectedVersion) {
-    // Recheck before the first release write (override included): local
-    // plan + fresh remote allocation must select exactly the bound tuple.
+    const reviewerDigest = opts.reviewerDigest?.trim() ?? "";
+    const workerDigest = opts.workerDigest?.trim() ?? "";
+    const reviewerImage = opts.reviewerImage?.trim() ?? "";
+    const workerImage = opts.workerImage?.trim() ?? "";
+    const ghcrFetchImpl = opts.ghcrFetchImpl ?? fetchImpl;
+    // Step 1 (recheck, override included): local plan + fresh remote
+    // allocation must select exactly the bound tuple, with the
+    // per-image admission state bound (exact-then-absent vetoes; an
+    // absent-at-admission ref is accepted absent or exact).
     const local = validateGateTargetBinding(root, sha, expectedVersion);
     const gatePlan = local.plan;
     const resolvedSha = local.sha;
@@ -1278,10 +1277,11 @@ export async function runPublishGitHub(opts: {
       targetSha: resolvedSha,
       startVersion: gatePlan.version,
       expectedVersion,
-      reviewerDigest: opts.reviewerDigest?.trim() ?? "",
-      workerDigest: opts.workerDigest?.trim() ?? "",
-      reviewerImage: opts.reviewerImage?.trim() ?? "",
-      workerImage: opts.workerImage?.trim() ?? "",
+      ...(opts.admission ? { admission: opts.admission } : {}),
+      reviewerDigest,
+      workerDigest,
+      reviewerImage,
+      workerImage,
       apiUrl,
       token,
       owner,
@@ -1289,43 +1289,43 @@ export async function runPublishGitHub(opts: {
       ghcrBaseUrl: opts.ghcrBaseUrl,
       ghcrActor: opts.ghcrActor,
       githubFetchImpl: fetchImpl,
-      ghcrFetchImpl: opts.ghcrFetchImpl ?? fetchImpl,
+      ghcrFetchImpl,
     });
-    // Publication is bound to the gate-allocated version, which may have
-    // advanced by patch past the plan slot above (gatePlan.version). The
-    // plan supplies only the bump and the release notes.
-    const gateResult = await publishGitHubRelease({
-      apiUrl,
-      token,
-      owner,
-      repo,
-      sha: resolvedSha,
+    const sides = [
+      { side: "reviewer" as const, image: reviewerImage, digest: reviewerDigest },
+      { side: "worker" as const, image: workerImage, digest: workerDigest },
+    ];
+    const tuple: ReleaseTagTuple = {
       version: expectedVersion,
-      body: overrideNote ? withOverrideNote(gatePlan.body, overrideNote.actor, overrideNote.reason) : gatePlan.body,
-      fetchImpl,
-    });
-    const verified = await verifyPublishedGitHubRelease({
-      apiUrl,
-      token,
-      owner,
-      repo,
       sha: resolvedSha,
-      version: expectedVersion,
-      fetchImpl,
-    });
-    const outcome: PublishGitHubOutcome =
-      gateResult.tagCreated || gateResult.releaseCreated ? "published" : "already-published";
-    console.log(
-      `${outcome === "published" ? "Published" : "Confirmed existing"} ${expectedVersion} bump=${gatePlan.bump}${overrideNote ? " override" : ""} tagCreated=${gateResult.tagCreated} releaseCreated=${gateResult.releaseCreated} verified=${verified.sha}`
-    );
-    return {
-      outcome,
-      sha: resolvedSha,
-      version: expectedVersion,
-      tagCreated: gateResult.tagCreated,
-      releaseCreated: gateResult.releaseCreated,
-      verified: true,
+      reviewerDigest,
+      workerDigest,
+      runId: opts.runId?.trim() || "unknown",
+      attempt: opts.runAttempt?.trim() || "1",
+      ...(overrideNote ? { overrideActor: overrideNote.actor, overrideReason: overrideNote.reason } : {}),
     };
+    const notesBody = overrideNote
+      ? withOverrideNote(gatePlan.body, overrideNote.actor, overrideNote.reason)
+      : gatePlan.body;
+    const body =
+      `${notesBody}\n\n## Images\n\n` +
+      sides.map(({ side, image, digest }) => `- ${side}: \`${image}@${digest}\``).join("\n") +
+      "\n";
+    return publishGateReleaseInOrder({
+      apiUrl,
+      token,
+      owner,
+      repo,
+      fetchImpl,
+      ghcr: { token, actor: opts.ghcrActor, baseUrl: opts.ghcrBaseUrl, fetchImpl: ghcrFetchImpl },
+      sha: resolvedSha,
+      version: expectedVersion,
+      tuple,
+      sides,
+      body,
+      bump: gatePlan.bump,
+      override: overrideNote !== null,
+    });
   }
   throw new Error(
     "publish-github requires the gate-bound tuple: --target-sha <sha> and --version <vX.Y.Z> with both tested digests and images; no tag or Release is written without it"
@@ -1440,7 +1440,17 @@ async function main(args: string[]): Promise<void> {
         allowlist: flagValue("--override-allowlist"),
       };
     }
-    await runPublishGitHub({
+    const admissionSide = (flag: string): AdmissionState[keyof AdmissionState] | undefined => {
+      const raw = flagValue(flag)?.trim();
+      if (raw === undefined || raw === "") return undefined;
+      if (raw !== "absent" && raw !== "exact") {
+        throw new Error(`publish-github ${flag} must be absent or exact (got ${JSON.stringify(raw)})`);
+      }
+      return raw;
+    };
+    const reviewerAdmission = admissionSide("--reviewer-admission");
+    const workerAdmission = admissionSide("--worker-admission");
+    const result = await runPublishGitHub({
       repoDir: root,
       apiUrl,
       token,
@@ -1454,8 +1464,26 @@ async function main(args: string[]): Promise<void> {
       workerImage: flagValue("--worker-image") ?? process.env.WORKER_IMAGE,
       ghcrBaseUrl: process.env.GHCR_API_URL || undefined,
       ghcrActor: process.env.GITHUB_ACTOR || undefined,
+      ...(reviewerAdmission !== undefined || workerAdmission !== undefined
+        ? {
+            admission: {
+              ...(reviewerAdmission !== undefined ? { reviewer: reviewerAdmission } : {}),
+              ...(workerAdmission !== undefined ? { worker: workerAdmission } : {}),
+            },
+          }
+        : {}),
+      runId: flagValue("--run-id"),
+      runAttempt: flagValue("--run-attempt"),
       override,
     });
+    if (result.outcome === "conflict" && result.conflict) {
+      const { side, image, ref, expectedDigest, actualDigests } = result.conflict;
+      process.stderr.write(
+        `conflict: ${side} image ${image}:${ref} points at ${actualDigests.join(", ") || "(no linux/amd64 child)"}, ` +
+          `not tested digest ${expectedDigest}; tag ${ref} stays reserved, no Release created, latest untouched\n`
+      );
+      process.exit(2);
+    }
     return;
   }
   throw new Error(`Unknown command: ${command}`);

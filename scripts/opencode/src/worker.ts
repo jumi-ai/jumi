@@ -20,6 +20,8 @@ import { payloadGenerationOf } from "./followup_wake_causes.ts";
 import { createForge } from "./forge.ts";
 import { forgeCapabilities } from "./forge_capabilities.ts";
 import { type IssueApi, upsertWorkerComment } from "./gitea_issues.ts";
+import { GITHUB_PR_READ_EXHAUSTED_REASON } from "./github_pr_read.ts";
+import { handleGithubPrReadTickError } from "./github_pr_read_tick.ts";
 import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import { pickupPolicyForForge } from "./github_webhook.ts";
 import { type HandoffStore, handoffsFor } from "./handoff.ts";
@@ -42,7 +44,7 @@ import {
   isPiShutdownInterrupted,
   releasePiShutdownLease,
 } from "./pi_shutdown_contract.ts";
-import { handlePiVisibilityTickError } from "./pi_visibility_tick.ts";
+import { dueLeaseCurrent, handlePiVisibilityTickError } from "./pi_visibility_tick.ts";
 import { conflictJobIfUnmergeable, pushedPrNumber } from "./pickup.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import { ReviewQueue } from "./queue.ts";
@@ -62,7 +64,9 @@ import {
 } from "./repo_settings.ts";
 import {
   HEARTBEAT_MS,
+  isMarkCancelledRefusedError,
   issueJobFromRecord,
+  type ReviewJobRecord,
   type ReviewJobStore,
   WORKER_JOB_KINDS,
   workerJobKey,
@@ -80,7 +84,7 @@ import { describeTriedRunnersSuffix } from "./sticky_failure.ts";
 import type { HoldStatusPort } from "./suggestion_hold.ts";
 import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
-import { createOwnedWorkerCancelSettler, type OwnedWorkerCancelSettler } from "./worker_cancel_settle.ts";
+import { createOwnedWorkerCancelSettler, type OwnedWorkerCancelSettler, sameWork } from "./worker_cancel_settle.ts";
 import type { WorkerConfig } from "./worker_config.ts";
 import { createDispatchFence } from "./worker_dispatch_fence.ts";
 import { publishWorkerFailureRow } from "./worker_failure_publish.ts";
@@ -88,6 +92,7 @@ import {
   finishCancelledWorkerCleanup,
   settleWorkerGenericFailure,
   settleWorkerInfraFailure,
+  type WorkerInfraSettleOpts,
 } from "./worker_infra_settle.ts";
 import { decodeWorkerJobIntent, settleInvalidWorkerJobIntent } from "./worker_intent.ts";
 import {
@@ -101,6 +106,7 @@ import {
   settleWorkerProvenanceForResult,
 } from "./worker_provenance.ts";
 import { settleWorkerGithubRateLimit } from "./worker_rate_limit.ts";
+import { settleWorkerVisibilityExhausted } from "./worker_visibility_settle.ts";
 import { gitAuthResolverFor } from "./workspace.ts";
 
 export { issueJobKey };
@@ -807,40 +813,17 @@ export async function processWorkerTick(
         // owned settlement runs the worker cleanup (jumi#1441).
         onCancel: () => cancelSettler.settle(),
         onRecovery: () => rependWorkerProvenance(store, row.id),
-        onExhausted: async (reason) => {
-          try {
-            await store.saveResult(row.id, leasedBy, { kind: "error", error: reason, harnessMode: "pi" });
-            cancelSettler.noteTerminalWriteAttempt();
-            const published = await store.markPublished(row.id, leasedBy, { state: "skipped", reason });
-            if (published.cancelled) {
-              // A cancel that landed between the tick's cancel poll and this
-              // write settled the row cancelled atomically: it still owes the
-              // worker cancel cleanup and must not record a sit or completion.
-              // A lost-ack throw from `markPublished` instead reaches the
-              // tick recovery, whose settler call is gated on the attempted
-              // write noted above and reruns this cleanup exactly once. A
-              // proven fence refusal clears that noted attempt instead:
-              // this worker committed nothing, so a later cancelled reread
-              // must not attribute another actor's settlement to it.
-              await cancelSettler.cleanupAfterProvenCancel();
-              return true;
-            }
-            await rememberSitBestEffort(store.sits, row.owner, row.repo, row.issueNumber ?? 0, reason, logger);
-            recordJobCompleted(row.kind, "skipped");
-            logger(`visibility-exhausted ${row.jobKey}: ${reason}`);
-            await abandonWorkerProvenance(store, row.id, "github rate-limit exhausted without push");
-            return true;
-          } catch (exhaustErr) {
-            // The settler owns the post-attempt proof reset: a proven
-            // fence refusal clears the noted attempt, and an unknown
-            // outcome rereads against the same-work cancelled predicate
-            // (a failed reread there keeps the attempt for the tick
-            // recovery's gated settler call).
-            await cancelSettler.noteTerminalWriteFailure(exhaustErr);
-            logger(`worker visibility exhaust failed ${row.jobKey}: ${errorMessage(exhaustErr)}`);
-            return false;
-          }
-        },
+        onExhausted: (reason) =>
+          settleWorkerVisibilityExhausted({
+            store,
+            api,
+            config,
+            row,
+            leasedBy,
+            reason,
+            logger,
+            cancelSettler,
+          }),
       },
       err
     );
@@ -1022,14 +1005,45 @@ export async function processWorkerTick(
     // settle is durably confirmed; an unsettled write runs no cleanup and
     // leaves the lease to ordinary recovery.
     abortAndKill();
-    try {
-      await store.markCancelled(rowId, leasedBy);
-    } catch (err) {
-      logger(`cancel settle failed ${jobKey}: ${errorMessage(err)}`);
-      return true;
-    }
     if (!row) return true;
-    await finishCancelledWorkerCleanup({ api, store, config, row: { ...row, owner, repo, issueNumber }, logger });
+    let cleanupRow: ReviewJobRecord | undefined;
+    try {
+      const ack = (await store.markCancelled(rowId, leasedBy)) as unknown;
+      if (ack === false) {
+        // Proven fence refusal: this worker committed nothing, so a later
+        // cancelled reread belongs to another actor and gets no cleanup.
+        logger(`cancel settle refused ${jobKey}: refused by ledger`);
+        return true;
+      }
+      cleanupRow = { ...row, owner, repo, issueNumber };
+    } catch (err) {
+      if (isMarkCancelledRefusedError(err)) {
+        // Proven fence refusal: this worker committed nothing, so a later
+        // cancelled reread belongs to another actor and gets no cleanup.
+        logger(`cancel settle refused ${jobKey}: ${errorMessage(err)}`);
+        return true;
+      }
+      logger(`cancel settle failed ${jobKey}: ${errorMessage(err)}`);
+      try {
+        const fresh = await store.get(rowId);
+        if (fresh?.state === "cancelled" && sameWork(fresh, row)) cleanupRow = fresh;
+        else {
+          if (fresh?.state === "leased" && fresh.leasedBy === leasedBy) {
+            try {
+              await store.expireLease(rowId, leasedBy, new Date());
+            } catch (expireErr) {
+              logger(`cancel settle expire failed ${jobKey}: ${errorMessage(expireErr)}`);
+            }
+          }
+          return true;
+        }
+      } catch (readErr) {
+        logger(`cancel settle reread failed ${jobKey}: ${errorMessage(readErr)}`);
+        return true;
+      }
+    }
+    if (!cleanupRow) return true;
+    await finishCancelledWorkerCleanup({ api, store, config, row: cleanupRow, logger });
     return true;
   }
 
@@ -1293,6 +1307,8 @@ export async function processWorkerTick(
                 blockingQuestionAuthors: effectiveConfig.blockingQuestionAuthors,
                 ignoreConflictsLabel: effectiveConfig.ignoreConflictsLabel,
                 forgeKind: effectiveConfig.forge,
+                strictRefresh: job.strictRefresh === true,
+                mergeOnly: job.mergeOnly === true,
                 verifyEnabled: effectiveConfig.verifyEnabled,
                 verifyTimeoutMaxMs: effectiveConfig.verifyTimeoutMaxMs,
                 verifyAttemptsMax: effectiveConfig.verifyAttemptsMax,
@@ -1300,8 +1316,12 @@ export async function processWorkerTick(
                 deployment: extras.piDeployment ?? pi.loadPiDeployment(),
                 prevError: row.error,
                 isCancelRequested: () => store.isCancelRequested(rowId),
+                isDueLeaseCurrent: () => dueLeaseCurrent(store, rowId, leasedBy, row.payload),
                 ...(repoPickup !== undefined ? { pickupLabel: repoPickup } : {}),
-                save: (persisted) => store.saveResult(rowId, leasedBy, persisted),
+                save: async (persisted) => {
+                  const ack = (await store.saveResult(rowId, leasedBy, persisted)) as unknown;
+                  if (ack === false) throw new Error("save refused by ledger");
+                },
                 abortSignal: abort.signal,
                 ...(extras.processShutdownSignal ? { processShutdownSignal: extras.processShutdownSignal } : {}),
                 provenance: store.provenance,
@@ -1624,6 +1644,22 @@ export async function processWorkerTick(
     return "processed";
   } catch (err) {
     stopHeartbeat();
+    // Shared worker infra settlement wiring for the PR-read deferral below
+    // and the generic infra failure further down; only row/err/runner and
+    // the optional PR-read fields differ per call.
+    const settleWorkerInfra = (
+      o: Omit<WorkerInfraSettleOpts, "store" | "api" | "config" | "leasedBy" | "nowMs" | "logger" | "skipLatches">
+    ) =>
+      settleWorkerInfraFailure({
+        store,
+        api,
+        config,
+        leasedBy,
+        logger,
+        skipLatches: workerSkipLatches,
+        nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+        ...o,
+      });
     // Terminal-aware provenance: requeues keep `pending` (fail-closed for retry); terminal exits abandon.
     if (await settleObservedCancel(row.owner, row.repo, row.issueNumber ?? 0, row.jobKey).catch(() => false)) {
       await abandonWorkerProvenance(store, row.id, "job cancelled");
@@ -1693,6 +1729,34 @@ export async function processWorkerTick(
       return "processed";
     }
     if (await handleWorkerVisibilityTickError(err)) return "processed";
+    // GitHub PR-read deferral (jumi#1445): no model ran, so neither the
+    // infra breaker nor a success is recorded; the shared infra ladder
+    // requeues or exhausts with the PR-read reason.
+    if (
+      await handleGithubPrReadTickError(
+        {
+          store,
+          row,
+          leasedBy,
+          nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+          role: "worker",
+          logger,
+          onRecovery: () => rependWorkerProvenance(store, row.id),
+          settle: async (current, prReadErr) =>
+            settleWorkerInfra({
+              row: current,
+              err: prReadErr,
+              failedRunner: null,
+              exhaustReason: GITHUB_PR_READ_EXHAUSTED_REASON,
+              expectedGeneration: payloadGenerationOf(row.payload),
+              retryAfterMs: prReadErr.retryAfterMs,
+            }),
+        },
+        err
+      )
+    ) {
+      return "processed";
+    }
     {
       const baseMessage = errorMessage(err);
       const triedSuffix = describeTriedRunnersSuffix(err);
@@ -1709,8 +1773,10 @@ export async function processWorkerTick(
         role: "worker",
       });
       if (credit === "cancelled") {
-        await settleObservedCancel(row.owner, row.repo, row.issueNumber ?? 0, row.jobKey);
-        await rependWorkerProvenance(store, row.id);
+        await settleObservedCancel(row.owner, row.repo, row.issueNumber ?? 0, row.jobKey).catch((cancelErr) => {
+          logger(`worker cancel settle failed ${row.jobKey}: ${errorMessage(cancelErr)}`);
+        });
+        await abandonWorkerProvenance(store, row.id, "job cancelled");
         return "processed";
       }
       if (credit === "handled") {
@@ -1833,18 +1899,7 @@ export async function processWorkerTick(
       const failedRunner = failedRunnerNameForWorkerRetry(config, err);
       if (extras.breaker) extras.breaker.recordInfra();
       else await store.recordRoleInfra("worker");
-      await settleWorkerInfraFailure({
-        store,
-        api,
-        config,
-        row,
-        leasedBy,
-        err,
-        failedRunner,
-        nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
-        logger,
-        skipLatches: workerSkipLatches,
-      });
+      await settleWorkerInfra({ row, err, failedRunner });
       return "processed";
     }
     if (extras.breaker) extras.breaker.recordModelReached();

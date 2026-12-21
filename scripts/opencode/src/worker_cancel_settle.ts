@@ -63,7 +63,7 @@ export interface OwnedWorkerCancelSettler {
   cleanupAfterProvenCancel: () => Promise<void>;
 }
 
-function sameWork(current: ReviewJobRecord, row: ReviewJobRecord): boolean {
+export function sameWork(current: ReviewJobRecord, row: ReviewJobRecord): boolean {
   return (
     current.id === row.id &&
     current.owner === row.owner &&

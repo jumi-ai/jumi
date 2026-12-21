@@ -11,7 +11,6 @@ import {
 import {
   buildOverrideIssueComment,
   buildOverrideReleasePrefix,
-  buildPromoteRefs,
   buildReleaseBlockedBody,
   CANDIDATE_STATUS_CONTEXTS,
   categorizeInconclusive,
@@ -30,7 +29,6 @@ import {
   getCommitStatusStates,
   getLatestReleaseTag,
   isBotActor,
-  isHeadReleased,
   isOverrideActorAllowed,
   isSafeNightlyCron,
   issueBodyFromEvaluation,
@@ -100,14 +98,6 @@ function trials(
     ...(verdict === "inconclusive" ? { inconclusiveReason: reason ?? "eval timeout" } : {}),
   }));
 }
-
-describe("head already released is a no-op", () => {
-  test("same sha means no-op; different sha means run", () => {
-    expect(isHeadReleased("ABC", "abc")).toBe(true);
-    expect(isHeadReleased("abc", "def")).toBe(false);
-    expect(isHeadReleased("abc", null)).toBe(false);
-  });
-});
 
 describe("candidate gate", () => {
   const head = "abc123";
@@ -901,10 +891,11 @@ describe("nightly releasable target", () => {
     expect(yaml).toContain(
       'bun src/release.ts publish-github --target-sha "${{ steps.gate.outputs.target-sha }}" --version "${{ steps.gate.outputs.version }}"'
     );
-    expect(yaml).toContain(
-      'bun src/release.ts verify-github --target-sha "${{ steps.gate.outputs.target-sha }}" --version "${{ steps.gate.outputs.version }}"'
-    );
-    expect(yaml).toContain('is-head-released "${{ steps.gate.outputs.target-sha }}"');
+    // The tag + Release readback runs inside publish-github (step 5);
+    // admission and run identity travel explicitly to both publish calls.
+    expect(yaml).not.toContain("verify-github");
+    expect(yaml).toContain('--reviewer-admission "${{ steps.gate.outputs.reviewer-admission }}"');
+    expect(yaml).toContain('--run-id "${{ github.run_id }}"');
     expect(yaml).toContain('--head-sha "${{ steps.gate.outputs.target-sha }}"');
     expect(yaml).toContain("name: nightly-eval-${{ steps.gate.outputs.target-sha }}");
     expect(yaml).toContain('--arg head "${{ steps.gate.outputs.head-sha }}"');
@@ -924,17 +915,26 @@ describe("nightly releasable target", () => {
     // The eval summary overwrites summary.json with the same target, the
     // skipped list, and the bound allocation tuple.
     expect(yaml).toContain("evaluateExit:$evaluateExit, skipped:$skipped, allocation:$allocation}");
-    // Allocation runs before the eval decision and holds before spend.
+    // Allocation runs before the eval decision and records admission;
+    // an absent GHCR ref no longer holds before spend.
     expect(yaml.indexOf("allocate-version")).toBeGreaterThan(yaml.indexOf("check-candidates"));
     expect(yaml.indexOf("allocate-version")).toBeLessThan(yaml.indexOf('gout "decision=eval"'));
+    expect(yaml).toContain('gout "reviewer-admission=$(printf');
+    expect(yaml).toContain('gout "worker-admission=$(printf');
+    expect(yaml).not.toContain("allocation-hold");
+    expect(yaml).not.toContain("missing-sides");
+    // The half-finished check runs first: before releasable-sha target
+    // selection (and thus before the already-released no-op), holding
+    // with its report carried on a dedicated output line in the body.
+    expect(yaml.indexOf("partial-release-check")).toBeLessThan(yaml.indexOf("releasable-sha"));
+    // The partial branch exits through write_summary, so its defaults
+    // and definition must exist before the check runs (set -u).
+    expect(yaml.indexOf('SKIPPED_JSON="[]"')).toBeLessThan(yaml.indexOf("partial-release-check"));
+    expect(yaml.indexOf("write_summary() {")).toBeLessThan(yaml.indexOf("partial-release-check"));
     expect(yaml).toContain('gout "decision=hold"');
-    expect(yaml).toContain("allocation-hold: proposed");
-    // The hold reason is truncated at the first colon for the issue body's
-    // `reason:` field, so the missing side(s) travel on their own output
-    // and are printed as a dedicated `missing-sides:` line in that body.
-    expect(yaml).toContain('gout "missing-sides=${MISSING_SIDES}"');
-    expect(yaml).toContain("steps.gate.outputs.missing-sides");
-    expect(yaml).toContain("printf 'missing-sides: %s\\n'");
+    expect(yaml).toContain("partial-release: $(printf");
+    expect(yaml).toContain("steps.gate.outputs.partial-report");
+    expect(yaml).toContain("printf 'partial-release: %s\\n'");
   });
 
   test("gate step outputs flatten newlines so multi-line reasons cannot break the output file", async () => {
@@ -976,57 +976,6 @@ describe("nightly releasable target", () => {
     expect(yaml).not.toContain("GITHUB_SHA: ${{ steps.gate.outputs.target-sha }}");
     expect(yaml).toContain("publish-github --target-sha");
     expect(yaml.split("bun src/release.ts releasable-sha").length - 1).toBe(1);
-  });
-});
-
-describe("buildPromoteRefs helper", () => {
-  const reviewerDigest = `sha256:${"a".repeat(64)}`;
-  const workerDigest = `sha256:${"b".repeat(64)}`;
-
-  test("real-format digests keep the sha256 prefix with version and latest targets", () => {
-    const refs = buildPromoteRefs({
-      reviewerImage: "ghcr.io/jumi-ai/jumi-reviewer",
-      reviewerDigest,
-      workerImage: "ghcr.io/jumi-ai/jumi-worker",
-      workerDigest,
-      version: "v11.9.15",
-    });
-    expect(refs.reviewer.source).toBe(`ghcr.io/jumi-ai/jumi-reviewer@${reviewerDigest}`);
-    expect(refs.reviewer.versionTag).toBe("ghcr.io/jumi-ai/jumi-reviewer:v11.9.15");
-    expect(refs.reviewer.latestTag).toBe("ghcr.io/jumi-ai/jumi-reviewer:latest");
-    expect(refs.worker.source).toBe(`ghcr.io/jumi-ai/jumi-worker@${workerDigest}`);
-    expect(refs.worker.versionTag).toBe("ghcr.io/jumi-ai/jumi-worker:v11.9.15");
-    expect(refs.worker.latestTag).toBe("ghcr.io/jumi-ai/jumi-worker:latest");
-  });
-
-  test("a digest without the sha256 prefix throws naming the image", () => {
-    const bareHex = "46b8edd0d23e23e5f746006be69b2f3ba7c251176b683cc28e3d1995693ec163";
-    expect(() =>
-      buildPromoteRefs({
-        reviewerImage: "ghcr.io/jumi-ai/jumi-reviewer",
-        reviewerDigest: bareHex,
-        workerImage: "ghcr.io/jumi-ai/jumi-worker",
-        workerDigest,
-        version: "v11.9.15",
-      })
-    ).toThrow(/reviewer/);
-  });
-
-  test("empty, wrong-length, and non-hex digests throw", () => {
-    const base = {
-      reviewerImage: "ghcr.io/jumi-ai/jumi-reviewer",
-      workerImage: "ghcr.io/jumi-ai/jumi-worker",
-      version: "v11.9.15",
-    };
-    expect(() => buildPromoteRefs({ ...base, reviewerDigest: "", workerDigest })).toThrow(/reviewer/);
-    expect(() => buildPromoteRefs({ ...base, reviewerDigest, workerDigest: "" })).toThrow(/worker/);
-    expect(() => buildPromoteRefs({ ...base, reviewerDigest: "sha256:abc", workerDigest })).toThrow(/reviewer/);
-    expect(() => buildPromoteRefs({ ...base, reviewerDigest, workerDigest: `sha256:${"z".repeat(64)}` })).toThrow(
-      /worker/
-    );
-    expect(() => buildPromoteRefs({ ...base, reviewerDigest: `sha256:${"a".repeat(63)}`, workerDigest })).toThrow(
-      /reviewer/
-    );
   });
 });
 
@@ -1092,81 +1041,52 @@ describe("nightly promotion ordering", () => {
     return next < 0 ? yaml.slice(start) : yaml.slice(start, next);
   }
 
-  test("allocation recheck and exact version readback come before publish-github; only latest creates move after, each verified", async () => {
+  test("publish-github runs steps 1-6 in order; the shell only binds candidates and admission", async () => {
     const yaml = await readFile(join(repoRoot, ".github", "workflows", "jumi-nightly-release.yml"), "utf8");
     expect(yaml).not.toContain("${pair##*:}");
     const script = await publishScript();
-    // No version-tag create exists anywhere in the publish path: the
-    // allocation recheck (check-gate-target) holds when a create would be
-    // needed, and the only imagetools creates left are the two :latest moves.
-    expect(script).not.toContain("promote-version-refs");
+    // The workflow shell performs no registry or tag writes itself: the
+    // candidate recheck and gate recheck run first, then the single
+    // publish-github entry point reserves the tag, creates/verifies the
+    // GHCR version refs, creates/verifies the Release, and moves
+    // `latest` last (all asserted over HTTP fakes in the allocation
+    // suite). No imagetools create remains in the publish path.
+    expect(script).not.toContain("imagetools create");
     expect(script).not.toContain("imagetools inspect");
+    expect(script).not.toContain("verify-github");
+    expect(script).not.toContain("version-refs");
     expect(script).toContain("check-gate-target");
-    expect(script).toContain("nightly_release.ts version-refs");
     expect(script).toContain("publish-github");
-    expect(script).toContain("'.reviewer.source'");
-    expect(script).toContain("'.worker.source'");
-    expect(script).toContain("'.reviewer.latestTag'");
-    expect(script).toContain("'.worker.latestTag'");
+    expect(script).toContain('--run-id "${{ github.run_id }}"');
+    expect(script).toContain('--run-attempt "${{ github.run_attempt }}"');
+    const bindingIndex = script.indexOf("check-publication-binding");
     const gateIndex = script.indexOf("check-gate-target");
-    const versionRefsIndex = script.indexOf("nightly_release.ts version-refs");
     const publishIndex = script.indexOf("bun src/release.ts publish-github");
-    const verifyIndex = script.indexOf("verify-github --target-sha");
-    const firstCreate = script.indexOf("imagetools create");
-    const lastCreate = script.lastIndexOf("imagetools create");
-    const reviewerLatestVerify = script.indexOf("verify-image-ref", firstCreate);
-    const workerLatestVerify = script.lastIndexOf("verify-image-ref");
-    const versionTagIndex = script.indexOf("VERSION_TAG");
-    const latestTagIndex = script.lastIndexOf("LATEST_TAG");
-    expect(gateIndex).toBeGreaterThan(-1);
-    expect(publishIndex).toBeGreaterThan(-1);
-    expect(verifyIndex).toBeGreaterThan(publishIndex);
-    // Version readback finishes before publish-github; each :latest move
-    // is verified before the next dependent action.
-    expect(gateIndex).toBeLessThan(versionRefsIndex);
-    expect(versionRefsIndex).toBeLessThan(publishIndex);
-    expect(firstCreate).toBeGreaterThan(verifyIndex);
-    expect(script.match(/imagetools create/g) ?? []).toHaveLength(2);
-    expect(script.match(/verify-image-ref/g) ?? []).toHaveLength(2);
-    expect(script.match(/--ref latest/g) ?? []).toHaveLength(2);
-    expect(reviewerLatestVerify).toBeGreaterThan(firstCreate);
-    expect(lastCreate).toBeGreaterThan(reviewerLatestVerify);
-    expect(workerLatestVerify).toBeGreaterThan(lastCreate);
-    expect(versionTagIndex).toBeGreaterThan(versionRefsIndex);
-    expect(versionTagIndex).toBeLessThan(publishIndex);
-    expect(latestTagIndex).toBeGreaterThan(publishIndex);
-    expect(lastCreate).toBeGreaterThan(publishIndex);
+    expect(bindingIndex).toBeGreaterThan(-1);
+    expect(gateIndex).toBeGreaterThan(bindingIndex);
+    expect(publishIndex).toBeGreaterThan(gateIndex);
+    // Admission state is bound into both rechecks.
+    expect(script.match(/--reviewer-admission/g) ?? []).toHaveLength(2);
+    expect(script.match(/--worker-admission/g) ?? []).toHaveLength(2);
   });
 
-  test("binding check precedes promotion; readback precedes latest; close requires success", async () => {
+  test("binding check precedes the gate recheck; close requires success", async () => {
     const yaml = await readFile(join(repoRoot, ".github", "workflows", "jumi-nightly-release.yml"), "utf8");
     const script = await publishScript();
     const bindingIndex = script.indexOf("check-publication-binding");
     const gateIndex = script.indexOf("check-gate-target");
-    const versionRefsIndex = script.indexOf("nightly_release.ts version-refs");
-    const firstCreate = script.indexOf("imagetools create");
     const publishIndex = script.indexOf("publish-github --target-sha");
-    const verifyIndex = script.indexOf("verify-github --target-sha");
-    const latestIndex = script.indexOf("REVIEWER_LATEST_TAG", publishIndex);
     expect(bindingIndex).toBeGreaterThan(-1);
     expect(bindingIndex).toBeLessThan(gateIndex);
-    expect(gateIndex).toBeLessThan(versionRefsIndex);
-    expect(bindingIndex).toBeLessThan(firstCreate);
+    expect(gateIndex).toBeLessThan(publishIndex);
     expect(script).toContain(
       "--candidate-reviewer-digest \"$(printf '%s' \"${CANDIDATES}\" | jq -r '.reviewer.digest')\""
     );
-    // The allocation recheck and exact version readback finish before the
-    // single GitHub publisher runs; :latest creates come after readback.
-    expect(versionRefsIndex).toBeLessThan(publishIndex);
-    expect(firstCreate).toBeGreaterThan(verifyIndex);
-    expect(verifyIndex).toBeGreaterThan(publishIndex);
-    expect(latestIndex).toBeGreaterThan(verifyIndex);
-    // The versioned refs are built from the gate digests by version-refs,
-    // and publish-github receives the same bound digests.
+    // publish-github receives the same bound digests and admission.
     expect(script).toContain('--reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}"');
     expect(script).toContain('--worker-digest "${{ steps.gate.outputs.worker-digest }}"');
     // The rolling blocker closes only on a fully successful publish step
-    // (which includes readback and both :latest promotions).
+    // (which includes steps 1-6 and both :latest moves inside it).
     expect(yaml).toContain("if: success() && steps.eval.outputs.outcome == 'pass'");
     const closeIndex = yaml.indexOf("- name: Close the rolling issue on a passing night");
     const publishStepIndex = yaml.indexOf("- name: Publish the release and promote the tested digests");

@@ -8,6 +8,7 @@
 
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { githubPrReadWaitErrorFrom } from "./github_pr_read.ts";
 import {
   buildPullRequestBody,
   buildRefreshedWorkerPrBody,
@@ -20,6 +21,8 @@ import {
   seedPullRequestDescription,
   wrapJumiPrBody,
 } from "./implement.ts";
+import { dueGithubPrReadRetryValidation } from "./pi_pool_hold.ts";
+import { PiClosedPrSkip } from "./pi_pr_close.ts";
 import type { IssueApi, Pull } from "./ports.ts";
 import { isOwnerFileUnreadableError, loadRepoConventions } from "./repo_settings.ts";
 import type { RunnerStamp } from "./runners.ts";
@@ -81,6 +84,12 @@ export async function preparePiWorkerPrSeed(opts: {
   defaultBranch?: string;
   /** Fresh PR detail already validated by a visibility-deferred due lease. */
   pr?: Pull | undefined;
+  /**
+   * Ordinary GitHub follow-up PR-read deferral context (jumi#1445): when
+   * eligible, a qualifying detail failure throws `GithubPrReadWaitError`
+   * with its evidence intact instead of the fail-open undefined seed.
+   */
+  prReadRetry?: { eligible: boolean; prevError?: string | null | undefined; headSha?: string | undefined } | undefined;
   workdir: string;
   log: (message: string) => void;
 }): Promise<{ prSeed: string | null | undefined; closingKeyword: string | undefined; pr: Pull | undefined }> {
@@ -93,6 +102,25 @@ export async function preparePiWorkerPrSeed(opts: {
       return { prSeed: undefined, closingKeyword: undefined, pr: undefined };
     }
     pr = live;
+    if (opts.pr === undefined && opts.prReadRetry?.eligible) {
+      // Due infra-retry lease: the seed read must present well-formed
+      // detail on the stored head. Malformed detail keeps the fail-open
+      // undefined seed (the caller then fails ordinarily); confirmed
+      // obsolete detail takes the existing skip signal.
+      const validation = dueGithubPrReadRetryValidation(
+        opts.prReadRetry.prevError,
+        live,
+        opts.prReadRetry.headSha ?? "",
+        opts.prNumber
+      );
+      if (validation?.status === "malformed") {
+        opts.log(
+          `pi pr seed unavailable for ${opts.owner}/${opts.repo}#${opts.prNumber}: pull request detail malformed (${validation.reason})`
+        );
+        return { prSeed: undefined, closingKeyword: undefined, pr: undefined };
+      }
+      if (validation?.status === "obsolete") throw new PiClosedPrSkip(validation.reason);
+    }
     try {
       // Null/omitted bodies normalize to empty (GitHub) / empty input (Gitea).
       const raw: unknown = (live as unknown as { body?: unknown }).body;
@@ -108,6 +136,12 @@ export async function preparePiWorkerPrSeed(opts: {
       prSeed = undefined;
     }
   } catch (err) {
+    if (err instanceof PiClosedPrSkip) throw err;
+    // Keep qualifying evidence through seed preparation (jumi#1445): a
+    // GitHub PR-detail 5xx/timeout at this read defers the leased row
+    // instead of collapsing into the fail-open undefined seed.
+    const wait = githubPrReadWaitErrorFrom(err, opts.prReadRetry?.eligible === true);
+    if (wait) throw wait;
     opts.log(`pi pr seed unavailable for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${errorMessage(err)}`);
     return { prSeed: undefined, closingKeyword: undefined, pr: undefined };
   }
