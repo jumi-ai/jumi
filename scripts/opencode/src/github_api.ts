@@ -44,8 +44,8 @@ import {
 import { loginEqualsNonEmpty } from "./util/login.ts";
 
 export type GithubAuth = {
-  getInstallationToken(target?: GithubTokenTarget): Promise<string>;
-  refreshInstallationToken?(target?: GithubTokenTarget): Promise<string>;
+  getInstallationToken(target?: GithubTokenTarget, signal?: AbortSignal): Promise<string>;
+  refreshInstallationToken?(target?: GithubTokenTarget, signal?: AbortSignal): Promise<string>;
   rememberInstallation?(installationId: string, owner?: string, repo?: string): void;
 };
 
@@ -725,21 +725,24 @@ export class GithubAPI {
     this.auth?.rememberInstallation?.(installationId, owner, repo);
   }
 
-  async gitAccessToken(opts?: { refresh?: boolean } & GithubTokenTarget): Promise<string> {
+  async gitAccessToken(opts?: { refresh?: boolean; signal?: AbortSignal } & GithubTokenTarget): Promise<string> {
     if (this.auth) {
       const target: GithubTokenTarget = {
         ...(opts?.owner ? { owner: opts.owner } : {}),
         ...(opts?.repo ? { repo: opts.repo } : {}),
         ...(opts?.installationId ? { installationId: opts.installationId } : {}),
       };
-      if (opts?.refresh && this.auth.refreshInstallationToken) return this.auth.refreshInstallationToken(target);
-      return this.auth.getInstallationToken(target);
+      const signal = opts?.signal;
+      if (opts?.refresh && this.auth.refreshInstallationToken) {
+        return signal ? this.auth.refreshInstallationToken(target, signal) : this.auth.refreshInstallationToken(target);
+      }
+      return signal ? this.auth.getInstallationToken(target, signal) : this.auth.getInstallationToken(target);
     }
     return this.staticToken as string;
   }
 
-  private async accessToken(target?: GithubTokenTarget): Promise<string> {
-    return this.gitAccessToken(target);
+  private async accessToken(target?: GithubTokenTarget, signal?: AbortSignal): Promise<string> {
+    return this.gitAccessToken(signal ? { ...(target ?? {}), signal } : target);
   }
 
   private headerRecord(token: string): Record<string, string> {
@@ -771,7 +774,7 @@ export class GithubAPI {
   ): Promise<{ body: T; headers: Headers }> {
     const url = `${this.base}${path}`;
     const resolvedTarget = target ?? repoTargetFromPath(path);
-    const token = await this.accessToken(resolvedTarget);
+    const token = await this.accessToken(resolvedTarget, signal);
     let res: Response;
     try {
       res = await this.fetchGithub(
@@ -796,9 +799,8 @@ export class GithubAPI {
       );
     } catch (err) {
       // Only a typed/coded transport timeout from this request carries
-      // retryable evidence; token failures (above, before this request
-      // and its signal exist) and aborts keep their current handling
-      // with no attachment.
+      // retryable evidence; token failures (above, outside this try) and
+      // aborts keep their current handling with no attachment.
       if (isTypedOrCodedTimeout(err)) attachGithubPrReadEvidence(err, { method, timeout: true });
       throw err;
     }

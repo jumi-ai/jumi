@@ -157,6 +157,62 @@ describe("GitHub App installation token cache", () => {
     expect(n).toBe(2);
   });
 
+  test("getInstallationToken forwards an abort signal to the mint fetch and rejects on abort", async () => {
+    let seen: AbortSignal | null | undefined;
+    let started!: () => void;
+    const fetchStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const auth = new GithubAppAuth({
+      appId: APP_ID,
+      privateKey: pem,
+      installationId: INSTALLATION_ID,
+      now: () => NOW_MS,
+      fetchImpl: (_url, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          seen = init?.signal;
+          started();
+          if (init?.signal?.aborted) {
+            reject(init.signal.reason);
+            return;
+          }
+          init?.signal?.addEventListener("abort", () =>
+            reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError"))
+          );
+        }),
+    });
+
+    const controller = new AbortController();
+    const pending = auth.getInstallationToken({}, controller.signal);
+    await fetchStarted;
+    controller.abort();
+    await expect(pending).rejects.toBeDefined();
+    expect(seen).toBe(controller.signal);
+  });
+
+  test("installation lookup forwards the abort signal and omitted signals stay omitted", async () => {
+    const signals: Array<AbortSignal | null | undefined> = [];
+    const auth = new GithubAppAuth({
+      appId: APP_ID,
+      privateKey: pem,
+      now: () => NOW_MS,
+      fetchImpl: async (url, init) => {
+        signals.push(init?.signal);
+        if (String(url).endsWith("/installation")) return Response.json({ id: 321 });
+        return fixtureResponse({ token: "ghs_looked_up" });
+      },
+    });
+
+    const controller = new AbortController();
+    expect(await auth.getInstallationToken({ owner: "kirmanak", repo: "jumi" }, controller.signal)).toBe(
+      "ghs_looked_up"
+    );
+    expect(signals).toEqual([controller.signal, controller.signal]);
+
+    await auth.refreshInstallationToken({ owner: "kirmanak", repo: "jumi" });
+    expect(signals).toEqual([controller.signal, controller.signal, undefined]);
+  });
+
   test("non-JSON token response and HTTP errors fail closed", async () => {
     const cases: Response[] = [
       new Response("ok", { status: 201, headers: { "Content-Type": "text/plain" } }),
