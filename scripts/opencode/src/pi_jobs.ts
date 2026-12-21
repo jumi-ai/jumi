@@ -2029,9 +2029,17 @@ export async function runPiWorkerJob(
     ...(followUpGateState?.snapshot ? { snapshotSettings: followUpGateState.snapshot.settings } : {}),
     log,
   });
+  // Task check (jumi#1466): the existing live-head decision already
+  // settled whether this admitted follow-up carries feedback work
+  // (`followUpGateState`); CI-only runs (including cap-suppressed
+  // feedback) and merge-only refresh get none of the new instructions.
+  // Implement jobs take the common check inside `piWorkerPrompt` itself.
+  const hasFeedbackTaskCheck = followUpGateState?.hasFeedbackWork === true && opts.mergeOnly !== true;
   const workerPromptBase = piRepoSetupBlock
-    ? `${piWorkerPrompt(opts.kind, opts, ...(opts.kind === "follow-up" ? [followUpFeedback] : [undefined]), taskFile)}\n${piRepoSetupBlock}\n`
-    : piWorkerPrompt(opts.kind, opts, ...(opts.kind === "follow-up" ? [followUpFeedback] : [undefined]), taskFile);
+    ? `${piWorkerPrompt(opts.kind, opts, ...(opts.kind === "follow-up" ? [followUpFeedback] : [undefined]), taskFile, { hasFeedbackWork: hasFeedbackTaskCheck })}\n${piRepoSetupBlock}\n`
+    : piWorkerPrompt(opts.kind, opts, ...(opts.kind === "follow-up" ? [followUpFeedback] : [undefined]), taskFile, {
+        hasFeedbackWork: hasFeedbackTaskCheck,
+      });
   const workerPrompt = buildPiWorkerPromptWithVerify(
     piWorkerReviewRules ? `${workerPromptBase}\n${piWorkerReviewRules}\n` : workerPromptBase,
     loadedVerify
