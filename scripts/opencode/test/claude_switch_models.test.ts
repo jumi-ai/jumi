@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { CLAUDE_SWITCH_MODELS_OFF_SETTINGS_JSON } from "../src/claude_refusal.ts";
+import {
+  CLAUDE_SWITCH_MODELS_OFF_SETTINGS_JSON,
+  checkClaudeRefusal,
+  createClaudeStreamInspection,
+  inspectClaudeStreamEvent,
+} from "../src/claude_refusal.ts";
 import { judgeSwitchModelsOff } from "../src/claude_switch_probe.ts";
 import { makeIssueApi, makeReviewApi } from "../src/forge_fake.ts";
 import { implementIssue } from "../src/implement.ts";
@@ -14,6 +19,7 @@ import {
   PI_CLAUDE_POOL,
   PI_CLAUDE_PROVIDER,
 } from "../src/pi_claude.ts";
+import { parsePiClaudeHelperStream } from "../src/pi_claude_stream.ts";
 import { type PiJobSeams, runPiReviewJob, runPiWorkerJob } from "../src/pi_jobs.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import type { ReviewApi } from "../src/review.ts";
@@ -594,6 +600,41 @@ describe("legacy Claude safety-flag refusal", () => {
       expect(gitCalls.some((args) => args[0] === "commit")).toBe(false);
       expect(api.callsTo("createPullRequest")).toHaveLength(0);
     });
+  });
+});
+
+describe("Claude refusal stream classification", () => {
+  test("bare error results set errorResult without being classified as safety refusals", () => {
+    const state = createClaudeStreamInspection();
+    inspectClaudeStreamEvent(
+      { type: "result", subtype: "error_max_turns", is_error: true, result: "max turns" },
+      state
+    );
+    expect(state.errorResult).toBe(true);
+    expect(state.refused).toBe(false);
+    expect(checkClaudeRefusal({ requestedModel: "claude-opus-5-5", inspection: state }).refusal).toBeUndefined();
+
+    const piParsed = parsePiClaudeHelperStream(
+      JSON.stringify({ type: "result", subtype: "error_max_turns", is_error: true, result: "max turns" }),
+      "claude-opus-5-5"
+    );
+    expect(piParsed.errorResult).toBe(true);
+    expect(piParsed.refusal).toBeUndefined();
+  });
+
+  test("error results carrying a refusal stop reason are classified as refusals", () => {
+    const state = createClaudeStreamInspection();
+    inspectClaudeStreamEvent({ type: "result", is_error: true, stop_reason: "refusal", result: "flagged" }, state);
+    expect(state.refused).toBe(true);
+    expect(checkClaudeRefusal({ requestedModel: "claude-opus-5-5", inspection: state }).refusal?.reason).toBe(
+      "refusal"
+    );
+
+    const piParsed = parsePiClaudeHelperStream(
+      JSON.stringify({ type: "result", is_error: true, stop_reason: "refusal", result: "flagged" }),
+      "claude-opus-5-5"
+    );
+    expect(piParsed.refusal?.reason).toBe("refusal");
   });
 });
 

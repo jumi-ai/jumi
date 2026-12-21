@@ -15,6 +15,7 @@ import {
   inspectClaudeStreamEvent,
 } from "./claude_refusal.ts";
 import { type PiClaudeUsage, piClaudeUsageFromPayload } from "./pi_claude_failures.ts";
+import { isRecord } from "./util/object.ts";
 
 export interface PiClaudeStreamUsage extends PiClaudeUsage {
   reasoningTokens?: number;
@@ -28,10 +29,6 @@ export interface PiClaudeParsedStream {
   errorResult: boolean;
   /** True when the requested model was an alias, so the Opus usage check was skipped. */
   aliasSkipped: boolean;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function nonNegative(value: unknown): number | undefined {

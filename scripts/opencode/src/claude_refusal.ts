@@ -23,6 +23,8 @@
  * `result` event with `is_error: true` and `stop_reason: "refusal"`.
  */
 
+import { isRecord } from "./util/object.ts";
+
 /** Command-line settings JSON every Claude spawn passes; outranks HOME and checkout files. */
 export const CLAUDE_SWITCH_MODELS_OFF_SETTINGS_JSON = JSON.stringify({ switchModelsOnFlag: false });
 
@@ -60,10 +62,6 @@ export interface ClaudeStreamInspection {
 
 export function createClaudeStreamInspection(): ClaudeStreamInspection {
   return { refused: false, errorResult: false, usageModels: [] };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function textField(record: Record<string, unknown>, ...names: string[]): string | undefined {
@@ -116,10 +114,9 @@ function inspectStopDetails(state: ClaudeStreamInspection, details: unknown): vo
 
 function isRefusalErrorResult(event: Record<string, unknown>): boolean {
   const stop = textField(event, "stop_reason", "stopReason");
-  if (stop && stop.toLowerCase() !== "refusal") return false;
+  if (stop?.toLowerCase() === "refusal") return true;
   const apiErrorType = textField(event, "api_error_type", "apiErrorType");
-  if (apiErrorType && apiErrorType.toLowerCase() !== "refusal") return false;
-  return true;
+  return apiErrorType?.toLowerCase() === "refusal";
 }
 
 /**

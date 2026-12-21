@@ -36,7 +36,7 @@
 
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { type ClaudeRefusal, formatClaudeRefusalLog } from "./claude_refusal.ts";
+import { formatClaudeRefusalLog } from "./claude_refusal.ts";
 import { EngineFailedError } from "./engine.ts";
 import {
   attachmentsTrackedReason,
@@ -284,9 +284,8 @@ async function depsForRoute(
 }
 
 function logPiClaudeRefusal(log: (message: string) => void, route: PiResolvedRoute, result: PiAdapterResult): void {
-  if (result.kind !== "policy") return;
-  const refusal: ClaudeRefusal = result.claudeRefusal ?? { reason: "refusal", requestedModel: route.model };
-  log(formatClaudeRefusalLog(refusal, route.name));
+  if (result.kind !== "policy" || !result.claudeRefusal) return;
+  log(formatClaudeRefusalLog(result.claudeRefusal, route.name));
 }
 
 /**
