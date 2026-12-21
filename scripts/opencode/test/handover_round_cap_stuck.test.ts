@@ -18,6 +18,7 @@ import { kickReasonOf } from "../src/kick.ts";
 import { ownerUnreadableError } from "../src/repo_settings_owner.ts";
 import { recordPendingHandover, resumePendingHandoffs } from "../src/review_handover_pending.ts";
 import { MemoryReviewJobStore, type ReviewJobRecord } from "../src/review_jobs.ts";
+import { createCapIssueSession } from "../src/round_cap_issue.ts";
 import { stuckMarker } from "../src/stuck.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
 import {
@@ -35,7 +36,10 @@ import {
 
 const openCapIssueFor = async (_owner: string, _repo: string, number: number) =>
   makeIssue({ number, state: "open", labels: [{ name: "jumi" }] });
-const openCapIssueCheck = async () => true;
+const openCapIssueSession = () =>
+  createCapIssueSession({
+    lookup: async (_owner: string, _repo: string, number: number) => ({ number, state: "open" }),
+  });
 
 const OWNER = "kirmanak";
 const REPO = "demo";
@@ -2104,7 +2108,7 @@ describe("round-cap fail-closed follow-ups (#1440 round 5)", () => {
         },
       },
     };
-    const restored = await repairBoardRoundCapSits(store as never, new Set(), undefined, openCapIssueCheck);
+    const restored = await repairBoardRoundCapSits(store as never, new Set(), undefined, openCapIssueSession());
     expect(restored).toEqual([]);
     expect(remembered).toBe(false);
   });
@@ -2124,7 +2128,7 @@ describe("round-cap fail-closed follow-ups (#1440 round 5)", () => {
       store as never,
       new Set(),
       new Set([`${OWNER}/${REPO}#${ISSUE}`]),
-      openCapIssueCheck
+      openCapIssueSession()
     );
     expect(restored).toEqual([]);
     expect(remembered).toBe(false);
@@ -2141,7 +2145,7 @@ describe("round-cap fail-closed follow-ups (#1440 round 5)", () => {
         },
       },
     };
-    const restored = await repairBoardRoundCapSits(missing as never, new Set(), undefined, openCapIssueCheck);
+    const restored = await repairBoardRoundCapSits(missing as never, new Set(), undefined, openCapIssueSession());
     expect(remembered).toBe(1);
     expect(restored).toHaveLength(1);
     expect(restored[0]).toMatchObject({ owner: OWNER, repo: REPO, number: ISSUE, reason: "implement-latch" });
@@ -2158,7 +2162,9 @@ describe("round-cap fail-closed follow-ups (#1440 round 5)", () => {
         },
       },
     };
-    expect(await repairBoardRoundCapSits(failingProbe as never, new Set(), undefined, openCapIssueCheck)).toEqual([]);
+    expect(await repairBoardRoundCapSits(failingProbe as never, new Set(), undefined, openCapIssueSession())).toEqual(
+      []
+    );
     expect(rememberedOnFailure).toBe(false);
   });
 });
@@ -2296,7 +2302,7 @@ describe("round-cap sit repair atomicity and idempotence (#1461)", () => {
       await store.clearIssueSkipLatch(OWNER, REPO, ISSUE);
       return listed;
     };
-    expect(await repairBoardRoundCapSits(store, new Set(), undefined, openCapIssueCheck)).toEqual([]);
+    expect(await repairBoardRoundCapSits(store, new Set(), undefined, openCapIssueSession())).toEqual([]);
     expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
     expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({ generation: 1, skipReason: null });
   });
@@ -2313,7 +2319,7 @@ describe("round-cap sit repair atomicity and idempotence (#1461)", () => {
       }
       return original(owner, repo, number);
     };
-    expect(await repairBoardRoundCapSits(store, new Set(), undefined, openCapIssueCheck)).toEqual([]);
+    expect(await repairBoardRoundCapSits(store, new Set(), undefined, openCapIssueSession())).toEqual([]);
     expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "no-changes" });
   });
 
@@ -2323,14 +2329,46 @@ describe("round-cap sit repair atomicity and idempotence (#1461)", () => {
       makeIssueJob({ delivery: "repair-busy", mode: "follow-up", prNumber: PR, headSha: HEAD, issueNumber: ISSUE })
     );
     await busy.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
-    expect(await repairBoardRoundCapSits(busy, new Set(), undefined, openCapIssueCheck)).toEqual([]);
+    expect(await repairBoardRoundCapSits(busy, new Set(), undefined, openCapIssueSession())).toEqual([]);
     expect(await busy.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
 
     const closed = new MemoryReviewJobStore();
     await closed.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
     await closed.sits.markPullClosed?.(OWNER, REPO, ISSUE);
-    expect(await repairBoardRoundCapSits(closed, new Set(), undefined, openCapIssueCheck)).toEqual([]);
+    expect(await repairBoardRoundCapSits(closed, new Set(), undefined, openCapIssueSession())).toEqual([]);
     expect(await closed.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+  });
+
+  test("mem: repair checks closure for latched candidates concurrently", async () => {
+    let active = 0;
+    let peak = 0;
+    let started = 0;
+    let release!: () => void;
+    const bothStarted = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const store = {
+      listRoundCapLatchedIssues: async () => [
+        { owner: OWNER, repo: REPO, issueNumber: ISSUE },
+        { owner: OWNER, repo: REPO, issueNumber: ISSUE + 1 },
+      ],
+      sits: {
+        get: async () => undefined,
+        remember: async () => {},
+        isPullClosed: async () => {
+          started += 1;
+          active += 1;
+          peak = Math.max(peak, active);
+          if (started === 2) release();
+          await Promise.race([bothStarted, Bun.sleep(50)]);
+          active -= 1;
+          return false;
+        },
+      },
+    };
+    const restored = await repairBoardRoundCapSits(store as never, new Set(), new Set(), openCapIssueSession());
+    expect(peak).toBe(2);
+    expect(restored.map((sit) => sit.number).sort((a, b) => a - b)).toEqual([ISSUE, ISSUE + 1]);
   });
 });
 
@@ -2732,6 +2770,17 @@ describe("round-cap cap sits require a live open issue (#1465)", () => {
     calls.length = 0;
     await buildBoardGroups(store, "gitea", null, opts);
     expect(calls.sort((a, b) => a - b)).toEqual([ISSUE, ISSUE + 1]);
+  });
+
+  test("issue lookup budget anchors at the first check, not session creation", async () => {
+    let clock = 1_000;
+    const session = createCapIssueSession({
+      lookup: async (_o: string, _r: string, number: number) => ({ number, state: "open" }),
+      timeoutMs: 100,
+      now: () => clock,
+    });
+    clock += 60_000;
+    expect(await session.check(OWNER, REPO, ISSUE)).toMatchObject({ state: "open" });
   });
 
   test("issue lookups are time-bounded and concurrency-bounded while healthy rows stay visible", async () => {

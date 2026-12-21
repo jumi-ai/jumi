@@ -180,7 +180,13 @@ export function createCapIssueSession(opts: {
     opts.concurrency !== undefined && Number.isFinite(opts.concurrency) && opts.concurrency > 0
       ? Math.floor(opts.concurrency)
       : CAP_ISSUE_LOOKUP_CONCURRENCY;
-  const deadline = now() + budget;
+  // Anchor the lookup budget on the first check, not session creation:
+  // board assembly around the session can run unrelated storage work first.
+  let deadline: number | undefined;
+  const anchorDeadline = (): number => {
+    if (deadline === undefined) deadline = now() + budget;
+    return deadline;
+  };
   const semaphore = new CapIssueSemaphore(Math.max(1, concurrency));
   const cache = new Map<string, Promise<CapIssueResult>>();
   const lookup = opts.lookup;
@@ -188,6 +194,7 @@ export function createCapIssueSession(opts: {
     const key = `${owner.toLowerCase()}/${repo.toLowerCase()}#${issueNumber}`;
     const hit = cache.get(key);
     if (hit) return hit;
+    anchorDeadline();
     if (!lookup) {
       const missing = Promise.resolve<CapIssueResult>({ state: "unknown", why: "missing-client" });
       cache.set(key, missing);
@@ -196,7 +203,7 @@ export function createCapIssueSession(opts: {
     const pending = (async (): Promise<CapIssueResult> => {
       await semaphore.acquire();
       try {
-        const remaining = deadline - now();
+        const remaining = anchorDeadline() - now();
         if (remaining <= 0) return { state: "unknown", why: "timeout" };
         return await readCapIssue(lookup, opts.forgeKind, owner, repo, issueNumber, Math.min(budget, remaining));
       } finally {

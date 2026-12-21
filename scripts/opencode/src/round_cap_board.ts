@@ -20,30 +20,11 @@ export interface BoardCapLatchRead {
   readable?: boolean;
 }
 
-function normalizeLookupValue(value: unknown, issueNumber: number): unknown {
-  if (typeof value === "boolean") return { number: issueNumber, state: value ? "open" : "closed" };
-  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
-  const rec = value as Record<string, unknown>;
-  if (typeof rec.open === "boolean") {
-    return rec.open
-      ? rec.issue && typeof rec.issue === "object"
-        ? rec.issue
-        : { number: issueNumber, state: "open" }
-      : { number: issueNumber, state: "closed" };
-  }
-  if (rec.state === "open" && rec.issue && typeof rec.issue === "object" && rec.number === undefined) return rec.issue;
-  if (rec.state === "closed" && rec.number === undefined) return { number: issueNumber, state: "closed" };
-  return value;
-}
-
 export function createBoardCapIssueSession(
   opts: BoardCapIssueOpts | undefined,
   forgeKind: string | undefined
 ): CapIssueSession {
-  const rawLookup = opts?.capIssueFor ?? opts?.roundCapIssueFor;
-  const lookup: CapIssueRawLookup | undefined = rawLookup
-    ? async (owner, repo, issueNumber) => normalizeLookupValue(await rawLookup(owner, repo, issueNumber), issueNumber)
-    : undefined;
+  const lookup = opts?.capIssueFor ?? opts?.roundCapIssueFor;
   const timeoutMs = opts?.capIssueTimeoutMs ?? opts?.issueLookupTimeoutMs;
   return createCapIssueSession({
     ...(lookup ? { lookup } : {}),

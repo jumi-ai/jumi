@@ -5,6 +5,7 @@ import { FORGE_CAPABILITIES } from "../src/forge_capabilities.ts";
 import { TOO_MANY_FOLLOWUP_ROUNDS } from "../src/handover.ts";
 import { resumePendingHandoffs } from "../src/review_handover_pending.ts";
 import { PgReviewJobStore } from "../src/review_jobs.ts";
+import { createCapIssueSession } from "../src/round_cap_issue.ts";
 import type { SqlClient } from "../src/sql_client.ts";
 import { stuckMarker } from "../src/stuck.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
@@ -28,6 +29,11 @@ const ISSUE = 1421;
 const PR = 1171;
 const HEAD = "0123456789abcdef0123456789abcdef01234567";
 const FAILURE_MARKDOWN = "src/demo.ts:1: 🔴 bug: crash on empty input\n<!-- jumi-check: failure; 1 blocking -->";
+
+const openCapIssueSession = () =>
+  createCapIssueSession({
+    lookup: async (_owner: string, _repo: string, number: number) => ({ number, state: "open" }),
+  });
 
 interface ForgeState {
   comments: string[];
@@ -646,7 +652,7 @@ describePg("GitHub Pi round-cap settlement and kick against real postgres (#1420
       { owner: OWNER, repo: REPO, issueNumber: ISSUE, generation: 0, skipReason: TOO_MANY_FOLLOWUP_ROUNDS },
     ]);
 
-    const openCheck = async () => true;
+    const openCheck = openCapIssueSession();
     const restored = await repairBoardRoundCapSits(store, new Set(), undefined, openCheck);
     expect(restored).toHaveLength(1);
     expect(restored[0]).toMatchObject({
@@ -714,7 +720,7 @@ describePg("GitHub Pi round-cap settlement and kick against real postgres (#1420
       return listed;
     };
     try {
-      expect(await repairBoardRoundCapSits(store, new Set(), undefined, async () => true)).toEqual([]);
+      expect(await repairBoardRoundCapSits(store, new Set(), undefined, openCapIssueSession())).toEqual([]);
     } finally {
       store.listRoundCapLatchedIssues = original;
     }
@@ -731,7 +737,7 @@ describePg("GitHub Pi round-cap settlement and kick against real postgres (#1420
       return listed;
     };
     try {
-      expect(await repairBoardRoundCapSits(store, new Set(), undefined, async () => true)).toEqual([]);
+      expect(await repairBoardRoundCapSits(store, new Set(), undefined, openCapIssueSession())).toEqual([]);
     } finally {
       store.listRoundCapLatchedIssues = original;
     }
@@ -750,7 +756,7 @@ describePg("GitHub Pi round-cap settlement and kick against real postgres (#1420
       makeIssueJob({ delivery: "pg-repair-busy", mode: "follow-up", prNumber: PR, headSha: HEAD, issueNumber: ISSUE })
     );
     await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
-    expect(await repairBoardRoundCapSits(store, new Set(), undefined, async () => true)).toEqual([]);
+    expect(await repairBoardRoundCapSits(store, new Set(), undefined, openCapIssueSession())).toEqual([]);
     expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
 
     await sql.unsafe(
@@ -758,7 +764,7 @@ describePg("GitHub Pi round-cap settlement and kick against real postgres (#1420
     );
     await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
     await store.sits.markPullClosed?.(OWNER, REPO, ISSUE);
-    expect(await repairBoardRoundCapSits(store, new Set(), undefined, async () => true)).toEqual([]);
+    expect(await repairBoardRoundCapSits(store, new Set(), undefined, openCapIssueSession())).toEqual([]);
     expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
     await store.sits.clearPullClosed?.(OWNER, REPO, ISSUE);
   });

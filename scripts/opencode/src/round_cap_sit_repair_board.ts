@@ -1,76 +1,8 @@
 import { isBoardCandidateClosed } from "./board_recovery_closure.ts";
-import { type CapIssueResult, type CapIssueSession, classifyCapIssue } from "./round_cap_issue.ts";
+import type { CapIssueSession } from "./round_cap_issue.ts";
 import type { RoundCapLatchedIssue } from "./round_cap_settlement.ts";
 import type { RoundCapSitRepairInput } from "./round_cap_sit_repair.ts";
 import type { RouterSitRecord } from "./router_sits.ts";
-
-type RoundCapSitIssueCheck = (owner: string, repo: string, issueNumber: number) => Promise<boolean>;
-
-type RoundCapSitIssueCheckOption =
-  | RoundCapSitIssueCheck
-  | {
-      isOpen?: (owner: string, repo: string, issueNumber: number) => Promise<boolean>;
-      isIssueOpen?: (owner: string, repo: string, issueNumber: number) => Promise<boolean>;
-      issueOpen?: (owner: string, repo: string, issueNumber: number) => Promise<boolean>;
-      check?: (owner: string, repo: string, issueNumber: number) => Promise<CapIssueResult>;
-    };
-
-function rawIssueIsOpen(value: unknown, expectedNumber: number): boolean {
-  if (value === true) return true;
-  if (value && typeof value === "object") {
-    const rec = value as Record<string, unknown>;
-    if (rec.state === "open" && rec.issue !== null && typeof rec.issue === "object") return true;
-  }
-  return classifyCapIssue(value, undefined, expectedNumber).state === "open";
-}
-
-function resolveIssueCheck(option: RoundCapSitIssueCheckOption | undefined): RoundCapSitIssueCheck {
-  if (option === undefined) return async () => false;
-  if (typeof option === "function") {
-    return async (owner, repo, issueNumber) => {
-      try {
-        const value = await option(owner, repo, issueNumber);
-        return rawIssueIsOpen(value, issueNumber);
-      } catch {
-        return false;
-      }
-    };
-  }
-  const session = option as Partial<CapIssueSession> & {
-    isIssueOpen?: (owner: string, repo: string, issueNumber: number) => Promise<boolean>;
-    issueOpen?: (owner: string, repo: string, issueNumber: number) => Promise<boolean>;
-    check?: (owner: string, repo: string, issueNumber: number) => Promise<CapIssueResult>;
-  };
-  if (typeof session.isOpen === "function") {
-    return async (owner, repo, issueNumber) => {
-      try {
-        return (await session.isOpen!(owner, repo, issueNumber)) === true;
-      } catch {
-        return false;
-      }
-    };
-  }
-  const checkOpen = session.isIssueOpen ?? session.issueOpen;
-  if (typeof checkOpen === "function") {
-    return async (owner, repo, issueNumber) => {
-      try {
-        return (await checkOpen(owner, repo, issueNumber)) === true;
-      } catch {
-        return false;
-      }
-    };
-  }
-  if (typeof session.check === "function") {
-    return async (owner, repo, issueNumber) => {
-      try {
-        return (await session.check!(owner, repo, issueNumber))?.state === "open";
-      } catch {
-        return false;
-      }
-    };
-  }
-  return async () => false;
-}
 
 async function repairRoundCapSits(input: {
   latched: readonly RoundCapLatchedIssue[];
@@ -82,26 +14,37 @@ async function repairRoundCapSits(input: {
   /** Closed/suppressed latched issues are never resurrected (close handler cleared the sit deliberately). */
   isClosed?(entry: RoundCapLatchedIssue): Promise<boolean>;
   /** Live issue evidence: only a confirmed open issue may be restored. */
-  isIssueOpen?(entry: RoundCapLatchedIssue): Promise<boolean>;
+  issueSession?: CapIssueSession;
 }): Promise<RouterSitRecord[]> {
   const handled = new Set<string>();
-  const candidates: Array<{ entry: RoundCapLatchedIssue; key: string }> = [];
+  const unique: Array<{ entry: RoundCapLatchedIssue; key: string }> = [];
   for (const entry of input.latched) {
     const key = `${entry.owner.toLowerCase()}/${entry.repo.toLowerCase()}#${entry.issueNumber}`;
     if (handled.has(key) || input.busyKeys.has(key)) continue;
     handled.add(key);
-    try {
-      if (input.isClosed && (await input.isClosed(entry))) continue;
-    } catch {
-      continue;
-    }
-    candidates.push({ entry, key });
+    unique.push({ entry, key });
   }
+  const closedChecks = await Promise.all(
+    unique.map(async (candidate) => {
+      if (!input.isClosed) return false;
+      try {
+        return (await input.isClosed(candidate.entry)) === true;
+      } catch {
+        return true;
+      }
+    })
+  );
+  const candidates = unique.filter((_candidate, index) => closedChecks[index] !== true);
   const openChecks = await Promise.all(
     candidates.map(async (candidate) => {
-      if (!input.isIssueOpen) return false;
+      if (!input.issueSession) return false;
       try {
-        return (await input.isIssueOpen(candidate.entry)) === true;
+        const checked = await input.issueSession.check(
+          candidate.entry.owner,
+          candidate.entry.repo,
+          candidate.entry.issueNumber
+        );
+        return checked.state === "open";
       } catch {
         return false;
       }
@@ -156,8 +99,8 @@ export async function repairBoardRoundCapSits(
     };
   },
   busyKeys: ReadonlySet<string>,
-  closedKeys?: ReadonlySet<string> | RoundCapSitIssueCheckOption,
-  issueCheck?: RoundCapSitIssueCheckOption
+  closedKeys?: ReadonlySet<string>,
+  issueSession?: CapIssueSession
 ): Promise<RouterSitRecord[]> {
   try {
     const latched = await store.listRoundCapLatchedIssues?.(200);
@@ -165,22 +108,11 @@ export async function repairBoardRoundCapSits(
     if (!latched?.length || (!atomicRepair && (!store.sits.remember || typeof store.sits.get !== "function"))) {
       return [];
     }
-    const rawClosed = closedKeys as unknown;
-    const closedIsIssueCheck =
-      typeof rawClosed === "function" ||
-      (rawClosed !== null &&
-        typeof rawClosed === "object" &&
-        !(rawClosed instanceof Set) &&
-        ("isOpen" in rawClosed || "isIssueOpen" in rawClosed || "issueOpen" in rawClosed || "check" in rawClosed));
-    const effectiveClosedKeys = closedIsIssueCheck ? undefined : (closedKeys as ReadonlySet<string> | undefined);
-    const effectiveIssueCheck =
-      issueCheck ?? (closedIsIssueCheck ? (rawClosed as RoundCapSitIssueCheckOption) : undefined);
-    const closedSet = effectiveClosedKeys ? new Set(effectiveClosedKeys) : undefined;
-    const checkIssue = resolveIssueCheck(effectiveIssueCheck);
+    const closedSet = closedKeys ? new Set(closedKeys) : undefined;
     return await repairRoundCapSits({
       latched,
       busyKeys,
-      isIssueOpen: (entry: RoundCapLatchedIssue) => checkIssue(entry.owner, entry.repo, entry.issueNumber),
+      ...(issueSession ? { issueSession } : {}),
       ...(closedSet
         ? {
             isClosed: (entry: RoundCapLatchedIssue) =>
