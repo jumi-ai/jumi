@@ -119,6 +119,7 @@ import { applyMemoryRecoveryOutcome, recoveryOutcomeField, savePgRecoveryOutcome
 import type { ReviewSuggestionCounts, ReviewSuggestionTotalsRow } from "./review_suggestions.ts";
 import type { ReviewRecord } from "./review_verdict_store.ts";
 import * as roundCapSettlement from "./round_cap_settlement.ts";
+import * as roundCapSitRepair from "./round_cap_sit_repair.ts";
 import {
   CLOSED_PULLS_SCHEMA_SQL,
   MAINTAINER_WAITS_SCHEMA_SQL,
@@ -794,6 +795,7 @@ export interface ReviewJobStore {
     input: roundCapSettlement.RoundCapHandoverSettlementInput
   ): Promise<roundCapSettlement.RoundCapHandoverSettlementOutcome>;
   listRoundCapLatchedIssues(limit?: number): Promise<roundCapSettlement.RoundCapLatchedIssue[]>;
+  repairRoundCapSit(input: roundCapSitRepair.RoundCapSitRepairInput): Promise<boolean>;
   /** Targeted recovery clear: only `skip_reason` cleared, no generation bump. */
   clearMergeDefaultStuckLatchIfUnchanged(
     opts: import("./merge_default_clear.ts").MergeDefaultClearOpts
@@ -3612,6 +3614,20 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         this.kickLog.push(entry);
         return entry;
       };
+      const latchKey = issueSkipLatchKey(input.owner, input.repo, input.issueNumber);
+      const latch = this.issueSkipLatches.get(latchKey);
+      const currentGeneration = latch?.generation ?? 0;
+      if (input.expectedGeneration !== undefined && currentGeneration !== input.expectedGeneration) {
+        const entry = record(null, null, "stale-kick");
+        return {
+          status: "rejected",
+          code: "stale-kick",
+          why: "Kick is stale: the latch changed since confirmation; refresh and confirm again.",
+          terminalId: null,
+          newJobId: null,
+          kickLogId: entry.id,
+        };
+      }
       const sit = await this.sits.get(input.owner, input.repo, input.issueNumber);
       if (!sit) {
         const entry = record(null, null, "not-found");
@@ -3646,8 +3662,6 @@ export class MemoryReviewJobStore implements ReviewJobStore {
           kickLogId: entry.id,
         };
       }
-      const latchKey = issueSkipLatchKey(input.owner, input.repo, input.issueNumber);
-      const latch = this.issueSkipLatches.get(latchKey);
       if (latch?.skipReason == null || !parseSkipWhy(latch.skipReason).latches) {
         const entry = record(null, null, "not-kickable");
         return {
@@ -4075,6 +4089,9 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   }
   listRoundCapLatchedIssues(limit?: number): Promise<roundCapSettlement.RoundCapLatchedIssue[]> {
     return this.locked(() => roundCapSettlement.listRoundCapLatchedMemory(this, limit));
+  }
+  repairRoundCapSit(input: roundCapSitRepair.RoundCapSitRepairInput): Promise<boolean> {
+    return roundCapSitRepair.memoryRepairRoundCapSit(this, input);
   }
 
   clearMergeDefaultStuckLatchIfUnchanged(
@@ -7117,6 +7134,9 @@ export class PgReviewJobStore implements ReviewJobStore {
   async listRoundCapLatchedIssues(limit?: number): Promise<roundCapSettlement.RoundCapLatchedIssue[]> {
     return roundCapSettlement.pgListRoundCapLatchedIssues(this.sql, limit);
   }
+  async repairRoundCapSit(input: roundCapSitRepair.RoundCapSitRepairInput): Promise<boolean> {
+    return roundCapSitRepair.pgRepairRoundCapSit(this.sql, input);
+  }
 
   async clearMergeDefaultStuckLatchIfUnchanged(
     opts: import("./merge_default_clear.ts").MergeDefaultClearOpts
@@ -7995,6 +8015,19 @@ export class PgReviewJobStore implements ReviewJobStore {
             [input.owner, input.repo, input.issueNumber]
           )
         );
+        const skipReason = latchRows[0] ? strOrNull(latchRows[0].skip_reason) : null;
+        const currentGeneration = latchRows[0] ? num(latchRows[0].generation) : 0;
+        if (input.expectedGeneration !== undefined && currentGeneration !== input.expectedGeneration) {
+          const logged = await this.insertImplementKickLog(tx, input, "stale-kick", null, null);
+          return {
+            status: "rejected",
+            code: "stale-kick",
+            why: "Kick is stale: the latch changed since confirmation; refresh and confirm again.",
+            terminalId: null,
+            newJobId: null,
+            kickLogId: logged.id,
+          } as StuckKickOutcome;
+        }
         const sitRows = asRows<{ reason: unknown }>(
           await tx.unsafe(`SELECT reason FROM router_sits WHERE owner = $1 AND repo = $2 AND number = $3 FOR UPDATE`, [
             input.owner,
@@ -8035,7 +8068,6 @@ export class PgReviewJobStore implements ReviewJobStore {
             kickLogId: logged.id,
           } as StuckKickOutcome;
         }
-        const skipReason = latchRows[0] ? strOrNull(latchRows[0].skip_reason) : null;
         if (!parseSkipWhy(skipReason).latches) {
           const logged = await this.insertImplementKickLog(tx, input, "not-kickable", null, null);
           return {

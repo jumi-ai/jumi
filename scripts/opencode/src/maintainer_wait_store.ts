@@ -326,6 +326,33 @@ export async function pgRememberSitRow(
   }
 }
 
+/** Insert one `router_sits` row only when no case-insensitive row exists; true when inserted. */
+export async function pgRememberSitRowIfAbsent(
+  sql: SqlClient,
+  owner: string,
+  repo: string,
+  number: number,
+  reason: string
+): Promise<boolean> {
+  try {
+    const rows = asRows<{ one: unknown }>(
+      await sql.unsafe(
+        `INSERT INTO router_sits (owner, repo, number, reason, decided_at, updated_at)
+         SELECT $1::text, $2::text, $3::integer, $4::text, NOW(), NOW()
+         WHERE NOT EXISTS (
+           SELECT 1 FROM router_sits WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3
+         )
+         ON CONFLICT (owner, repo, number) DO NOTHING
+         RETURNING 1 AS one`,
+        [owner, repo, number, reason]
+      )
+    );
+    return rows.length > 0;
+  } catch (err) {
+    wrapSqlError(err);
+  }
+}
+
 /** Upsert one `closed_pulls` marker matched case-insensitively. */
 export async function pgMarkPullClosedRow(sql: SqlClient, owner: string, repo: string, number: number): Promise<void> {
   try {

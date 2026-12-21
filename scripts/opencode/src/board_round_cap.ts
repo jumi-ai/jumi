@@ -10,9 +10,10 @@ import type { IssueJobPayload, ReviewJobStore } from "./review_jobs.ts";
 import type { ReviewRecord } from "./review_verdict_store.ts";
 import { type RoundCapCloserPull, roundCapCloserEligible } from "./round_cap_closer.ts";
 import type { RoundCapLatchedIssue } from "./round_cap_settlement.ts";
+import type { RoundCapSitRepairInput } from "./round_cap_sit_repair.ts";
 import type { RouterSitRecord } from "./router_sits.ts";
 
-export type { RoundCapLatchedIssue };
+export type { RoundCapLatchedIssue, RoundCapSitRepairInput };
 
 import { TOO_MANY_FOLLOWUP_ROUNDS_REASON } from "./skip_why_texts.ts";
 import { errorMessage } from "./util/error.ts";
@@ -382,6 +383,8 @@ async function planRoundCapFeedbackKick(deps: {
   deploymentBlockingQuestionAuthors?: readonly string[];
   logger: (message: string) => void;
   actor: string;
+  /** First verified latch generation; the plan must not silently adopt a newer one. */
+  verifiedGeneration?: number;
 }): Promise<RoundCapKickPlanResult> {
   const { store, forgeApi, owner, repo, issueNumber } = deps;
   const unavailable = (err: unknown): RoundCapKickPlanResult => {
@@ -403,6 +406,17 @@ async function planRoundCapFeedbackKick(deps: {
     latch = await store.readIssueSkipLatch(owner, repo, issueNumber);
   } catch (err) {
     return unavailable(err);
+  }
+  if (
+    (deps.verifiedGeneration !== undefined && latch.generation !== deps.verifiedGeneration) ||
+    latch.skipReason !== TOO_MANY_FOLLOWUP_ROUNDS_REASON
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      error: "Kick is stale: the latch changed since confirmation; refresh and confirm again.",
+      code: "stale-kick",
+    };
   }
   if (policy.ceiling <= 0) {
     return {
@@ -595,7 +609,7 @@ async function planRoundCapFeedbackKick(deps: {
           closerPrNumber: prNumber,
           headSha,
           kind,
-          generation: latch.generation,
+          generation: deps.verifiedGeneration ?? latch.generation,
           reviewJobId: reviewRow.id,
           payload: {
             issueNumber,
@@ -631,8 +645,10 @@ async function planRoundCapFeedbackKick(deps: {
 async function repairRoundCapSits(input: {
   latched: readonly RoundCapLatchedIssue[];
   busyKeys: ReadonlySet<string>;
-  getSit(owner: string, repo: string, issueNumber: number): Promise<RouterSitRecord | undefined>;
-  remember(owner: string, repo: string, issueNumber: number): Promise<void>;
+  /** Atomic store-side repair; preferred when the store implements it. */
+  repairSit?(entry: RoundCapLatchedIssue): Promise<boolean>;
+  getSit?(owner: string, repo: string, issueNumber: number): Promise<RouterSitRecord | undefined>;
+  remember?(owner: string, repo: string, issueNumber: number): Promise<void>;
   /** Closed/suppressed latched issues are never resurrected (close handler cleared the sit deliberately). */
   isClosed?(entry: RoundCapLatchedIssue): Promise<boolean>;
 }): Promise<RouterSitRecord[]> {
@@ -646,11 +662,21 @@ async function repairRoundCapSits(input: {
         handled.add(key);
         continue;
       }
-      if (await input.getSit(entry.owner, entry.repo, entry.issueNumber)) {
+      let restoredNow = false;
+      if (input.repairSit) {
+        restoredNow = await input.repairSit(entry);
+      } else if (input.getSit && input.remember) {
+        if (await input.getSit(entry.owner, entry.repo, entry.issueNumber)) {
+          handled.add(key);
+          continue;
+        }
+        await input.remember(entry.owner, entry.repo, entry.issueNumber);
+        restoredNow = true;
+      }
+      if (!restoredNow) {
         handled.add(key);
         continue;
       }
-      await input.remember(entry.owner, entry.repo, entry.issueNumber);
     } catch {
       continue;
     }
@@ -682,6 +708,7 @@ export const STUCK_CONFLICT_EFFECT = "Clear the stuck latch and queue conflict r
 export async function repairBoardRoundCapSits(
   store: {
     listRoundCapLatchedIssues?(limit?: number): Promise<RoundCapLatchedIssue[]>;
+    repairRoundCapSit?(input: RoundCapSitRepairInput): Promise<boolean>;
     sits: {
       get?(owner: string, repo: string, number: number): Promise<RouterSitRecord | undefined>;
       remember?(owner: string, repo: string, number: number, reason: "implement-latch"): Promise<void>;
@@ -692,7 +719,10 @@ export async function repairBoardRoundCapSits(
 ): Promise<RouterSitRecord[]> {
   try {
     const latched = await store.listRoundCapLatchedIssues?.(200);
-    if (!latched?.length || !store.sits.remember || typeof store.sits.get !== "function") return [];
+    const atomicRepair = typeof store.repairRoundCapSit === "function";
+    if (!latched?.length || (!atomicRepair && (!store.sits.remember || typeof store.sits.get !== "function"))) {
+      return [];
+    }
     const closedSet = closedKeys ? new Set(closedKeys) : undefined;
     return await repairRoundCapSits({
       latched,
@@ -703,8 +733,21 @@ export async function repairBoardRoundCapSits(
               isBoardCandidateClosed(store.sits, closedSet, entry.owner, entry.repo, entry.issueNumber),
           }
         : {}),
-      getSit: (o, r, n) => store.sits.get!(o, r, n),
-      remember: (o, r, n) => store.sits.remember!(o, r, n, "implement-latch"),
+      ...(atomicRepair
+        ? {
+            repairSit: (entry: RoundCapLatchedIssue) =>
+              store.repairRoundCapSit!({
+                owner: entry.owner,
+                repo: entry.repo,
+                issueNumber: entry.issueNumber,
+                generation: entry.generation,
+                skipReason: entry.skipReason,
+              }),
+          }
+        : {
+            getSit: (o: string, r: string, n: number) => store.sits.get!(o, r, n),
+            remember: (o: string, r: string, n: number) => store.sits.remember!(o, r, n, "implement-latch"),
+          }),
     });
   } catch {
     return [];
@@ -810,6 +853,7 @@ async function prepareRoundCapFeedbackKick(input: {
     input.logger(`stuck kick stale-kick actor=${input.actor} ${owner}/${repo}#${issueNumber}: ${error}`);
     return { response: { status: 409, body: { error, code: "stale-kick" } } };
   }
+  const verifiedGeneration = latch.generation;
   if (latch.skipReason !== TOO_MANY_FOLLOWUP_ROUNDS_REASON) {
     if (!latch.skipReason || latch.skipReason.trim() === "") return undefined;
     // Another stuck latch on the GitHub factory: fence the legacy kick with
@@ -841,6 +885,7 @@ async function prepareRoundCapFeedbackKick(input: {
       : {}),
     logger: input.logger,
     actor: input.actor,
+    verifiedGeneration,
   });
   if (!planned.ok) {
     if (planned.status !== 503) {
@@ -861,7 +906,7 @@ async function prepareRoundCapFeedbackKick(input: {
       ...(planned.plan.kind === "conflict" ? { mergeable: false } : {}),
       syntheticPayload: planned.plan.payload,
       terminalReviewJobId: planned.plan.reviewJobId,
-      expectedGeneration: planned.plan.generation,
+      expectedGeneration: verifiedGeneration,
       expectedSkipReason: TOO_MANY_FOLLOWUP_ROUNDS_REASON,
     },
   };

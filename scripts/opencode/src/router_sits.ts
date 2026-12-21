@@ -208,6 +208,8 @@ export function normalizeSitReason(reason: string | null | undefined): RouterSit
 export interface RouterSitStore extends MW.MaintainerWaitMethods {
   migrate(): Promise<void>;
   remember(owner: string, repo: string, number: number, reason: RouterSitReason): Promise<void>;
+  /** Insert a sit only when no case-insensitive row exists; true when inserted. */
+  rememberIfAbsent?(owner: string, repo: string, number: number, reason: RouterSitReason): Promise<boolean>;
   clear(owner: string, repo: string, number: number): Promise<void>;
   get(owner: string, repo: string, number: number): Promise<RouterSitRecord | undefined>;
   list(): Promise<RouterSitRecord[]>;
@@ -266,6 +268,14 @@ export class MemoryRouterSitStore implements RouterSitStore {
     if (!owner || !repo || !Number.isFinite(number)) return;
     const now = Date.now();
     this.rows.set(this.key(owner, repo, number), { owner, repo, number, reason, decidedAt: now, updatedAt: now });
+  }
+
+  async rememberIfAbsent(owner: string, repo: string, number: number, reason: RouterSitReason): Promise<boolean> {
+    if (!isKickableSitReason(reason)) return false;
+    if (!owner || !repo || !Number.isFinite(number)) return false;
+    if (this.rows.has(this.key(owner, repo, number))) return false;
+    await this.remember(owner, repo, number, reason);
+    return true;
   }
 
   async clear(owner: string, repo: string, number: number): Promise<void> {
@@ -369,6 +379,12 @@ export class PgRouterSitStore implements RouterSitStore {
     if (!isKickableSitReason(reason)) return;
     if (!owner || !repo || !Number.isFinite(number)) return;
     await MW.pgRememberSitRow(this.sql, owner, repo, number, reason);
+  }
+
+  async rememberIfAbsent(owner: string, repo: string, number: number, reason: RouterSitReason): Promise<boolean> {
+    if (!isKickableSitReason(reason)) return false;
+    if (!owner || !repo || !Number.isFinite(number)) return false;
+    return MW.pgRememberSitRowIfAbsent(this.sql, owner, repo, number, reason);
   }
 
   async clear(owner: string, repo: string, number: number): Promise<void> {

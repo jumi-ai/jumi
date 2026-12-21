@@ -563,6 +563,7 @@ export interface BoardStore {
   /** Stuck skip reason per issue, when the ledger tracks it. Lets an implement-latch sit name conflict resolution. */
   readIssueSkipLatch?(owner: string, repo: string, issueNumber: number): Promise<roundCap.BoardSkipLatch>;
   listRoundCapLatchedIssues?(limit?: number): Promise<roundCap.RoundCapLatchedIssue[]>;
+  repairRoundCapSit?(input: roundCap.RoundCapSitRepairInput): Promise<boolean>;
   /** Strict-refresh slots whose retry budget is exhausted. Surfaced as needs_kick. */
   strictSlots?: {
     listNeedsKick(): Promise<
