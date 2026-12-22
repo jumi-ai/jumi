@@ -19,10 +19,10 @@ import {
 } from "./strict_refresh_deferral.ts";
 import {
   isGiteaStrictForge,
-  isGithubStrictForge,
   keepGiteaBehind,
   readGiteaBehindForPull,
   readGiteaScheduleArmed,
+  resolveStrictForgeKind,
   resolveStrictPolicyWithFallback,
   withGiteaArmed,
 } from "./strict_refresh_gitea.ts";
@@ -227,15 +227,21 @@ export async function shouldEnqueueStrictRefreshOnPush(
     log?.(`strict refresh push wake deferred for ${owner}/${repo}#${branch} (${reason}; tick retries)`);
     return true;
   };
-  const gitea = isGiteaStrictForge(api, policy as { forgeKind?: string });
-  const github = isGithubStrictForge(api, policy as { forgeKind?: string });
+  const forgeKind = resolveStrictForgeKind(api, policy);
+  const gitea = forgeKind === "gitea";
   let pulls: Pull[];
   let listing: { allBasesUsable: boolean; targetsBranch: boolean } | undefined;
   if (opts?.preloadedPulls) {
     pulls = opts.preloadedPulls;
     listing = analyzeStrictOpenPulls(pulls, branch);
   } else {
-    const read = await readStrictOpenPulls({ api, owner, repo, baseBranch: branch, gitea, github });
+    const read = await readStrictOpenPulls({
+      api,
+      owner,
+      repo,
+      baseBranch: branch,
+      ...(forgeKind !== undefined ? { forgeKind } : {}),
+    });
     if (!read.ok) {
       log?.(`strict refresh open-pull lookup failed: ${read.detail}`);
       const skipped = await skipFreeStrictPushDeferral({

@@ -5,7 +5,7 @@ import {
   type StrictRefreshTickDrainPreservation,
   type StrictRefreshTickDrainResult,
 } from "./strict_refresh_deferral.ts";
-import { isGiteaStrictForge, isGithubStrictForge } from "./strict_refresh_gitea.ts";
+import { resolveStrictForgeKind } from "./strict_refresh_gitea.ts";
 import type { StrictRefreshSlotStore } from "./strict_refresh_queue.ts";
 import {
   collectStrictFreeTargetEvidence,
@@ -37,6 +37,7 @@ export async function drainDueStrictAdmitNextOnTick(opts: {
   const { slots, api, policy, log } = opts;
   const now = opts.nowMs;
   let enqueued = 0;
+  const forgeKind = resolveStrictForgeKind(api, policy);
   try {
     const dueAdmit: Array<{ owner: string; repo: string; baseBranch: string; generation?: number }> =
       typeof slots.listAdmitNextDueFenced === "function"
@@ -54,8 +55,7 @@ export async function drainDueStrictAdmitNextOnTick(opts: {
           owner: target.owner,
           repo: target.repo,
           baseBranch: target.baseBranch,
-          gitea: isGiteaStrictForge(api, policy),
-          github: isGithubStrictForge(api, policy),
+          ...(forgeKind !== undefined ? { forgeKind } : {}),
           ...(log ? { log } : {}),
         });
         if (evidence.kind === "retire") {
