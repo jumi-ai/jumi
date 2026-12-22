@@ -16,7 +16,9 @@ import {
   PI_CLAUDE_EFFORT,
   PI_CLAUDE_ENDPOINT,
   PI_CLAUDE_MODEL,
+  PI_CLAUDE_MODELS,
   PI_CLAUDE_OPERATOR_CHECKS,
+  PI_CLAUDE_OPUS_56_MODEL,
   PI_CLAUDE_PAYER,
   PI_CLAUDE_PINNED_PI,
   PI_CLAUDE_POOL,
@@ -67,6 +69,8 @@ describe("pi claude route", () => {
     expect(route.credentialRef).toContain(PI_CLAUDE_TOKEN_ENV);
     expect(route.credentialRef).not.toMatch(/sk-ant-/i);
     expect(piClaudeProfileDefinition().effort).toBe("high");
+    expect(PI_CLAUDE_MODEL).toBe("claude-opus-5-5");
+    expect(PI_CLAUDE_OPUS_56_MODEL).toBe("claude-opus-5-6");
   });
 
   test("production argv keeps Pi owning tools and always carries model plus effort high", () => {
@@ -89,7 +93,20 @@ describe("pi claude route", () => {
     expect(argv[effortAt + 1]).toBe(PI_CLAUDE_EFFORT);
     const modelAt = argv.indexOf("--model");
     expect(argv[modelAt + 1]).toBe(PI_CLAUDE_MODEL);
+    const settingsAt = argv.indexOf("--settings");
+    expect(settingsAt).toBeGreaterThan(-1);
+    expect(JSON.parse(argv[settingsAt + 1] ?? "{}")).toEqual({
+      switchModelsOnFlag: false,
+      alwaysThinkingEnabled: true,
+    });
     expect(() => buildPiClaudeArgv({ model: PI_CLAUDE_MODEL, effort: "medium" })).toThrow(/high/);
+    const argv56 = buildPiClaudeArgv({ model: PI_CLAUDE_OPUS_56_MODEL });
+    expect(argv56[argv56.indexOf("--model") + 1]).toBe(PI_CLAUDE_OPUS_56_MODEL);
+    expect(() => buildPiClaudeArgv({ model: "opus" })).toThrow(/serves only/);
+    expect(PI_CLAUDE_MODELS).toEqual(["claude-opus-5-5", "claude-opus-5-6"]);
+    expect(PI_CLAUDE_OPERATOR_CHECKS.join("\n")).toContain(PI_CLAUDE_OPUS_56_MODEL);
+    const defaultArgv = buildPiClaudeArgv();
+    expect(defaultArgv[defaultArgv.indexOf("--model") + 1]).toBe(PI_CLAUDE_MODEL);
   });
 
   test("helper env forwards only the token on the allowlist and drops everything else", () => {
@@ -147,7 +164,7 @@ describe("pi claude route", () => {
     const route = selectPiClaudeRoute(PI_CLAUDE_ROUTE_NAME, claudeCatalog(), [PI_CLAUDE_ROUTE_NAME], {
       scope: "public",
     });
-    expect(route.model).toBe("claude-opus-5-5");
+    expect(route.model).toBe(PI_CLAUDE_MODEL);
     expect(route.effort).toBe("high");
     expect(route.payer).toBe("claude-subscription");
     expect(route.fundingPool).toBe(PI_CLAUDE_POOL);
@@ -169,20 +186,45 @@ describe("pi claude route", () => {
         { scope: "public" }
       )
     ).toThrow();
-    expect(() =>
-      selectPiClaudeRoute(
+    for (const model of [PI_CLAUDE_MODEL, PI_CLAUDE_OPUS_56_MODEL]) {
+      const selected = selectPiClaudeRoute(
         PI_CLAUDE_ROUTE_NAME,
-        { [PI_CLAUDE_ROUTE_NAME]: { ...PI_CLAUDE_PROFILE, model: "claude-opus-4-6" } },
+        { [PI_CLAUDE_ROUTE_NAME]: { ...PI_CLAUDE_PROFILE, model } },
         [PI_CLAUDE_ROUTE_NAME],
         { scope: "public" }
-      )
-    ).toThrow();
+      );
+      expect(selected.model).toBe(model);
+    }
+    for (const model of ["opus", "claude-sonnet-5-6", "claude-opus-4-6"]) {
+      expect(() =>
+        selectPiClaudeRoute(
+          PI_CLAUDE_ROUTE_NAME,
+          { [PI_CLAUDE_ROUTE_NAME]: { ...PI_CLAUDE_PROFILE, model } },
+          [PI_CLAUDE_ROUTE_NAME],
+          { scope: "public" }
+        )
+      ).toThrow();
+    }
   });
 
   test("every request asserts model and effort high", async () => {
     expect(() => assertPiClaudeRequest({ id: "other" }, {})).toThrow();
+    expect(() => assertPiClaudeRequest({ id: "claude-opus-5-6" }, {}, undefined, PI_CLAUDE_MODEL)).toThrow(/5-5/);
     expect(() => assertPiClaudeRequest({ id: PI_CLAUDE_MODEL }, { effort: "medium" })).toThrow(/high/);
+    expect(() => assertPiClaudeRequest({ id: PI_CLAUDE_OPUS_56_MODEL }, { thinkingLevel: "off" })).toThrow();
+    expect(() =>
+      assertPiClaudeRequest(
+        { id: PI_CLAUDE_OPUS_56_MODEL },
+        {},
+        { model: PI_CLAUDE_OPUS_56_MODEL, thinking: { type: "disabled" } }
+      )
+    ).toThrow(/thinking-off/);
+    expect(() => assertPiClaudeRequest({ id: PI_CLAUDE_OPUS_56_MODEL }, { reasoning: { enabled: false } })).toThrow(
+      /thinking-off/
+    );
     assertPiClaudeRequest({ id: PI_CLAUDE_MODEL }, {});
+    assertPiClaudeRequest({ id: PI_CLAUDE_OPUS_56_MODEL }, {});
+    assertPiClaudeRequest({ id: PI_CLAUDE_OPUS_56_MODEL }, {}, undefined, PI_CLAUDE_OPUS_56_MODEL);
     const seen: Array<{ modelId: string; effort: string | undefined }> = [];
     const api = {
       streamSimple: async (model: never, _context: never, options?: Record<string, unknown>) => {
@@ -199,6 +241,10 @@ describe("pi claude route", () => {
     expect(seen[0]?.modelId).toBe(PI_CLAUDE_MODEL);
     expect(seen[0]?.effort).toBe("high");
     await expect(wrapped.streamSimple({ id: "other" } as never, {} as never, {})).rejects.toThrow();
+    const wrapped56 = withPiClaudeTransport(api, PI_CLAUDE_OPUS_56_MODEL);
+    await wrapped56.streamSimple({ id: PI_CLAUDE_OPUS_56_MODEL } as never, {} as never, {});
+    expect(seen[1]?.modelId).toBe(PI_CLAUDE_OPUS_56_MODEL);
+    await expect(wrapped56.streamSimple({ id: PI_CLAUDE_MODEL } as never, {} as never, {})).rejects.toThrow();
   });
 
   test("missing token and sandbox bypass fail closed without leaking the value", async () => {

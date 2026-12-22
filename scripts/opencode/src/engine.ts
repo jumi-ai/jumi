@@ -1,3 +1,4 @@
+import type { ClaudeRefusal } from "./claude_refusal.ts";
 import type { ReviewVerdictContract } from "./review_verdict_contract.ts";
 import { type RunnerStamp, type RunnerType, runnerStamp } from "./runners.ts";
 import { redactGitSecrets } from "./workspace.ts";
@@ -138,6 +139,8 @@ export interface EngineResult {
   hopDeclined?: boolean;
   /** A later runner remained, but this quota hop was refused (lease, session, or abort). */
   hopRefused?: boolean;
+  /** Structured Claude safety-classifier refusal or Opus model-usage mismatch (jumi#1472). */
+  claudeRefusal?: ClaudeRefusal;
   /**
    * Narrowed writer set for this engine call: every effective-chain entry up
    * to `chainIndex` except quota/auth/provider-unavailable hops that left a
@@ -155,6 +158,8 @@ export class EngineFailedError extends Error {
   readonly quota?: QuotaClass;
   readonly retryAfterMs?: number;
   readonly quotaResetAtMs?: number;
+  /** Structured Claude refusal carried from a refused engine result. */
+  readonly claudeRefusal?: ClaudeRefusal;
   /** The runner whose spawn failed; set by the engine chain or `throwIfEngineFailed`. */
   runner?: RunnerStamp;
   /** Position of `runner` in the engine chain. Model text is not unique. */
@@ -170,7 +175,13 @@ export class EngineFailedError extends Error {
   constructor(
     message: string,
     infra = false,
-    extras?: { quota?: QuotaClass; retryAfterMs?: number; quotaResetAtMs?: number; auth?: boolean }
+    extras?: {
+      quota?: QuotaClass;
+      retryAfterMs?: number;
+      quotaResetAtMs?: number;
+      auth?: boolean;
+      claudeRefusal?: ClaudeRefusal;
+    }
   ) {
     super(message);
     this.name = "EngineFailedError";
@@ -179,6 +190,7 @@ export class EngineFailedError extends Error {
     if (extras?.quota) this.quota = extras.quota;
     if (extras?.retryAfterMs != null) this.retryAfterMs = extras.retryAfterMs;
     if (extras?.quotaResetAtMs != null) this.quotaResetAtMs = extras.quotaResetAtMs;
+    if (extras?.claudeRefusal) this.claudeRefusal = extras.claudeRefusal;
   }
 }
 
@@ -197,6 +209,7 @@ export function throwIfEngineFailed(result: EngineResult): void {
     retryAfterMs: result.retryAfterMs,
     quotaResetAtMs: result.quotaResetAtMs,
     auth: result.auth === true,
+    ...(result.claudeRefusal ? { claudeRefusal: result.claudeRefusal } : {}),
   });
   if (result.runner) err.runner = result.runner;
   if (result.chainIndex != null) err.chainIndex = result.chainIndex;

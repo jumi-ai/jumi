@@ -32,6 +32,7 @@
  * Pi selection never creates an `independentReview` policy.
  */
 
+import { type ClaudeRefusal, claudeRefusalMessage, isClaudeRefusal } from "./claude_refusal.ts";
 import { collectPiSessionTelemetry, piTelemetryFieldsForOutcome } from "./pi_telemetry.ts";
 import { isPolicyRefusalText } from "./policy_refusal.ts";
 import { chooseRandomStartIndex } from "./runners.ts";
@@ -335,6 +336,8 @@ export interface PiAdapterResult {
   retryAfterMs?: number;
   /** Final model-response HTTP status that ended the turn, when the provider stated one. */
   providerStatus?: number;
+  /** Structured Claude refusal, when the provider adapter classified one (jumi#1472). */
+  claudeRefusal?: ClaudeRefusal;
   /** True only when the last provider turn was a benign normal stop (jumi#1413): assistant `stop=stop`, a captured 2xx, and no provider error or caller cancellation, even when a harness check after it (no verdict, no changes) failed the job. Recovery settlement uses this to clear the credit streak; the job's own kind/message/retryability stay unchanged. Absent for auth, cancellation, transient, timeout, and no-model-call outcomes. */
   providerCompleted?: boolean;
 }
@@ -438,8 +441,8 @@ export function piAdapterCancelled(message: string): PiAdapterResult {
   return { kind: "cancelled", message, retryable: false };
 }
 
-export function piAdapterPolicy(message: string): PiAdapterResult {
-  return { kind: "policy", message, retryable: false };
+export function piAdapterPolicy(message: string, claudeRefusal?: ClaudeRefusal): PiAdapterResult {
+  return { kind: "policy", message, retryable: false, ...(claudeRefusal ? { claudeRefusal } : {}) };
 }
 
 export function piAdapterProviderFailure(
@@ -486,6 +489,8 @@ export interface PiProviderOutcome {
   tokenComplete?: boolean;
   /** True when every assistant message stated a valid allowance. */
   allowanceComplete?: boolean;
+  /** Structured Claude safety-classifier refusal or Opus usage mismatch (jumi#1472). */
+  claudeRefusal?: ClaudeRefusal;
 }
 
 /** Normalize response headers to a lowercase-name record. */
@@ -561,6 +566,7 @@ export function piCreditExhaustedReason(outcome: PiProviderOutcome | null | unde
   if (!errorMessage) return undefined;
   if (outcome?.abortedByCaller || outcome?.timedOutByTimer) return undefined;
   if (outcome?.stopReason !== "error" && outcome?.stopReason !== "aborted") return undefined;
+  if (outcome?.claudeRefusal) return undefined;
   if (outcome?.status === 401) return undefined;
   if (PI_CANCEL_RE.test(errorMessage)) return undefined;
   if (PI_DENIED_RE.test(errorMessage)) return undefined;
@@ -601,6 +607,12 @@ export function classifyPiProviderOutcome(
   const status = outcome?.status;
   const telemetry = piTelemetryFieldsForOutcome(outcome);
   if (outcome?.abortedByCaller) return { ...piAdapterCancelled(errorMessage || "aborted"), ...telemetry };
+  if (outcome?.claudeRefusal) {
+    return {
+      ...piAdapterPolicy(claudeRefusalMessage(outcome.claudeRefusal), outcome.claudeRefusal),
+      ...telemetry,
+    };
+  }
   if (PI_DENIED_RE.test(errorMessage)) return { ...piAdapterDenied(errorMessage.slice(0, 500)), ...telemetry };
   if (PI_AUTH_RE.test(errorMessage)) return { ...piAdapterAuthExpired(errorMessage.slice(0, 500)), ...telemetry };
   if (isPolicyRefusalText(errorMessage)) return { ...piAdapterPolicy(errorMessage.slice(0, 500)), ...telemetry };
@@ -801,18 +813,20 @@ export function wrapPiModelRuntimeWithResponseCapture(runtime: unknown): {
 export function readPiAssistantOutcome(branch: readonly unknown[]): {
   stopReason?: string;
   errorMessage?: string;
+  claudeRefusal?: ClaudeRefusal;
 } {
   for (let index = branch.length - 1; index >= 0; index--) {
     const entry = branch[index] as {
       type?: unknown;
-      message?: { role?: unknown; stopReason?: unknown; errorMessage?: unknown };
+      message?: { role?: unknown; stopReason?: unknown; errorMessage?: unknown; claudeRefusal?: unknown };
     };
     if (entry?.type !== "message") continue;
     const message = entry.message;
     if (message?.role !== "assistant") continue;
-    const out: { stopReason?: string; errorMessage?: string } = {};
+    const out: { stopReason?: string; errorMessage?: string; claudeRefusal?: ClaudeRefusal } = {};
     if (typeof message.stopReason === "string") out.stopReason = message.stopReason;
     if (typeof message.errorMessage === "string") out.errorMessage = message.errorMessage;
+    if (isClaudeRefusal(message.claudeRefusal)) out.claudeRefusal = message.claudeRefusal;
     return out;
   }
   return {};

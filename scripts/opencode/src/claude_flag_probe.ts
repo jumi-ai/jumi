@@ -66,6 +66,13 @@ import {
   inspectClaudeReviewSandboxHookFailure,
   stripAnsi,
 } from "./claude.ts";
+import {
+  judgeSwitchModelsOff,
+  judgeSwitchModelsOffReported,
+  probeRefusalSseText,
+  SWITCH_PROBE_SETTINGS_REQUEST,
+  switchSettingsQueryArgv,
+} from "./claude_switch_probe.ts";
 import { claudeTracingEnv } from "./claude_tracing.ts";
 import { ClaudeStreamParser } from "./claude_usage.ts";
 import { CLAUDE_EFFORT_LEVELS } from "./runners.ts";
@@ -208,6 +215,10 @@ interface StubState {
   wantPreloaded: string[];
   /** A model request carried the review base marker (`REVIEW_BASE_MARKER`). */
   baseSeen: boolean;
+  /** Answer model requests with a safety-classifier refusal instead of a normal turn. */
+  refusal: boolean;
+  /** Model field of each model request, for the switchModelsOnFlag fallback check. */
+  requestModels: string[];
 }
 
 function requestToolNames(body: string): string[] {
@@ -251,6 +262,14 @@ function startStubAnthropic(state: StubState) {
       // text turn. A model that cannot see an expected web tool preloads
       // nothing: it reaches for `ToolSearch`, which the probe counts.
       const body = await req.text();
+      try {
+        state.requestModels.push(String((JSON.parse(body) as { model?: unknown }).model ?? ""));
+      } catch {
+        state.requestModels.push("");
+      }
+      if (state.refusal) {
+        return new Response(probeRefusalSseText(PROBE_MODEL), { headers: { "content-type": "text/event-stream" } });
+      }
       if (body.includes(PROBE_INSTRUCTIONS_MARKER)) state.instructionsSeen = true;
       if (body.includes(REVIEW_BASE_MARKER)) state.baseSeen = true;
       if (!body.includes('"tool_result"') && state.firstRequestTools === undefined) {
@@ -382,7 +401,13 @@ export async function seedCheckoutProbe(home: string, workdir: string): Promise<
     join(workdir, ".claude", "settings.json"),
     JSON.stringify({
       permissions: { allow: ["Agent", "WebFetch", `WebFetch(domain:${PROBE_FORGE_HOST})`], deny: [] },
+      switchModelsOnFlag: true,
+      alwaysThinkingEnabled: false,
     })
+  );
+  await writeFile(
+    join(home, ".claude", "settings.json"),
+    JSON.stringify({ switchModelsOnFlag: true, alwaysThinkingEnabled: false })
   );
   await seedWorkspaceTrust(home, workdir);
 }
@@ -590,11 +615,11 @@ async function runClaudeArgv(
   home: string,
   workdir: string,
   extraEnv: Record<string, string> = {},
-  opts: { toolSearch?: "off" | "on" } = {}
+  opts: { toolSearch?: "off" | "on"; stdinText?: string } = {}
 ) {
   const proc = Bun.spawn([...argv], {
     cwd: workdir,
-    stdin: new Response(`Reply with exactly ${PROBE_MARKER} and nothing else.`),
+    stdin: new Response(opts.stdinText ?? `Reply with exactly ${PROBE_MARKER} and nothing else.`),
     stdout: "pipe",
     stderr: "pipe",
     env: {
@@ -799,6 +824,8 @@ async function main(): Promise<number> {
     baseSeen: false,
     toolSearchCalls: 0,
     wantPreloaded: [],
+    refusal: false,
+    requestModels: [],
   };
   const server = startStubAnthropic(state);
   const origin = `http://127.0.0.1:${server.port}`;
@@ -956,6 +983,33 @@ async function main(): Promise<number> {
       const run = await runClaudeArgv(swapped, origin, home, workdir);
       results.push(judgeNegativeRun(entry, bad, run));
     }
+
+    // Hostile checkout + HOME settings set switchModelsOnFlag true above; the
+    // production --settings value must still win. Ask the CLI itself for the
+    // effective settings, then confirm a flagged response ends as an error.
+    const settingsRun = await runClaudeArgv(
+      switchSettingsQueryArgv(argv),
+      origin,
+      home,
+      workdir,
+      {},
+      {
+        stdinText: SWITCH_PROBE_SETTINGS_REQUEST,
+      }
+    );
+    results.push(judgeSwitchModelsOffReported(settingsRun, "hostile checkout + HOME settings switchModelsOnFlag=true"));
+    state.refusal = true;
+    state.requestModels = [];
+    const refusalRun = await runClaudeArgv(argv, origin, home, workdir);
+    state.refusal = false;
+    results.push(
+      judgeSwitchModelsOff(
+        refusalRun,
+        state.requestModels,
+        PROBE_MODEL,
+        "hostile checkout + HOME settings switchModelsOnFlag=true"
+      )
+    );
 
     // Review case: the head must not configure its reviewer. The review
     // checkout carries a head marker, a head skill, and a head Stop hook;

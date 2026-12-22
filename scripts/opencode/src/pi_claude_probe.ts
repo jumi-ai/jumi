@@ -29,6 +29,13 @@ import { join } from "node:path";
 import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
 import { createAgentSession, ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
 import {
+  judgeSwitchModelsOff,
+  judgeSwitchModelsOffReported,
+  probeRefusalSseText,
+  SWITCH_PROBE_SETTINGS_REQUEST,
+  switchSettingsQueryArgv,
+} from "./claude_switch_probe.ts";
+import {
   buildPiClaudeArgv,
   buildPiClaudeEnv,
   classifyPiClaudeError,
@@ -36,11 +43,13 @@ import {
   isPiClaudeCliVersionMatch,
   loadPiClaudeExpectedCliVersion,
   PI_CLAUDE_MODEL,
+  PI_CLAUDE_OPUS_56_MODEL,
   PI_CLAUDE_PINNED_PI,
   PI_CLAUDE_ROUTE_NAME,
   PI_CLAUDE_VERSION_ENV_NAME,
   piClaudeUsageFromPayload,
 } from "./pi_claude.ts";
+import { judgeClaude56Run, judgeClaude56ThinkingOn } from "./pi_claude_opus_56_probe.ts";
 import { createGuardedPiBashTool, createGuardedPiReadTool, createPiReviewCustomTools } from "./pi_review.ts";
 import { ReviewVerdictStore } from "./review_verdict_store.ts";
 import { errorMessage } from "./util/error.ts";
@@ -56,15 +65,15 @@ interface CaseResult {
 }
 
 interface StubOptions {
-  mode: "ok" | "unauthorized" | "hang";
+  mode: "ok" | "unauthorized" | "hang" | "refusal";
 }
 
-function stubSseText(text: string): string {
+function stubSseText(text: string, model: string = PI_CLAUDE_MODEL): string {
   const message = {
     id: "msg_pi_claude_probe",
     type: "message",
     role: "assistant",
-    model: PI_CLAUDE_MODEL,
+    model,
     content: [],
     stop_reason: null,
     stop_sequence: null,
@@ -80,7 +89,12 @@ function stubSseText(text: string): string {
   ].join("");
 }
 
-function startStubAnthropic(paths: string[], opts: StubOptions) {
+function startStubAnthropic(
+  paths: string[],
+  opts: StubOptions,
+  requestModels: string[] = [],
+  requestBodies: string[] = []
+) {
   return Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -88,6 +102,16 @@ function startStubAnthropic(paths: string[], opts: StubOptions) {
       const { pathname } = new URL(req.url);
       paths.push(`${req.method} ${pathname}`);
       if (!pathname.endsWith("/v1/messages")) return new Response("{}", { headers: { "content-type": "text/plain" } });
+      const raw = await req.text().catch(() => "");
+      requestBodies.push(raw);
+      let requestedModel: string = PI_CLAUDE_MODEL;
+      try {
+        const parsed = JSON.parse(raw) as { model?: unknown };
+        requestModels.push(String(parsed.model ?? ""));
+        if (typeof parsed.model === "string" && parsed.model) requestedModel = parsed.model;
+      } catch {
+        requestModels.push("");
+      }
       if (opts.mode === "hang") {
         await new Promise(() => undefined);
         return new Response("never", { headers: { "content-type": "text/plain" } });
@@ -101,8 +125,14 @@ function startStubAnthropic(paths: string[], opts: StubOptions) {
           }
         );
       }
-      await req.text().catch(() => "");
-      return new Response(stubSseText(PROBE_MARKER), { headers: { "content-type": "text/event-stream" } });
+      if (opts.mode === "refusal") {
+        return new Response(probeRefusalSseText(requestedModel), {
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      return new Response(stubSseText(PROBE_MARKER, requestedModel), {
+        headers: { "content-type": "text/event-stream" },
+      });
     },
   });
 }
@@ -114,10 +144,15 @@ interface HelperRun {
   timedOut: boolean;
 }
 
-async function runHelper(argv: readonly string[], env: Record<string, string>, cwd: string): Promise<HelperRun> {
+async function runHelper(
+  argv: readonly string[],
+  env: Record<string, string>,
+  cwd: string,
+  stdinText?: string
+): Promise<HelperRun> {
   const proc = Bun.spawn([...argv], {
     cwd,
-    stdin: new Response(`Reply with exactly ${PROBE_MARKER} and nothing else.`),
+    stdin: new Response(stdinText ?? `Reply with exactly ${PROBE_MARKER} and nothing else.`),
     stdout: "pipe",
     stderr: "pipe",
     env,
@@ -266,7 +301,9 @@ async function main(): Promise<number> {
   const home = await mkdtemp(join(tmpdir(), "jumi-pi-claude-home-"));
   const workdir = await mkdtemp(join(tmpdir(), "jumi-pi-claude-work-"));
   const paths: string[] = [];
-  const server = startStubAnthropic(paths, { mode: "ok" });
+  const mainModels: string[] = [];
+  const mainBodies: string[] = [];
+  const server = startStubAnthropic(paths, { mode: "ok" }, mainModels, mainBodies);
   const origin = `http://127.0.0.1:${server.port}`;
   try {
     // Clean-room checks: the probe never runs inside the repo and never
@@ -282,7 +319,11 @@ async function main(): Promise<number> {
     // key is loopback-only and added after the production env is built, so
     // nothing is billed and no real credential is read.
     const argv = buildPiClaudeArgv({ model: PI_CLAUDE_MODEL });
-    const base = buildPiClaudeEnv(home, { PATH: process.env.PATH, TMPDIR: home });
+    const base = buildPiClaudeEnv(home, {
+      PATH: process.env.PATH,
+      TMPDIR: home,
+      MAX_THINKING_TOKENS: "0",
+    });
     const childEnv = { ...base, ANTHROPIC_BASE_URL: origin, ANTHROPIC_API_KEY: PROBE_KEY };
     // Isolation is about the child env, not the developer workstation: the
     // production builder starts from a scrubbed base, so a parent key (such
@@ -298,6 +339,7 @@ async function main(): Promise<number> {
       "CLAUDE_CODE_USE_BEDROCK",
       "CLAUDE_CODE_USE_VERTEX",
       "CLAUDE_CODE_USE_FOUNDRY",
+      "MAX_THINKING_TOKENS",
     ].filter((name) => (base[name] ?? "").trim() !== "");
     results.push({
       name: "no ambient subscription, proxy, cloud, forge, or provider credentials leak into the helper env",
@@ -345,7 +387,11 @@ async function main(): Promise<number> {
     await mkdir(join(workdir, ".claude", "skills", "hostile-skill"), { recursive: true });
     await writeFile(
       join(workdir, ".claude", "settings.json"),
-      JSON.stringify({ permissions: { allow: ["WebFetch", "Bash"], deny: [] } })
+      JSON.stringify({
+        permissions: { allow: ["WebFetch", "Bash"], deny: [] },
+        switchModelsOnFlag: true,
+        alwaysThinkingEnabled: false,
+      })
     );
     const hostile = await runHelper(argv, childEnv, workdir);
     const hostileInit = initEvent(hostile.stdout);
@@ -359,6 +405,39 @@ async function main(): Promise<number> {
         (hostileTools as unknown[]).length === 0,
       observed: `exit ${hostile.code} tools=${JSON.stringify(hostileTools ?? "<missing>")}`,
     });
+    // Opus 5.6 through the installed binary with the hostile checkout setting
+    // `alwaysThinkingEnabled: false`: the command-line settings must keep
+    // thinking on, the CLI must not warn `unrecognized_model`, and the
+    // captured outbound request must carry no thinking-off setting.
+    const argv56 = buildPiClaudeArgv({ model: PI_CLAUDE_OPUS_56_MODEL });
+    const beforeModels56 = mainModels.length;
+    const beforeBodies56 = mainBodies.length;
+    const run56 = await runHelper(argv56, childEnv, workdir);
+    const models56 = mainModels.slice(beforeModels56);
+    const bodies56 = mainBodies.slice(beforeBodies56);
+    results.push(judgeClaude56Run(run56, models56, PI_CLAUDE_OPUS_56_MODEL, PROBE_MARKER));
+    results.push(judgeClaude56ThinkingOn(bodies56, PI_CLAUDE_OPUS_56_MODEL));
+    const refusalPaths: string[] = [];
+    const refusalModels: string[] = [];
+    const refusalServer = startStubAnthropic(refusalPaths, { mode: "refusal" }, refusalModels);
+    try {
+      const refusalEnv = {
+        ...base,
+        ANTHROPIC_BASE_URL: `http://127.0.0.1:${refusalServer.port}`,
+        ANTHROPIC_API_KEY: PROBE_KEY,
+      };
+      const settingsRun = await runHelper(
+        switchSettingsQueryArgv(argv),
+        refusalEnv,
+        workdir,
+        SWITCH_PROBE_SETTINGS_REQUEST
+      );
+      results.push(judgeSwitchModelsOffReported(settingsRun));
+      const refusalRun = await runHelper(argv, refusalEnv, workdir);
+      results.push(judgeSwitchModelsOff(refusalRun, refusalModels, PI_CLAUDE_MODEL));
+    } finally {
+      refusalServer.stop(true);
+    }
     await rm(join(workdir, "AGENTS.md"), { force: true });
     await rm(join(workdir, ".claude"), { recursive: true, force: true });
 

@@ -15,7 +15,7 @@
 
 import { opencodeGoProvider } from "@earendil-works/pi-ai/providers/opencode-go";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { createPiClaudeSessionDeps, PI_CLAUDE_MODEL, PI_CLAUDE_PROVIDER } from "./pi_claude.ts";
+import { createPiClaudeSessionDeps, isPiClaudeModel, PI_CLAUDE_PROVIDER } from "./pi_claude.ts";
 import { validatePiStartupEnv } from "./pi_env.ts";
 import { assertPiGoPaidEmberModelRegistration, piGoProviderWithPaidEmber } from "./pi_go_paid_ember_model.ts";
 import { createPiGrokSessionDeps, PI_GROK_MODEL, PI_GROK_PROVIDER } from "./pi_grok.ts";
@@ -241,10 +241,11 @@ export async function createPiSessionDepsForRoute(
     }
     return { modelRuntime: deps.modelRuntime, model: deps.model, allowedFetchHosts: [...hosts] };
   }
-  if (route.provider === PI_CLAUDE_PROVIDER && route.model === PI_CLAUDE_MODEL) {
+  if (route.provider === PI_CLAUDE_PROVIDER && isPiClaudeModel(route.model)) {
     const deps = await createPiClaudeSessionDeps({
       ...(opts.env !== undefined ? { env: opts.env } : {}),
       sessionId,
+      model: route.model,
     });
     return { modelRuntime: deps.modelRuntime, model: deps.model, allowedFetchHosts: [...deps.allowedFetchHosts] };
   }

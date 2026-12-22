@@ -12,10 +12,13 @@
  * copied and nothing refreshes or mints a credential.
  */
 
+import { CLAUDE_SWITCH_MODELS_OFF_SETTINGS_JSON } from "./claude_refusal.ts";
 import {
+  isPiClaudeModel,
   PI_CLAUDE_COMMAND,
   PI_CLAUDE_EFFORT,
   PI_CLAUDE_MODEL,
+  PI_CLAUDE_MODELS,
   PI_CLAUDE_TOKEN_ENV,
   PI_CLAUDE_TOKEN_REDACTED,
 } from "./pi_claude_constants.ts";
@@ -45,6 +48,9 @@ export function parsePiClaudeEffort(effort: string | undefined): string | undefi
  */
 export function buildPiClaudeArgv(opts: { model?: string; effort?: string } = {}): string[] {
   const model = opts.model?.trim() || PI_CLAUDE_MODEL;
+  if (!isPiClaudeModel(model)) {
+    fail(`pi-claude serves only ${PI_CLAUDE_MODELS.join(" or ")}, got ${JSON.stringify(model)}`);
+  }
   const requested = opts.effort?.trim() ? opts.effort.trim() : PI_CLAUDE_EFFORT;
   const effort = parsePiClaudeEffort(requested) ?? PI_CLAUDE_EFFORT;
   if (effort !== PI_CLAUDE_EFFORT) {
@@ -55,6 +61,11 @@ export function buildPiClaudeArgv(opts: { model?: string; effort?: string } = {}
     "-p",
     "--model",
     model,
+    // Command-line settings outrank checkout/user files: a safety-flagged
+    // request must end as an error, never switch to an older Claude model,
+    // and thinking stays on for an Opus 5.6 route.
+    "--settings",
+    CLAUDE_SWITCH_MODELS_OFF_SETTINGS_JSON,
     "--no-session-persistence",
     "--permission-mode",
     "dontAsk",
