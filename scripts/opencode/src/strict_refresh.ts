@@ -22,6 +22,7 @@ import {
   keepGiteaBehind,
   readGiteaBehindForPull,
   readGiteaScheduleArmed,
+  resolveStrictForgeKind,
   resolveStrictPolicyWithFallback,
   withGiteaArmed,
 } from "./strict_refresh_gitea.ts";
@@ -35,6 +36,11 @@ import {
   type StrictRefreshSlot,
   type StrictRefreshSlotStore,
 } from "./strict_refresh_queue.ts";
+import {
+  analyzeStrictOpenPulls,
+  readStrictOpenPulls,
+  skipFreeStrictPushDeferral,
+} from "./strict_refresh_retirement.ts";
 import { effectiveReviewLast } from "./strict_refresh_review_last.ts";
 import {
   collectReadyStrictCandidates,
@@ -201,7 +207,7 @@ export async function shouldEnqueueStrictRefreshOnPush(
   nowMs?: number,
   hasPendingFollowUp?: StrictPendingFollowUp,
   reviewLast?: boolean,
-  opts?: { recordDefer?: boolean; retryDue?: boolean }
+  opts?: { recordDefer?: boolean; retryDue?: boolean; preloadedPulls?: Pull[]; branchPresent?: boolean }
 ): Promise<StrictRefreshTickDrainResult> {
   const branch = pushBranchName(payload.ref);
   if (!branch) return { jobs: [] };
@@ -221,22 +227,45 @@ export async function shouldEnqueueStrictRefreshOnPush(
     log?.(`strict refresh push wake deferred for ${owner}/${repo}#${branch} (${reason}; tick retries)`);
     return true;
   };
+  const forgeKind = resolveStrictForgeKind(api, policy);
+  const gitea = isGiteaStrictForge(api, policy);
   let pulls: Pull[];
-  try {
-    pulls = await api.listOpenPulls(owner, repo);
-  } catch (err) {
-    log?.(`strict refresh open-pull lookup failed: ${errorMessage(err)}`);
-    const recorded = await recordPushDeferral("open-pull lookup failed");
-    return {
-      jobs: [],
-      reason: "open-pull lookup failed",
-      deferred: true,
-      ...(recorded ? {} : { deferFailure: true, deferReason: "open-pull lookup failed deferral not recorded" }),
-    };
+  let listing: { allBasesUsable: boolean; targetsBranch: boolean } | undefined;
+  if (opts?.preloadedPulls) {
+    pulls = opts.preloadedPulls;
+    listing = analyzeStrictOpenPulls(pulls, branch);
+  } else {
+    const read = await readStrictOpenPulls({
+      api,
+      owner,
+      repo,
+      baseBranch: branch,
+      ...(forgeKind !== undefined ? { forgeKind } : {}),
+    });
+    if (!read.ok) {
+      log?.(`strict refresh open-pull lookup failed: ${read.detail}`);
+      const skipped = await skipFreeStrictPushDeferral({
+        slots,
+        api,
+        owner,
+        repo,
+        baseBranch: branch,
+        ...(log ? { log } : {}),
+      });
+      if (skipped.skipped) return { jobs: [], ...(skipped.reason ? { reason: skipped.reason } : {}) };
+      const recorded = await recordPushDeferral("open-pull lookup failed");
+      return {
+        jobs: [],
+        reason: "open-pull lookup failed",
+        deferred: true,
+        ...(recorded ? {} : { deferFailure: true, deferReason: "open-pull lookup failed deferral not recorded" }),
+      };
+    }
+    pulls = read.pulls;
+    listing = read;
   }
   const pushedBase = payload.after ?? "";
   const defaultBranch = payload.repository.default_branch;
-  const gitea = isGiteaStrictForge(api, policy as { forgeKind?: string });
   // Review-last (#1100): undefined resolves from default-branch `.jumi.yml`.
   const reviewLastEff = await effectiveReviewLast(reviewLast, api, owner, repo, defaultBranch, log);
   if (gitea) {
@@ -271,6 +300,17 @@ export async function shouldEnqueueStrictRefreshOnPush(
       }
     }
     if (strict === "unknown") {
+      const skipped = await skipFreeStrictPushDeferral({
+        slots,
+        api,
+        owner,
+        repo,
+        baseBranch: branch,
+        ...(listing ? { listing } : {}),
+        ...(opts?.branchPresent ? { branchPresent: true } : {}),
+        ...(log ? { log } : {}),
+      });
+      if (skipped.skipped) return { jobs: [], ...(skipped.reason ? { reason: skipped.reason } : {}) };
       const recorded = await recordPushDeferral("strictness unknown");
       return {
         jobs: [],

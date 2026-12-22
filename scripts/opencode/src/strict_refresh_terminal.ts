@@ -8,8 +8,6 @@ import {
   deferKeptAdmitNext,
   enqueueStoredStrictPendingJob,
   finishStrictTickDrainJobs,
-  type StrictRefreshTickDrainPreservation,
-  type StrictRefreshTickDrainResult,
   strictRefreshPendingFromJob,
 } from "./strict_refresh_deferral.ts";
 import { scheduleStrictRetry, strictNeedsKickMessage } from "./strict_refresh_obligation.ts";
@@ -18,6 +16,7 @@ import {
   type StrictRefreshPendingJob,
   type StrictRefreshSlotStore,
 } from "./strict_refresh_queue.ts";
+import { drainDueStrictAdmitNextOnTick } from "./strict_refresh_tick.ts";
 import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -513,176 +512,17 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
   }
   // Admit-next obligations: a released slot with possible ready waiters, or
   // a review-green wake a forge error interrupted. One open-PR list per due
-  // branch, bounded by the stored obligation. A drain that hits a transient
-  // failure (unreadable repo or branch tip, queue outage) keeps the
-  // obligation for the next tick instead of consuming it: only a completed
-  // drain clears it, so the wake survives forge errors like the #894 slot
-  // obligation does. A completed drain with no ready candidate still
-  // consumes (empty drains must not poll every tick); a later push or stop
-  // re-creates the obligation.
-  try {
-    const dueAdmit = typeof opts.slots.listAdmitNextDue === "function" ? await opts.slots.listAdmitNextDue(now) : [];
-    for (const target of dueAdmit) {
-      let keepReason: string | null = null;
-      let scanDeferred = false;
-      let preservation: StrictRefreshTickDrainPreservation = "none";
-      try {
-        let repo: { full_name: string; html_url: string; clone_url: string; default_branch: string } | null = null;
-        try {
-          repo = await opts.api.getRepo(target.owner, target.repo);
-        } catch (err) {
-          opts.log?.(`strict refresh tick repo lookup failed for ${target.owner}/${target.repo}: ${errorMessage(err)}`);
-          keepReason = `repo lookup failed: ${errorMessage(err)}`;
-        }
-        const freshTip = keepReason
-          ? null
-          : await readFreshBranchTip(opts.api, target.owner, target.repo, target.baseBranch, opts.log);
-        if (!keepReason && !freshTip) {
-          opts.log?.(
-            `strict refresh tick branch tip unreadable for ${target.owner}/${target.repo}@${target.baseBranch}`
-          );
-          keepReason = "branch tip unreadable";
-        }
-        const drainResult: StrictRefreshTickDrainResult =
-          keepReason || !repo || !freshTip
-            ? { jobs: [] }
-            : await (async () => {
-                // Review-last opt-in (issue #1100): resolve the
-                // default-branch `.jumi.yml` so the admit-next drain keeps
-                // the no-green admission in this mode.
-                let tickReviewLast = false;
-                try {
-                  const { resolveReviewLastEnabled } = await import("./strict_refresh_review_last.ts");
-                  tickReviewLast = await resolveReviewLastEnabled({
-                    api: opts.api as never,
-                    owner: target.owner,
-                    repo: target.repo,
-                    defaultBranch: repo.default_branch,
-                    log: opts.log,
-                  });
-                } catch {
-                  tickReviewLast = false;
-                }
-                return shouldEnqueueStrictRefreshOnPush(
-                  {
-                    ref: `refs/heads/${target.baseBranch}`,
-                    before: freshTip,
-                    after: freshTip,
-                    repository: {
-                      full_name: repo.full_name,
-                      default_branch: repo.default_branch,
-                      clone_url: repo.clone_url,
-                      html_url: repo.html_url,
-                    },
-                    pusher: { login: "strict-refresh-admit-next" },
-                    sender: { login: "strict-refresh-admit-next" },
-                  } as never,
-                  opts.policy,
-                  opts.api,
-                  opts.log,
-                  opts.slots,
-                  now,
-                  opts.hasPendingFollowUp,
-                  tickReviewLast,
-                  { recordDefer: false }
-                );
-              })();
-        const { jobs, reason: drainReason, deferred: drainDeferred } = drainResult;
-        scanDeferred =
-          drainDeferred === true ||
-          drainResult.deferFailure === true ||
-          (jobs.length === 0 && typeof drainReason === "string" && drainReason.includes("compare"));
-        // Live ancestry unknown on the drain (issue #1226) fails closed
-        // without consuming: the wake survives to its due retry with bounded
-        // backoff, still fails closed while unreadable, and admits after
-        // recovery. A conclusively current drain consumes normally.
-        if (
-          !keepReason &&
-          jobs.length === 0 &&
-          (drainDeferred === true || (typeof drainReason === "string" && drainReason.includes("compare")))
-        ) {
-          keepReason = drainReason ?? "deferred";
-          opts.log?.(
-            `strict refresh admit-next ancestry unreadable for ${target.owner}/${target.repo}#${target.baseBranch}: ${drainReason}`
-          );
-        }
-        let queued: (typeof jobs)[number] | undefined;
-        for (const partial of jobs) {
-          const job: IssueJob = {
-            ...partial,
-            delivery: `strict-refresh-admit-next-${target.owner}-${target.repo}-${target.baseBranch}-${now}`,
-            receivedAt: new Date(now).toISOString(),
-          };
-          try {
-            await opts.enqueueIssue(job);
-          } catch (err) {
-            opts.log?.(`strict refresh tick enqueue failed: ${errorMessage(err)}`);
-            keepReason = `enqueue failed: ${errorMessage(err)}`;
-            continue;
-          }
-          enqueued += 1;
-          queued = partial;
-          opts.log?.(
-            `queued ${job.owner}/${job.repo}#${job.prNumber} delivery=${job.delivery} strict-refresh-admit-next`
-          );
-        }
-        preservation = await finishStrictTickDrainJobs({
-          slots: opts.slots,
-          owner: target.owner,
-          repo: target.repo,
-          baseBranch: target.baseBranch,
-          result: drainResult,
-          ...(queued ? { queued } : {}),
-          nowMs: now,
-          ...(opts.log ? { log: opts.log } : {}),
-        });
-        if (preservation === "failed") {
-          opts.log?.(
-            `strict refresh admit-next sibling deferral not preserved for ${target.owner}/${target.repo}#${target.baseBranch}: ${drainResult.deferReason ?? drainReason ?? "unknown"}`
-          );
-        }
-        if (drainResult.deferFailure && !keepReason) {
-          keepReason = drainResult.deferReason ?? drainReason ?? "sibling deferral not recorded";
-        }
-      } catch (err) {
-        opts.log?.(`strict refresh admit-next failed: ${errorMessage(err)}`);
-        keepReason = `drain failed: ${errorMessage(err)}`;
-      }
-      if (keepReason) {
-        // Keep the obligation but push its due time out (bounded backoff) so
-        // the next ticks make no forge calls for this branch until it is due.
-        // A deferred scan whose free row was consumed mid-scan leaves nothing
-        // to back off, so re-record the obligation unless a holder retry
-        // already preserves it.
-        const nextDue = await deferKeptAdmitNext(
-          opts.slots,
-          target.owner,
-          target.repo,
-          target.baseBranch,
-          now,
-          scanDeferred && preservation !== "retry",
-          opts.log
-        );
-        opts.log?.(
-          `strict refresh admit-next kept for ${target.owner}/${target.repo}#${target.baseBranch} (${keepReason}; next due ${nextDue === null ? "unchanged (retries next tick)" : new Date(nextDue).toISOString()})`
-        );
-        continue;
-      }
-      // One bounded drain per obligation: consume it whether or not a
-      // candidate was ready, so an empty drain (e.g. closed PR, deleted
-      // branch) does not poll the forge every tick. A later push or stop
-      // re-creates it. Consuming a just-admitted holder is a no-op (Memory
-      // already deleted it; Pg only clears phase 'admit-next' rows in place
-      // so terminal evidence survives, and a fresh admission is 'held').
-      try {
-        await opts.slots.consumeAdmitNext(target.owner, target.repo, target.baseBranch);
-      } catch (err) {
-        opts.log?.(`strict refresh admit-next consume failed: ${errorMessage(err)}`);
-      }
-    }
-  } catch (err) {
-    opts.log?.(`strict refresh admit-next drain failed: ${errorMessage(err)}`);
-  }
+  // branch, bounded by the stored obligation; absent branches and complete
+  // negative listings retire the free obligation (#1475).
+  enqueued += await drainDueStrictAdmitNextOnTick({
+    slots: opts.slots,
+    api: opts.api,
+    policy: opts.policy,
+    enqueueIssue: opts.enqueueIssue,
+    log: opts.log,
+    nowMs: now,
+    ...(opts.hasPendingFollowUp ? { hasPendingFollowUp: opts.hasPendingFollowUp } : {}),
+  });
   const expired = held.filter((slot) => now - slot.admittedAtMs > STRICT_REFRESH_SLOT_TIMEOUT_MS);
   for (const slot of expired) {
     try {

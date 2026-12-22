@@ -113,6 +113,35 @@ file. "Deployer setting" is the environment / deployment value the key combines 
 | `verify.kinds` | list of `"implement"`, `"followup"` | both | Which worker kinds run verify. Can only narrow; reviews never run verify. A blank or unknown entry makes the whole file invalid | Repository only. No deployer setting. |
 | `worker_review_rules` | boolean | `true` (on) | Shares the base-branch `REVIEW.md` rules with implement and follow-up workers: the severity bar and pre-write questions plus the sections that apply (implement gets repo-wide plus all path sections, follow-up gets the sections matching the PR's changed files; the reviewer-only `Not a finding` section is left out). `false` keeps workers on today's prompts. Exactly one spelling: `worker-review-rules` or `workerReviewRules` is an unknown key rejected with the usual "did you mean" error. A non-boolean value makes the whole file invalid | Owner default, repository replaces whole. No deployer setting. Read from the default branch only. |
 
+## Strict branch refresh
+
+Strict branch refresh runs only when the base branch protection is readable as
+strict (`strict: true` on GitHub or on Gitea's admin branch-protection rule),
+or on Gitea when the readable rule is unknown and `.jumi.yml` opts in with
+`strict_branch_refresh: true`. A readable rule `off` always wins over the
+Gitea opt-in. An unknown policy (an unreadable protection rule or settings
+file, or a missing rule with no opt-in) withholds admission: nothing is queued
+for the branch while strictness is unknown.
+
+A failed or deferred wake for a free target (a branch without a held refresh
+slot) creates a durable `admit-next` obligation only while the target may have
+work. On a push with unknown policy, no obligation is recorded when the forge
+confirms the pushed branch is absent or a complete open-PR listing shows no
+open PR targeting that exact base branch; a targeting PR counts even when it
+is temporarily ineligible, unarmed or behind its checks. When a due free
+obligation is drained, the same evidence retires it with one recorded
+retirement (repository, branch and reason) as soon as the branch is absent or
+a complete listing rules out every targeting PR. Branch absence needs a branch
+lookup that succeeds for the caller after the repository is provably readable;
+a protection-rule 404, an empty SHA or a generic unreadable tip is
+inconclusive. A complete negative PR listing needs the forge's end of listing
+(including pages past GitHub's 2,000-entry list cutoff and a PR-disabled
+repository established as empty) and a usable base ref for every returned PR;
+a failed page, ambiguous base or remaining page is inconclusive. Inconclusive
+evidence keeps the obligation on the existing bounded backoff. A later PR
+opened or retargeted at the branch gets its opportunity on a subsequent
+qualifying target push or green-review wake, when admission is re-evaluated.
+
 ## Owner settings (`<owner>/.jumi`, alias `<owner>/jumi-config`)
 
 An owner lists its shared senders once, and each repository inherits them

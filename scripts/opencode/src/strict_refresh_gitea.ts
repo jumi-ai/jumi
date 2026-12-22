@@ -150,19 +150,31 @@ async function readStrictBranchRefreshOptIn(
   }
 }
 
-/** Forge kind for strict-refresh routing: explicit policy wins; unknown defaults to GitHub behavior. */
-function detectStrictForgeKind(_api: unknown, policy: unknown): "github" | "gitea" | undefined {
-  const raw =
-    typeof (policy as { forgeKind?: unknown } | undefined)?.forgeKind === "string"
-      ? (policy as { forgeKind: string }).forgeKind.trim().toLowerCase()
-      : "";
-  if (raw === "github" || raw === "gitea") return raw;
-  return undefined;
+export type StrictForgeKind = "github" | "gitea";
+
+function strictForgeKind(raw: unknown): StrictForgeKind | undefined {
+  const kind = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  return kind === "github" || kind === "gitea" ? kind : undefined;
 }
 
-/** True when strict-refresh must use the Gitea path (timeline + compare + opt-in). */
-export function isGiteaStrictForge(api: unknown, policy: unknown): boolean {
-  return detectStrictForgeKind(api, policy) === "gitea";
+/**
+ * Forge kind for strict-refresh routing: explicit policy wins, then the API
+ * capability. Unknown defaults to GitHub behavior.
+ */
+export function resolveStrictForgeKind(api: unknown, policy: unknown): StrictForgeKind | undefined {
+  const fromPolicy = strictForgeKind((policy as { forgeKind?: unknown } | undefined)?.forgeKind);
+  if (fromPolicy) return fromPolicy;
+  return strictForgeKind((api as { capabilities?: { kind?: unknown } } | undefined)?.capabilities?.kind);
+}
+
+/**
+ * True when strict-refresh must use the Gitea path (timeline + compare + opt-in).
+ * Routing keeps its existing policy-only rule: an explicit policy wins and an
+ * unknown policy defaults to GitHub behavior even when the API reports a
+ * capability kind.
+ */
+export function isGiteaStrictForge(_api: unknown, policy: unknown): boolean {
+  return strictForgeKind((policy as { forgeKind?: unknown } | undefined)?.forgeKind) === "gitea";
 }
 
 /**
