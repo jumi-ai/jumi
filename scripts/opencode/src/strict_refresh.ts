@@ -228,7 +228,7 @@ export async function shouldEnqueueStrictRefreshOnPush(
     return true;
   };
   const forgeKind = resolveStrictForgeKind(api, policy);
-  const gitea = forgeKind === "gitea";
+  const gitea = isGiteaStrictForge(api, policy);
   let pulls: Pull[];
   let listing: { allBasesUsable: boolean; targetsBranch: boolean } | undefined;
   if (opts?.preloadedPulls) {

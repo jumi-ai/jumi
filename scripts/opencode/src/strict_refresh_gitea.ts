@@ -167,9 +167,14 @@ export function resolveStrictForgeKind(api: unknown, policy: unknown): StrictFor
   return strictForgeKind((api as { capabilities?: { kind?: unknown } } | undefined)?.capabilities?.kind);
 }
 
-/** True when strict-refresh must use the Gitea path (timeline + compare + opt-in). */
-export function isGiteaStrictForge(api: unknown, policy: unknown): boolean {
-  return resolveStrictForgeKind(api, policy) === "gitea";
+/**
+ * True when strict-refresh must use the Gitea path (timeline + compare + opt-in).
+ * Routing keeps its existing policy-only rule: an explicit policy wins and an
+ * unknown policy defaults to GitHub behavior even when the API reports a
+ * capability kind.
+ */
+export function isGiteaStrictForge(_api: unknown, policy: unknown): boolean {
+  return strictForgeKind((policy as { forgeKind?: unknown } | undefined)?.forgeKind) === "gitea";
 }
 
 /**
