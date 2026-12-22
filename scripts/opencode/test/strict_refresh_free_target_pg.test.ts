@@ -197,6 +197,80 @@ describePg("strict refresh retirement races against real postgres (#1475)", () =
     expect(await slots.listAdmitNextDue(FAR_FUTURE_MS)).toHaveLength(0);
   });
 
+  test("a held holder keeps its slot and pending intent against a stale retirement and the next tick services it", async () => {
+    await slots.ensureAdmitNextDue("o", "r", "feature", 1_000);
+    const selected = await slots.listAdmitNextDueFenced(1_000);
+    expect(selected).toHaveLength(1);
+    const staleGeneration = selected[0]?.generation ?? 0;
+    expect(staleGeneration).toBeGreaterThan(0);
+
+    const targeting = pull(100, { base: { ref: "feature", sha: "base-1" } });
+    const pending = {
+      owner: "o",
+      repo: "r",
+      issueNumber: 1099,
+      prNumber: 99,
+      headSha: "head-99",
+      baseSha: "base-1",
+      title: "Fix 99",
+      body: "Fixes #1099",
+      htmlUrl: "https://github.com/o/r/pull/99",
+      issueUpdatedAt: "2026-05-23T00:00:00Z",
+      defaultBranch: "main",
+      cloneUrl: "https://github.com/o/r.git",
+    };
+    let intervened = false;
+    const list = async () => [targeting];
+    const api = {
+      listOpenPulls: list,
+      listPulls: list,
+      getRepo: async () => {
+        if (!intervened) {
+          intervened = true;
+          expect(
+            await slots.tryAdmit(
+              {
+                owner: "o",
+                repo: "r",
+                baseBranch: "feature",
+                prNumber: 99,
+                headSha: "head-99",
+                baseSha: "base-1",
+                admittedAtMs: 1_500,
+                updatedAtMs: 1_500,
+              },
+              pending
+            )
+          ).toBe(true);
+        }
+        return repoInfo;
+      },
+      getBranchHeadSha: async () => {
+        throw new Error("GitHub GET /repos/o/r/branches/feature → 404: Not Found");
+      },
+      getBranch: async () => ({ protected: true, strict: true }),
+      listCommitStatuses: async () => [{ context: "jumi/opencode-review", state: "success" }],
+      listCheckRuns: async () => [],
+    } as never;
+
+    const logs: string[] = [];
+    const enqueued: IssueJob[] = [];
+    await tick(slots, api, 2_500, logs, enqueued);
+    expect(enqueued).toHaveLength(0);
+    expect(logs.some((m) => m.includes("admit-next retired"))).toBe(false);
+    expect(await slots.consumeAdmitNext("o", "r", "feature", staleGeneration)).toBe(false);
+    const held = await slots.getSlot("o", "r", "feature");
+    expect(held?.prNumber).toBe(99);
+    expect(held?.pendingJob?.prNumber).toBe(99);
+    expect(await slots.listAdmitNextDueFenced(2_500)).toHaveLength(0);
+
+    await tick(slots, api, 2_500, logs, enqueued);
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]?.prNumber).toBe(99);
+    expect(enqueued[0]?.headSha).toBe("head-99");
+    expect((await slots.getSlot("o", "r", "feature"))?.pendingJob).toBeUndefined();
+  });
+
   test("a Pg retirement consumes the selected generation and preserves terminal evidence", async () => {
     await slots.ensureAdmitNextDue("o", "r", "feature", 1_000);
     await slots.release("o", "r", "feature", {
