@@ -45,7 +45,7 @@ const WIRED_SOL_PAYER = "chatgpt-plan";
 const WIRED_SOL_POOL = "chatgpt-plan-pool";
 const WIRED_SOL_ENDPOINT = "https://api.openai.com/v1";
 const WIRED_CLAUDE_PROVIDER = "claude-code";
-const WIRED_CLAUDE_MODEL = "claude-opus-5-5";
+const WIRED_CLAUDE_MODELS: readonly string[] = ["claude-opus-5-5", "claude-opus-5-6"];
 const WIRED_CLAUDE_EFFORT = "high";
 const WIRED_CLAUDE_PAYER = "claude-subscription";
 const WIRED_CLAUDE_POOL = "claude-subscription-pool";
@@ -292,7 +292,7 @@ export function validatePiStartupEnv(
         (isPublicAndPrivateScopes(profile.scopes) && isPiPrivateEligiblePayer(profile.payer)));
     const isClaude =
       profile.provider === WIRED_CLAUDE_PROVIDER &&
-      profile.model === WIRED_CLAUDE_MODEL &&
+      WIRED_CLAUDE_MODELS.includes(profile.model) &&
       (profile.effort ?? "").trim().toLowerCase() === WIRED_CLAUDE_EFFORT &&
       profile.payer === WIRED_CLAUDE_PAYER &&
       profile.fundingPool === WIRED_CLAUDE_POOL &&

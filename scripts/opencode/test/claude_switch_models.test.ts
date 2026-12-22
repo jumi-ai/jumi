@@ -20,6 +20,7 @@ import {
   PI_CLAUDE_EFFORT,
   PI_CLAUDE_ENDPOINT,
   PI_CLAUDE_MODEL,
+  PI_CLAUDE_OPUS_56_MODEL,
   PI_CLAUDE_PAYER,
   PI_CLAUDE_POOL,
   PI_CLAUDE_PROVIDER,
@@ -27,6 +28,7 @@ import {
 import { parsePiClaudeHelperStream } from "../src/pi_claude_stream.ts";
 import { type PiJobSeams, runPiReviewJob, runPiWorkerJob } from "../src/pi_jobs.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
+import { MemoryProvenanceStore } from "../src/provenance.ts";
 import type { ReviewApi } from "../src/review.ts";
 import { reviewPullRequest } from "../src/review.ts";
 import type { NamedRunner } from "../src/runners.ts";
@@ -301,13 +303,13 @@ async function runLegacyReview(opts: {
   return outcome;
 }
 
-function piClaudeCatalog(names: readonly string[]): PiProfileCatalog {
+function piClaudeCatalog(names: readonly string[], model: string = PI_CLAUDE_MODEL): PiProfileCatalog {
   return Object.fromEntries(
     names.map((name) => [
       name,
       {
         provider: PI_CLAUDE_PROVIDER,
-        model: PI_CLAUDE_MODEL,
+        model,
         effort: PI_CLAUDE_EFFORT,
         endpoint: PI_CLAUDE_ENDPOINT,
         fundingPool: PI_CLAUDE_POOL,
@@ -319,8 +321,8 @@ function piClaudeCatalog(names: readonly string[]): PiProfileCatalog {
   );
 }
 
-function piDeployment(names: readonly string[]) {
-  return { mode: "pi" as const, catalog: piClaudeCatalog(names), allowlist: [...names] };
+function piDeployment(names: readonly string[], model: string = PI_CLAUDE_MODEL) {
+  return { mode: "pi" as const, catalog: piClaudeCatalog(names, model), allowlist: [...names] };
 }
 
 function piWorkerApi() {
@@ -755,12 +757,18 @@ async function runPiWorkerVerifyRefusal(opts: {
   branches: readonly string[];
   routes: readonly string[];
   verifyStatuses?: readonly ("failed" | "ok")[];
+  model?: string;
+  provenance?: MemoryProvenanceStore;
 }) {
   let outcome!: {
     result?: Awaited<ReturnType<typeof runPiWorkerJob>>;
     error?: unknown;
     logs: string[];
-    saved: Array<{ kind: string; error?: string; piAttempt?: { usage?: { inputTokens?: number } } }>;
+    saved: Array<{
+      kind: string;
+      error?: string;
+      piAttempt?: { model?: string; usage?: { inputTokens?: number } };
+    }>;
     calls: string[];
     verifyCalls: string[];
     pullRequests: number;
@@ -782,7 +790,7 @@ async function runPiWorkerVerifyRefusal(opts: {
           const saved: Array<{
             kind: string;
             error?: string;
-            piAttempt?: { usage?: { inputTokens?: number } };
+            piAttempt?: { model?: string; usage?: { inputTokens?: number } };
           }> = [];
           const verifyCalls: string[] = [];
           const api = makeIssueApi({
@@ -821,9 +829,28 @@ async function runPiWorkerVerifyRefusal(opts: {
               },
               api,
               logger: (line: string) => logs.push(line),
-              deployment: piDeployment(opts.routes),
+              deployment: piDeployment(opts.routes, opts.model),
+              ...(opts.provenance
+                ? {
+                    provenance: opts.provenance,
+                    provenanceJob: {
+                      jobId: 77,
+                      jobKey: "claude-56-e2e",
+                      delivery: "claude-56-e2e",
+                      kind: "implement",
+                      forge: "gitea",
+                      issueNumber: 12,
+                    },
+                  }
+                : {}),
               save: async (row) => {
-                saved.push(row as { kind: string; error?: string; piAttempt?: { usage?: { inputTokens?: number } } });
+                saved.push(
+                  row as {
+                    kind: string;
+                    error?: string;
+                    piAttempt?: { model?: string; usage?: { inputTokens?: number } };
+                  }
+                );
               },
               seams: {
                 sandboxAvailable: true,
@@ -866,6 +893,31 @@ async function runPiWorkerVerifyRefusal(opts: {
   });
   return outcome;
 }
+
+describe("Pi Claude Opus 5.6 end to end", () => {
+  test("a 5.6 profile runs end to end against a scripted Claude child", async () => {
+    const provenance = new MemoryProvenanceStore();
+    const outcome = await runPiWorkerVerifyRefusal({
+      branches: [successReviewBranch([PI_CLAUDE_OPUS_56_MODEL], false)],
+      routes: ["route-a"],
+      model: PI_CLAUDE_OPUS_56_MODEL,
+      provenance,
+    });
+    expect(outcome.error).toBeUndefined();
+    expect(outcome.calls).toHaveLength(1);
+    expect(outcome.calls[0]).toContain(`--model ${PI_CLAUDE_OPUS_56_MODEL}`);
+    expect(outcome.calls[0]).not.toContain(`--model ${PI_CLAUDE_MODEL}`);
+    expect(outcome.calls[0]).toContain("alwaysThinkingEnabled");
+    const saved = outcome.saved.find((row) => row.kind === "markdown");
+    expect(saved?.piAttempt?.model).toBe(PI_CLAUDE_OPUS_56_MODEL);
+    expect(saved?.piAttempt?.usage?.inputTokens ?? 0).toBeGreaterThan(0);
+    expect(outcome.pullRequests).toBe(1);
+    const intent = await provenance.getIntent(77);
+    expect(intent?.status).toBe("confirmed");
+    expect(intent?.contributors).toContainEqual({ type: PI_CLAUDE_PROVIDER, model: PI_CLAUDE_OPUS_56_MODEL });
+    expect(intent?.publisher).toEqual({ type: PI_CLAUDE_PROVIDER, model: PI_CLAUDE_OPUS_56_MODEL });
+  });
+});
 
 describe("Pi Claude route safety-flag refusal", () => {
   test.each([1, 0])(
