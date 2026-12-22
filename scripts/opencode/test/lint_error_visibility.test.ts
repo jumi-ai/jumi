@@ -32,7 +32,7 @@ export function lintFlagTokens(script: string): string[] {
   return script.split(/\s+/).filter((token) => token.startsWith("--"));
 }
 
-function checkBiome(args: string[]): { exitCode: number; output: string } {
+function checkBiome(args: string[]): { exitCode: number | null; output: string } {
   const proc = Bun.spawnSync([BIOME_BIN, ...args], {
     cwd: PKG_DIR,
     stdout: "pipe",
