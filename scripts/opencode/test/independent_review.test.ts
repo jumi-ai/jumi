@@ -10,8 +10,10 @@ import {
   withIndependentFallbackLine,
 } from "../src/independent_review.ts";
 import { MemoryProvenanceStore } from "../src/provenance.ts";
+import { QUOTA_MESSAGE } from "../src/quota.ts";
 import { isTerminalSkipReason, type ReviewApi, reviewPullRequest } from "../src/review.ts";
-import { parseRunnersCatalog } from "../src/runners.ts";
+import { RunnerCooldownStore } from "../src/runner_cooldown.ts";
+import { type NamedRunner, parseRunnersCatalog } from "../src/runners.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
 import { makeBranch, makeFile, makePR } from "./fixtures.ts";
 import { frozenGit } from "./harness/git.ts";
@@ -995,5 +997,202 @@ describe("reviewPullRequest independent selection", () => {
       const markdown = persisted.find((p) => p.kind === "markdown")?.markdown ?? "";
       expect(markdown).toContain("Reviewer family also wrote this PR");
     });
+  });
+});
+
+describe("reviewPullRequest independent selection with cooldowns", () => {
+  const CODEX_COOLDOWN_RUNNER: NamedRunner = { name: "codex", type: "codex", model: "gpt-6", effort: "high" };
+  const CLAUDE_API_COOLDOWN_RUNNER: NamedRunner = {
+    name: "claude-api",
+    type: "claude",
+    model: "claude-opus-5",
+    effort: "high",
+  };
+  const CLAUDE_COOLDOWN_RUNNER: NamedRunner = {
+    name: "claude",
+    type: "claude",
+    model: "claude-opus-5",
+    effort: "high",
+  };
+  const COOLDOWN_CHAIN = [CODEX_COOLDOWN_RUNNER, CLAUDE_API_COOLDOWN_RUNNER, CLAUDE_COOLDOWN_RUNNER];
+  const COOLDOWN_POLICY = {
+    enabled: true,
+    groups: {
+      claude: [{ type: "claude", model: "claude-opus-5" }],
+      codex: [{ type: "codex", model: "gpt-6" }],
+    },
+  };
+  const NOW = 1_700_000_000_000;
+
+  async function claudeWrittenStore(): Promise<MemoryProvenanceStore> {
+    const store = new MemoryProvenanceStore();
+    await store.confirmPublication({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 7,
+      branch: "feature",
+      headSha: "head1",
+      contributors: [{ ...OPUS_CLAUDE }],
+      publisher: { ...OPUS_CLAUDE },
+      jobId: 1,
+      jobKey: "k",
+      delivery: "d",
+      jobKind: "implement",
+    });
+    return store;
+  }
+
+  function reviewApi(): ReviewApi {
+    return independentApi({ getPR: async () => makePR({ head: makeBranch({ ref: "feature", sha: "head1" }) }) });
+  }
+
+  test("cooled writer-family runner never pulls a writer ahead of a healthy independent reviewer", async () => {
+    for (const draw of [0, 0.999999]) {
+      const provenance = await claudeWrittenStore();
+      const cooldowns = new RunnerCooldownStore();
+      cooldowns.recordCredit("claude-api", { nowMs: NOW });
+      await withWorkspace(async (workspace) => {
+        const seen: string[] = [];
+        const persisted: Array<{ kind: string; markdown?: string }> = [];
+        const result = await reviewPullRequest({
+          ...baseOptions,
+          workspace,
+          gitRunner: frozenGit("head1"),
+          api: reviewApi(),
+          chain: COOLDOWN_CHAIN,
+          independentReview: COOLDOWN_POLICY,
+          provenance,
+          forgeKind: "gitea",
+          runnerSelection: "random-start",
+          runnerRandom: () => draw,
+          runnerCooldowns: cooldowns,
+          cooldownNowMs: () => NOW,
+          persistResult: async (value) => {
+            persisted.push(value as { kind: string; markdown?: string });
+          },
+          engine: async (opts) => {
+            seen.push(opts.runnerName ?? opts.model);
+            await writeFile(join(workspace, "JUMI_REVIEW.md"), "Looks good\n<!-- jumi-check: success -->");
+            return { status: "ok", runner: { type: opts.type ?? "opencode", model: opts.model } };
+          },
+        });
+        expect(result).toEqual({ status: "posted" });
+        expect(seen).toEqual(["codex"]);
+        const markdown = persisted.find((p) => p.kind === "markdown")?.markdown ?? "";
+        expect(markdown).not.toContain(INDEPENDENT_REVIEW_FALLBACK_LINE);
+      });
+    }
+  });
+
+  test("cooled runner hop still reaches the writer family with the disclosure", async () => {
+    const provenance = await claudeWrittenStore();
+    const cooldowns = new RunnerCooldownStore();
+    cooldowns.recordCredit("claude-api", { nowMs: NOW });
+    await withWorkspace(async (workspace) => {
+      const seen: string[] = [];
+      const persisted: Array<{ kind: string; markdown?: string }> = [];
+      const result = await reviewPullRequest({
+        ...baseOptions,
+        workspace,
+        gitRunner: frozenGit("head1"),
+        api: reviewApi(),
+        chain: COOLDOWN_CHAIN,
+        independentReview: COOLDOWN_POLICY,
+        provenance,
+        forgeKind: "gitea",
+        runnerSelection: "random-start",
+        runnerRandom: () => 0.999999,
+        runnerCooldowns: cooldowns,
+        cooldownNowMs: () => NOW,
+        timeoutMs: 900_000,
+        remainingLeaseMs: () => 900_000,
+        persistResult: async (value) => {
+          persisted.push(value as { kind: string; markdown?: string });
+        },
+        engine: async (opts) => {
+          seen.push(opts.runnerName ?? opts.model);
+          if (opts.runnerName === "codex") {
+            return { status: "stuck", message: QUOTA_MESSAGE, quota: "resetting" };
+          }
+          await writeFile(join(workspace, "JUMI_REVIEW.md"), "Looks good\n<!-- jumi-check: success -->");
+          return { status: "ok", runner: { type: opts.type ?? "opencode", model: opts.model } };
+        },
+      });
+      expect(result).toEqual({ status: "posted" });
+      expect(seen).toEqual(["codex", "claude"]);
+      const markdown = persisted.find((p) => p.kind === "markdown")?.markdown ?? "";
+      expect(markdown).toContain(INDEPENDENT_REVIEW_FALLBACK_LINE);
+    });
+  });
+
+  test("only the independent reviewer cooled starts the first healthy writer-family runner", async () => {
+    const provenance = await claudeWrittenStore();
+    const cooldowns = new RunnerCooldownStore();
+    cooldowns.recordCredit("codex", { nowMs: NOW });
+    await withWorkspace(async (workspace) => {
+      const seen: string[] = [];
+      const persisted: Array<{ kind: string; markdown?: string }> = [];
+      const result = await reviewPullRequest({
+        ...baseOptions,
+        workspace,
+        gitRunner: frozenGit("head1"),
+        api: reviewApi(),
+        chain: COOLDOWN_CHAIN,
+        independentReview: COOLDOWN_POLICY,
+        provenance,
+        forgeKind: "gitea",
+        runnerSelection: "random-start",
+        runnerRandom: () => 0.999999,
+        runnerCooldowns: cooldowns,
+        cooldownNowMs: () => NOW,
+        persistResult: async (value) => {
+          persisted.push(value as { kind: string; markdown?: string });
+        },
+        engine: async (opts) => {
+          seen.push(opts.runnerName ?? opts.model);
+          await writeFile(join(workspace, "JUMI_REVIEW.md"), "Looks good\n<!-- jumi-check: success -->");
+          return { status: "ok", runner: { type: opts.type ?? "opencode", model: opts.model } };
+        },
+      });
+      expect(result).toEqual({ status: "posted" });
+      expect(seen).toEqual(["claude-api"]);
+      const markdown = persisted.find((p) => p.kind === "markdown")?.markdown ?? "";
+      expect(markdown).toContain(INDEPENDENT_REVIEW_FALLBACK_LINE);
+    });
+  });
+
+  test("unknown writers still follow the random draw over healthy runners", async () => {
+    for (const [draw, expected] of [
+      [0, "codex"],
+      [0.999999, "claude"],
+    ] as const) {
+      const cooldowns = new RunnerCooldownStore();
+      cooldowns.recordCredit("claude-api", { nowMs: NOW });
+      await withWorkspace(async (workspace) => {
+        const seen: string[] = [];
+        const result = await reviewPullRequest({
+          ...baseOptions,
+          workspace,
+          gitRunner: frozenGit("head1"),
+          api: reviewApi(),
+          chain: COOLDOWN_CHAIN,
+          independentReview: COOLDOWN_POLICY,
+          provenance: new MemoryProvenanceStore(),
+          forgeKind: "gitea",
+          runnerSelection: "random-start",
+          runnerRandom: () => draw,
+          runnerCooldowns: cooldowns,
+          cooldownNowMs: () => NOW,
+          engine: async (opts) => {
+            seen.push(opts.runnerName ?? opts.model);
+            await writeFile(join(workspace, "JUMI_REVIEW.md"), "Looks good\n<!-- jumi-check: success -->");
+            return { status: "ok", runner: { type: opts.type ?? "opencode", model: opts.model } };
+          },
+        });
+        expect(result).toEqual({ status: "posted" });
+        expect(seen).toEqual([expected]);
+      });
+    }
   });
 });

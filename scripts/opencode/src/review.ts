@@ -146,6 +146,7 @@ import type { RunnerCooldownConfig, RunnerCooldownStore } from "./runner_cooldow
 import {
   appendRunnerStamp,
   describeAttemptOrder,
+  filterCooledPreservingOrder,
   formatRunnerStamp,
   type IndependentReviewConfig,
   type NamedRunner,
@@ -2519,13 +2520,11 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
     }
     effectiveChain = rotated;
   } else if (effectiveChain && cooldownOrdering && effectiveChain.length > 0) {
-    const filtered = orderChainForJob(
-      effectiveChain,
-      runnerSelection,
-      opts.runnerRandom ?? Math.random,
-      cooldownOrdering
-    );
-    if (filtered.length !== effectiveChain.length) effectiveChain = filtered;
+    // Independent preference (or a single-runner chain) already chose the
+    // order: cooldowns only remove runners so the survivors keep their
+    // relative order instead of drawing a new start across preferred and
+    // writer families.
+    effectiveChain = filterCooledPreservingOrder(effectiveChain, cooldownOrdering);
   }
 
   // Per-attempt verdict contract, selected before each runner spawn from that
