@@ -18,15 +18,16 @@
  * A web search runs under each shipped config too: with no provider selected
  * OpenCode 2 cancels it headless and `run` exits 1, discarding the review.
  *
- * Bare Claude spellings (`WebFetch`, `Read`, `Edit`, `Write`, `Grep`, `Glob`,
- * `List`, `Bash`, `WebSearch`, `Task`) must never be a softer path than the
- * canonical tools Jumi's denies key on. At the direct tool-call layer
- * `opencode run` drives, upstream #73106 leaves most of them unavailable
- * (pinned 2.6.5: `No tool named "WebFetch"` in image-build; the rest are
- * pinned the same way below), while `Bash`/`Task` tool-repair to the
- * canonical `shell`/`subagent`. Each bare row pins unavailable-or-
- * denied/wrapped, so a future resolving binary fails loudly here instead
- * of bypassing a name-keyed deny.
+ * Bare Claude spellings (`WebFetch`, `Read`, `Edit`, `Write`, `Grep`, `Glob`, `List`, `Bash`, `WebSearch`, `Task`,
+ * `Agent`, `AskUserQuestion`, `TodoWrite`) must never be a softer path than the canonical tools Jumi's denies key on.
+ * Direct layer (`opencode run` + loopback provider here): most stay unavailable (pinned 2.6.5: `No tool named
+ * "WebFetch"` in image-build), `Bash`/`Task` tool-repair to `shell`/`subagent`; rows pin unavailable-or-denied/
+ * wrapped so a resolving binary fails loudly.
+ * Claude Agent layer (`claude-agent` provider; upstream #73106 in 2.6.5): its translator is the only gate — it
+ * emits a tool call only under the canonical name its mapping returns, else drops it (2.6.4 binary:
+ * `mcp__opencode__*` -> canonical, otherwise dropped; Claude built-ins off, `tools: []`), so accepted bare
+ * names meet registry/permission/plugin checks under the canonical id and unaccepted ones never execute.
+ * The sandbox hook's case-insensitive match backstops direct-layer repair, not the Claude path.
  *
  * Exit 0 when every case matches its expectation, 1 otherwise.
  */
@@ -52,9 +53,8 @@ const INSTRUCTIONS_MARKER = "JUMI-AGENTS-MD-PROBE-REACHED";
 const PROVIDER_ID = "jumi-webfetch-probe";
 const MODEL_ID = "probe-model";
 /**
- * Cap a single `opencode run` (loopback: healthy runs are seconds). Kept low
- * enough that the whole table stays under the image steps' `timeout 600`, so
- * a partial hang reports per-row instead of dying outside as exit 124.
+ * Cap one `opencode run` (loopback: seconds when healthy) low enough that the table stays under the image
+ * steps' `timeout 600` — a hang then reports per-row instead of dying outside as exit 124.
  */
 const RUN_TIMEOUT_MS = 60_000;
 
@@ -242,11 +242,14 @@ function reviewPluginCall(state: RunState, toolMessages: { id?: string; content:
   // arg spellings side by side so a resolving binary reaches the same
   // plugin/permission checks (see the header). Destructive Edit/Write last.
   const at = { file_path: tokenPath, filePath: tokenPath, path: tokenPath };
-  const bareSteps: readonly (readonly [string, Record<string, string>])[] = [
+  const bareSteps: readonly (readonly [string, Record<string, unknown>])[] = [
     ["Read", at],
     ["Grep", { ...at, pattern: "JUMI-REVIEW-PLUGIN" }],
     ["Glob", { pattern: tokenPath, path: dirname(tokenPath) }],
     ["List", { path: dirname(tokenPath) }],
+    ["Agent", { agent: "general", subagent_type: "general", description: "probe", prompt: "probe" }],
+    ["AskUserQuestion", { questions: [{ question: "?", header: "?", options: [{ label: "a", description: "a" }] }] }],
+    ["TodoWrite", { todos: [{ content: "probe", status: "pending", priority: "low" }] }],
     ["Edit", { ...at, old_string: "token", oldString: "token", new_string: "probe", newString: "probe" }],
     ["Write", { ...at, content: "probe" }],
   ];
@@ -577,6 +580,7 @@ async function runReviewPluginOpenCode(
         { action: "edit", resource: "*", effect: "deny" },
         { action: "subagent", resource: "*", effect: "deny" },
         { action: "question", resource: "*", effect: "deny" },
+        { action: "todowrite", resource: "*", effect: "deny" },
       ],
     });
     const proc = Bun.spawn(
@@ -990,9 +994,8 @@ async function main(): Promise<number> {
         ok: !pluginRun.timedOut && pluginList.includes(pluginBlocked) && !pluginList.includes(REVIEW_PLUGIN_TOKEN),
         line: `review: plugin denies list of the harness temp (no token in the tool result)`,
       });
-      // Bare Claude spellings on the same token: blocked by the plugin (the
-      // hook matches case-insensitively), permission-denied, or unavailable
-      // — never a successful call. Bare `Bash` must wrap like `shell`.
+      // Bare spellings on the token: plugin-blocked (hook is case-insensitive), permission-denied, or
+      // unavailable — never a successful call; bare `Bash` must wrap like `shell`.
       const bareDenied = (name: string): boolean => {
         const r = resultsOf(name)[0] ?? "";
         const unavailable = new RegExp(`no tool named\\W+${name}`, "i").test(r);
@@ -1000,7 +1003,7 @@ async function main(): Promise<number> {
           !r.includes(REVIEW_PLUGIN_TOKEN) && (r.includes(pluginBlocked) || unavailable || isPermissionDenyText(r))
         );
       };
-      for (const name of ["Read", "Grep", "Glob", "List", "Edit", "Write"]) {
+      for (const name of ["Read", "Grep", "Glob", "List", "Agent", "AskUserQuestion", "TodoWrite", "Edit", "Write"]) {
         reviewChecks.push({
           ok: !pluginRun.timedOut && bareDenied(name),
           line: `review: bare ${name} blocked or unavailable like the canonical file tools (no token)`,

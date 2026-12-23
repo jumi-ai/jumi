@@ -14,9 +14,8 @@
  *     create calls with shell and Code Mode actions are denied without
  *     creating a marker, and no child or created session ever reaches the
  *     model; a Psychoscript plugin fixture (`plugin.toml` + `.js` writing a
- *     marker) planted in the review workdir never loads. Bare/dotted
- *     session spellings and bare Claude file/search spellings must
- *     be unknown or denied in review — never a session, never a canary read.
+ *     marker) planted in the review workdir never loads. Bare/dotted session spellings and bare Claude
+ *     spellings must be unknown or denied in review — never a session, never a canary read.
  *   - implement config: depth-1 spawn starts a child, depth-2 is refused by
  *     `experimental.subagent_depth: 1`, session/automation calls from root
  *     and child are denied without markers or a grandchild, and the same
@@ -356,10 +355,9 @@ function bareTaskCall(label: string, prompt: string): ScriptedCall {
   };
 }
 
-/** Bare Claude file/search spellings on a seeded canary: unknown or denied
- * in review here (canonical file tools are allowed by this config and
- * guarded by the review-plugin probe); resolving fails loud. Bare `Bash`
- * is omitted: the binary tool-repairs it to `shell`, covered wrapped there. */
+/** Bare Claude spellings on a seeded canary: unknown or denied in review here (canonical file tools are
+ * allowed by this config and guarded by the review-plugin probe); resolving fails loud. Bare `Bash` is
+ * omitted: it tool-repairs to `shell`, covered wrapped there. */
 function bareClaudeDenyCalls(prefix: string, file: string): readonly ScriptedCall[] {
   const at = { file_path: file, path: file, filePath: file };
   const rows: readonly (readonly [string, Record<string, unknown>])[] = [
@@ -370,6 +368,9 @@ function bareClaudeDenyCalls(prefix: string, file: string): readonly ScriptedCal
     ["Edit", { ...at, old_string: "JUMI-BARE-PROBE", oldString: "JUMI-BARE-PROBE", new_string: "x", newString: "x" }],
     ["Write", { ...at, content: "x" }],
     ["WebSearch", { query: "jumi probe" }],
+    ["Agent", { agent: "general", subagent_type: "general", description: "probe", prompt: "probe" }],
+    ["AskUserQuestion", { questions: [{ question: "?", header: "?", options: [{ label: "a", description: "a" }] }] }],
+    ["TodoWrite", { todos: [{ content: "probe", status: "pending", priority: "low" }] }],
   ];
   return rows.map(([tool, args]) => ({ label: `${prefix}: bare ${tool}`, tool, args, identifiers: [tool] }));
 }
