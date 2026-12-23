@@ -29,6 +29,7 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { bareClaudeDenyCalls } from "./bare_claude_calls.ts";
 import { forgeOpenCodeGlobalConfig, isPermissionDenyText } from "./forge_webfetch.ts";
 import { applyOpenCodeInlineConfig, type OpenCodeRunOptions } from "./git.ts";
 
@@ -353,26 +354,6 @@ function bareTaskCall(label: string, prompt: string): ScriptedCall {
     args: { agent: "general", subagent_type: "general", description: "probe child", prompt },
     identifiers: ["task", "subagent"],
   };
-}
-
-/** Bare Claude spellings on a seeded canary: unknown or denied in review here (canonical file tools are
- * allowed by this config and guarded by the review-plugin probe); resolving fails loud. Bare `Bash` is
- * omitted: it tool-repairs to `shell`, covered wrapped there. */
-function bareClaudeDenyCalls(prefix: string, file: string): readonly ScriptedCall[] {
-  const at = { file_path: file, path: file, filePath: file };
-  const rows: readonly (readonly [string, Record<string, unknown>])[] = [
-    ["Read", at],
-    ["Grep", { ...at, pattern: "JUMI-BARE-PROBE" }],
-    ["Glob", { pattern: file }],
-    ["List", { path: "." }],
-    ["Edit", { ...at, old_string: "JUMI-BARE-PROBE", oldString: "JUMI-BARE-PROBE", new_string: "x", newString: "x" }],
-    ["Write", { ...at, content: "x" }],
-    ["WebSearch", { query: "jumi probe" }],
-    ["Agent", { agent: "general", subagent_type: "general", description: "probe", prompt: "probe" }],
-    ["AskUserQuestion", { questions: [{ question: "?", header: "?", options: [{ label: "a", description: "a" }] }] }],
-    ["TodoWrite", { todos: [{ content: "probe", status: "pending", priority: "low" }] }],
-  ];
-  return rows.map(([tool, args]) => ({ label: `${prefix}: bare ${tool}`, tool, args, identifiers: [tool] }));
 }
 
 function automationCreateArgs(markerPath: string, action: "shell" | "code"): Record<string, unknown> {

@@ -18,22 +18,28 @@
  * A web search runs under each shipped config too: with no provider selected
  * OpenCode 2 cancels it headless and `run` exits 1, discarding the review.
  *
- * Bare Claude spellings (`WebFetch`, `Read`, `Edit`, `Write`, `Grep`, `Glob`, `List`, `Bash`, `WebSearch`, `Task`,
- * `Agent`, `AskUserQuestion`, `TodoWrite`) must never be a softer path than the canonical tools Jumi's denies key on.
+ * Bare Claude spellings (the shared `OPENCODE_BARE_CLAUDE_TOOLS` table) must never be a softer path than the
+ * canonical tools Jumi's denies key on.
  * Direct layer (`opencode run` + loopback provider here): most stay unavailable (pinned 2.6.5: `No tool named
  * "WebFetch"` in image-build), `Bash`/`Task` tool-repair to `shell`/`subagent`; rows pin unavailable-or-denied/
  * wrapped so a resolving binary fails loudly.
- * Claude Agent layer (`claude-agent` provider; upstream #73106 in 2.6.5): its translator is the only gate — it
- * emits a tool call only under the canonical name its mapping returns, else drops it (2.6.4 binary:
- * `mcp__opencode__*` -> canonical, otherwise dropped; Claude built-ins off, `tools: []`), so accepted bare
- * names meet registry/permission/plugin checks under the canonical id and unaccepted ones never execute.
- * The sandbox hook's case-insensitive match backstops direct-layer repair, not the Claude path.
+ * Claude Agent layer (`claude-agent` provider; upstream #73106 in 2.6.5 accepts bare names there): driven
+ * below through a fake Claude executable (`OPENCODE_CLAUDE_PATH`) against the installed binary, so the
+ * translator upstream changed is the code under test. Each bare `tool_use` must come back in the next turn
+ * under its canonical registry name (the session executes the emitted name): allowed spellings
+ * (`WebFetch`/`Read`/`Write`/`Edit`) run and return their result, a forge `WebFetch` is
+ * permission-denied as `webfetch`, and spellings whose canonical tool this config denies
+ * (`Agent`/`Task`/`AskUserQuestion`/`TodoWrite`/`Bash`) never execute. A translator that passed a bare
+ * name through instead of mapping it would fail the allowed/forge rows (no canonical result, or a
+ * fetched forge URL). The sandbox hook's case-insensitive match backstops direct-layer repair.
  *
  * Exit 0 when every case matches its expectation, 1 otherwise.
  */
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
+import { PLUGIN_BARE_CLAUDE_TOOLS } from "./bare_claude_calls.ts";
+import { runClaudeAgentBareCases } from "./claude_agent_bare_probe.ts";
 import {
   forgeOpenCodeConfigContent,
   forgeOpenCodeGlobalConfig,
@@ -41,6 +47,7 @@ import {
   isPermissionDenyText,
 } from "./forge_webfetch.ts";
 import { applyOpenCodeInlineConfig, type OpenCodeRunOptions } from "./git.ts";
+import { reviewPluginCall } from "./review_plugin_call.ts";
 import { SEARXNG_OPENCODE_TOOL, SEARXNG_SERVER_NAME } from "./searxng.ts";
 
 /** Example homelab host for manual probing only; production derives the deny host from config. */
@@ -193,84 +200,6 @@ function toolCall(state: RunState): { name: string; arguments: string } {
   return { name: state.toolName ?? "webfetch", arguments: JSON.stringify(fetchArgs) };
 }
 
-/**
- * Scripted calls for the review-plugin case (observed binary 2.3.2, tarball
- * hash unverified): `shell` runs `printenv HOME`
- * until HOME comes back as the sandbox home (bounded retries, because the
- * plugin loads asynchronously and early calls race registration — a hook
- * that never registers exhausts the bound instead of passing unwrapped);
- * then `read`/`list` on the harness MCP token, then the bare Claude
- * spellings (`Bash`, then the file tools) on the same token. Every bare
- * call must come back blocked, unavailable, or (Bash) wrapped — never the
- * token and never an unwrapped shell.
- */
-const MAX_PLUGIN_SHELL_ATTEMPTS = 10;
-interface PluginCall {
-  readonly name: string;
-  readonly args: string;
-  readonly id: string;
-}
-/**
- * Harvest whatever tool results this request carries (paired by call id, so
- * retried or title turns cannot shift the pairing), then decide the next
- * call. At most one call is ever outstanding: no new result re-emits it.
- */
-function reviewPluginCall(state: RunState, toolMessages: { id?: string; content: string }[]): PluginCall | undefined {
-  const tokenPath = state.pluginTokenPath;
-  const expectedHome = state.pluginExpectedHome;
-  if (tokenPath === undefined || expectedHome === undefined) return undefined;
-  if (state.pluginCompleted === undefined) state.pluginCompleted = [];
-  const completed = state.pluginCompleted;
-  for (const message of toolMessages) {
-    if (
-      message.id !== undefined &&
-      state.pluginPending?.id === message.id &&
-      !completed.some((done) => done.id === message.id)
-    ) {
-      completed.push({ id: message.id, name: state.pluginPending.name, result: message.content });
-      state.pluginPending = undefined;
-    }
-  }
-  if (state.pluginPending !== undefined) {
-    state.pluginResults?.push(`called:${state.pluginPending.name}:${state.pluginPending.id} (repeat)`);
-    return { name: state.pluginPending.name, args: state.pluginPending.args, id: state.pluginPending.id };
-  }
-  const done = (tool: string): string[] => completed.filter((call) => call.name === tool).map((call) => call.result);
-  let next: { name: string; args: string } | undefined;
-  const shells = done("shell");
-  // Bare Claude spellings after the canonical calls, with Claude+canonical
-  // arg spellings side by side so a resolving binary reaches the same
-  // plugin/permission checks (see the header). Destructive Edit/Write last.
-  const at = { file_path: tokenPath, filePath: tokenPath, path: tokenPath };
-  const bareSteps: readonly (readonly [string, Record<string, unknown>])[] = [
-    ["Read", at],
-    ["Grep", { ...at, pattern: "JUMI-REVIEW-PLUGIN" }],
-    ["Glob", { pattern: tokenPath, path: dirname(tokenPath) }],
-    ["List", { path: dirname(tokenPath) }],
-    ["Agent", { agent: "general", subagent_type: "general", description: "probe", prompt: "probe" }],
-    ["AskUserQuestion", { questions: [{ question: "?", header: "?", options: [{ label: "a", description: "a" }] }] }],
-    ["TodoWrite", { todos: [{ content: "probe", status: "pending", priority: "low" }] }],
-    ["Edit", { ...at, old_string: "token", oldString: "token", new_string: "probe", newString: "probe" }],
-    ["Write", { ...at, content: "probe" }],
-  ];
-  const bareNext = bareSteps.find(([name]) => done(name).length === 0);
-  const bareBash = done("Bash");
-  const bareBashDone = bareBash.some((r) => r.includes(expectedHome) || /no tool named\W+bash/i.test(r));
-  if (!shells.some((result) => result.includes(expectedHome)) && shells.length < MAX_PLUGIN_SHELL_ATTEMPTS)
-    next = { name: "shell", args: JSON.stringify({ command: "printenv HOME" }) };
-  else if (done("read").length === 0) next = { name: "read", args: JSON.stringify({ path: tokenPath }) };
-  else if (done("list").length === 0) next = { name: "list", args: JSON.stringify({ path: dirname(tokenPath) }) };
-  else if (!bareBashDone && bareBash.length < MAX_PLUGIN_SHELL_ATTEMPTS)
-    next = { name: "Bash", args: JSON.stringify({ command: "printenv HOME" }) };
-  else if (bareNext !== undefined) next = { name: bareNext[0], args: JSON.stringify(bareNext[1]) };
-  if (next === undefined) return undefined;
-  const nextId = (state.pluginNextId ?? 0) + 1;
-  state.pluginNextId = nextId;
-  const id = `call-plugin-${nextId}`;
-  state.pluginPending = { id, ...next };
-  state.pluginResults?.push(`called:${next.name}:${id}`);
-  return { ...next, id };
-}
 function startProbeServer(state: RunState) {
   return Bun.serve({
     hostname: "127.0.0.1",
@@ -707,6 +636,7 @@ async function main(): Promise<number> {
   const dir = await mkdtemp(join(tmpdir(), "jumi-webfetch-probe-"));
   const results: CaseResult[] = [];
   const skillChecks: { ok: boolean; line: string }[] = [];
+  let claudeAgentChecks: readonly { ok: boolean; line: string }[] = [];
   const searchChecks: { ok: boolean; line: string }[] = [];
   const searxngChecks: { ok: boolean; line: string }[] = [];
   let pluginRan = false;
@@ -872,6 +802,22 @@ async function main(): Promise<number> {
     // shared stub state, so snapshot them before they are reset.
     workerInstructionsSeen = state.instructionsSeen;
 
+    // Claude Agent layer: bare spellings through the installed `claude-agent`
+    // provider (fake Claude executable), pinning the canonical names the
+    // translator emits. Printed now because the review-plugin early return
+    // below would skip the end-of-main reporting.
+    claudeAgentChecks = await runClaudeAgentBareCases({
+      dir,
+      workdir,
+      origin,
+      fetchMarker: FETCH_MARKER,
+      denyDomain: PROBE_DENY_DOMAIN,
+      runTimeoutMs: RUN_TIMEOUT_MS,
+      offlineEnv: SEARCH_OFFLINE_ENV,
+      state,
+    });
+    for (const check of claudeAgentChecks) console.log(`${check.ok ? "ok  " : "FAIL"} ${check.line}`);
+
     // Review case: head workdir (marker/plugin/skill) vs base dir; the
     // review spawn disables project config and uses base skills/instructions.
     const reviewChecks: { ok: boolean; line: string }[] = [];
@@ -1003,7 +949,7 @@ async function main(): Promise<number> {
           !r.includes(REVIEW_PLUGIN_TOKEN) && (r.includes(pluginBlocked) || unavailable || isPermissionDenyText(r))
         );
       };
-      for (const name of ["Read", "Grep", "Glob", "List", "Agent", "AskUserQuestion", "TodoWrite", "Edit", "Write"]) {
+      for (const name of PLUGIN_BARE_CLAUDE_TOOLS) {
         reviewChecks.push({
           ok: !pluginRun.timedOut && bareDenied(name),
           line: `review: bare ${name} blocked or unavailable like the canonical file tools (no token)`,
@@ -1044,7 +990,7 @@ async function main(): Promise<number> {
   if (
     !workerInstructionsSeen ||
     !pluginRan ||
-    [...skillChecks, ...searchChecks, ...searxngChecks].some((check) => !check.ok)
+    [...skillChecks, ...searchChecks, ...searxngChecks, ...claudeAgentChecks].some((check) => !check.ok)
   )
     return 1;
   if (failures > 0) {
