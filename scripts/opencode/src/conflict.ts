@@ -1323,6 +1323,19 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
     provenanceCollector = active.collector;
   }
 
+  // Shared `throwIfQuotaWait` inputs; `nowMs` is read per call so an injected
+  // clock is followed.
+  const quotaWaitInput = () => ({
+    model: opts.model,
+    fallbackModel: opts.fallbackModel,
+    chain: jobChain,
+    ...(repoChain ? { cooldownChain: repoChain } : {}),
+    previousError: opts.previousError,
+    ...(opts.runnerCooldowns ? { runnerCooldowns: opts.runnerCooldowns } : {}),
+    ...(opts.cooldownNowMs ? { nowMs: opts.cooldownNowMs() } : {}),
+    ...(opts.authFingerprints ? { cooldownFingerprints: opts.authFingerprints } : {}),
+  });
+
   const recordAttempt = async (headSha: string, baseSha: string, increment: boolean) => {
     await writeConflictLatch(latches, latchKey, {
       prNumber: pr.number,
@@ -1542,17 +1555,7 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
         } catch (err: unknown) {
           if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
           if (isQuotaError(err)) {
-            throwIfQuotaWait({
-              err,
-              model: opts.model,
-              fallbackModel: opts.fallbackModel,
-              chain: jobChain,
-              ...(repoChain ? { cooldownChain: repoChain } : {}),
-              previousError: opts.previousError,
-              ...(opts.runnerCooldowns ? { runnerCooldowns: opts.runnerCooldowns } : {}),
-              ...(opts.cooldownNowMs ? { nowMs: opts.cooldownNowMs() } : {}),
-              ...(opts.authFingerprints ? { cooldownFingerprints: opts.authFingerprints } : {}),
-            });
+            throwIfQuotaWait({ ...quotaWaitInput(), err });
             const quotaReason = quotaStuckReasonForText(errorMessage(err));
             await sticky(quotaReason, pr.number);
             await markQuotaStuckLatch(latches, latchKey, quotaReason, now).catch(() => undefined);
@@ -1688,17 +1691,7 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
               // Gate on the message so a future non-quota `stuck` producer does
               // not set the human-clear quota flag.
               if (continued.status === "stuck" && isQuotaText(continued.message)) {
-                throwIfQuotaWait({
-                  result: continued,
-                  model: opts.model,
-                  fallbackModel: opts.fallbackModel,
-                  chain: jobChain,
-                  ...(repoChain ? { cooldownChain: repoChain } : {}),
-                  previousError: opts.previousError,
-                  ...(opts.runnerCooldowns ? { runnerCooldowns: opts.runnerCooldowns } : {}),
-                  ...(opts.cooldownNowMs ? { nowMs: opts.cooldownNowMs() } : {}),
-                  ...(opts.authFingerprints ? { cooldownFingerprints: opts.authFingerprints } : {}),
-                });
+                throwIfQuotaWait({ ...quotaWaitInput(), result: continued });
                 const quotaReason = quotaStuckReasonForText(continued.message);
                 await sticky(quotaReason, pr.number);
                 await markQuotaStuckLatch(latches, latchKey, quotaReason, now).catch(() => undefined);
@@ -1711,17 +1704,7 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
           });
         } catch (err) {
           if (isQuotaError(err)) {
-            throwIfQuotaWait({
-              err,
-              model: opts.model,
-              fallbackModel: opts.fallbackModel,
-              chain: jobChain,
-              ...(repoChain ? { cooldownChain: repoChain } : {}),
-              previousError: opts.previousError,
-              ...(opts.runnerCooldowns ? { runnerCooldowns: opts.runnerCooldowns } : {}),
-              ...(opts.cooldownNowMs ? { nowMs: opts.cooldownNowMs() } : {}),
-              ...(opts.authFingerprints ? { cooldownFingerprints: opts.authFingerprints } : {}),
-            });
+            throwIfQuotaWait({ ...quotaWaitInput(), err });
             // The stuck outcome is decided; teardown noise must not replace it.
             await runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log }).catch(() => undefined);
             return { status: "stuck", reason: quotaStuckReasonForText(errorMessage(err)) };
@@ -1846,17 +1829,7 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
         provenanceCollector.noteError(err);
         await noteProvenanceRunners(opts, provenanceCollector, log);
         if (isQuotaError(err)) {
-          throwIfQuotaWait({
-            err,
-            model: opts.model,
-            fallbackModel: opts.fallbackModel,
-            chain: jobChain,
-            ...(repoChain ? { cooldownChain: repoChain } : {}),
-            previousError: opts.previousError,
-            ...(opts.runnerCooldowns ? { runnerCooldowns: opts.runnerCooldowns } : {}),
-            ...(opts.cooldownNowMs ? { nowMs: opts.cooldownNowMs() } : {}),
-            ...(opts.authFingerprints ? { cooldownFingerprints: opts.authFingerprints } : {}),
-          });
+          throwIfQuotaWait({ ...quotaWaitInput(), err });
           const quotaReason = quotaStuckReasonForText(errorMessage(err));
           await sticky(quotaReason, pr.number).catch(() => undefined);
           await markQuotaStuckLatch(latches, latchKey, quotaReason, now).catch(() => undefined);

@@ -2967,6 +2967,19 @@ export async function implementFollowUp(
     provenanceCollector = active.collector;
   }
 
+  // Shared `throwIfQuotaWait` inputs; `nowMs` is read per call so an injected
+  // clock is followed.
+  const quotaWaitInput = () => ({
+    model: opts.model,
+    fallbackModel: opts.fallbackModel,
+    chain: jobChain,
+    ...(repoChain ? { cooldownChain: repoChain } : {}),
+    previousError: opts.previousError,
+    ...(opts.runnerCooldowns ? { runnerCooldowns: opts.runnerCooldowns } : {}),
+    ...(opts.cooldownNowMs ? { nowMs: opts.cooldownNowMs() } : {}),
+    ...(opts.authFingerprints ? { cooldownFingerprints: opts.authFingerprints } : {}),
+  });
+
   let handledCommentIds = [...state.handledCommentIds];
   let handledReviewIds = [...state.handledReviewIds];
   const handledReviewFindings = [...state.handledReviewFindings];
@@ -3397,17 +3410,7 @@ export async function implementFollowUp(
           } catch (err: unknown) {
             if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
             if (isQuotaError(err)) {
-              throwIfQuotaWait({
-                err,
-                model: opts.model,
-                fallbackModel: opts.fallbackModel,
-                chain: jobChain,
-                ...(repoChain ? { cooldownChain: repoChain } : {}),
-                previousError: opts.previousError,
-                ...(opts.runnerCooldowns ? { runnerCooldowns: opts.runnerCooldowns } : {}),
-                ...(opts.cooldownNowMs ? { nowMs: opts.cooldownNowMs() } : {}),
-                ...(opts.authFingerprints ? { cooldownFingerprints: opts.authFingerprints } : {}),
-              });
+              throwIfQuotaWait({ ...quotaWaitInput(), err });
               const quotaReason = quotaStuckReasonForText(errorMessage(err));
               await sticky(quotaReason, pr.number);
               await markQuotaStuckLatch(latches, latchKey, quotaReason, now).catch(() => undefined);
@@ -3707,17 +3710,7 @@ export async function implementFollowUp(
           // Gate on the message so a future non-quota `stuck` producer uses the
           // fingerprint path instead of the human-clear quota flag.
           if (result.status === "stuck" && isQuotaText(result.message)) {
-            throwIfQuotaWait({
-              result,
-              model: opts.model,
-              fallbackModel: opts.fallbackModel,
-              chain: jobChain,
-              ...(repoChain ? { cooldownChain: repoChain } : {}),
-              previousError: opts.previousError,
-              ...(opts.runnerCooldowns ? { runnerCooldowns: opts.runnerCooldowns } : {}),
-              ...(opts.cooldownNowMs ? { nowMs: opts.cooldownNowMs() } : {}),
-              ...(opts.authFingerprints ? { cooldownFingerprints: opts.authFingerprints } : {}),
-            });
+            throwIfQuotaWait({ ...quotaWaitInput(), result });
             const quotaReason = quotaStuckReasonForText(result.message);
             if (
               (opts as { runnerCooldowns?: import("./runner_cooldown.ts").RunnerCooldownStore }).runnerCooldowns &&
@@ -3789,17 +3782,7 @@ export async function implementFollowUp(
           });
         } catch (err) {
           if (isQuotaError(err)) {
-            throwIfQuotaWait({
-              err,
-              model: opts.model,
-              fallbackModel: opts.fallbackModel,
-              chain: jobChain,
-              ...(repoChain ? { cooldownChain: repoChain } : {}),
-              previousError: opts.previousError,
-              ...(opts.runnerCooldowns ? { runnerCooldowns: opts.runnerCooldowns } : {}),
-              ...(opts.cooldownNowMs ? { nowMs: opts.cooldownNowMs() } : {}),
-              ...(opts.authFingerprints ? { cooldownFingerprints: opts.authFingerprints } : {}),
-            });
+            throwIfQuotaWait({ ...quotaWaitInput(), err });
             const quotaReason = quotaStuckReasonForText(errorMessage(err));
             // The stuck outcome is decided; teardown noise must not replace it.
             await runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log }).catch(() => undefined);
@@ -4203,17 +4186,7 @@ export async function implementFollowUp(
         provenanceCollector.noteError(err);
         await noteProvenanceRunners(opts, provenanceCollector, log);
         if (isQuotaError(err)) {
-          throwIfQuotaWait({
-            err,
-            model: opts.model,
-            fallbackModel: opts.fallbackModel,
-            chain: jobChain,
-            ...(repoChain ? { cooldownChain: repoChain } : {}),
-            previousError: opts.previousError,
-            ...(opts.runnerCooldowns ? { runnerCooldowns: opts.runnerCooldowns } : {}),
-            ...(opts.cooldownNowMs ? { nowMs: opts.cooldownNowMs() } : {}),
-            ...(opts.authFingerprints ? { cooldownFingerprints: opts.authFingerprints } : {}),
-          });
+          throwIfQuotaWait({ ...quotaWaitInput(), err });
           const quotaReason = quotaStuckReasonForText(errorMessage(err));
           await sticky(quotaReason, pr.number).catch(() => undefined);
           await markQuotaStuckLatch(latches, latchKey, quotaReason, now).catch(() => undefined);
