@@ -78,6 +78,13 @@ export function throwIfQuotaWait(input: {
   model: string;
   fallbackModel?: string;
   chain?: readonly { model: string; name?: string }[];
+  /**
+   * Full repository-allowed chain for the cooldown wait decision. Defaults to
+   * `chain`. Callers whose `chain` is narrowed to survivors pass the complete
+   * set so runners that were already cooled still count toward the earliest
+   * cooldown end.
+   */
+  cooldownChain?: readonly { model: string; name?: string }[];
   laterModels?: readonly string[];
   runnerModel?: string;
   hopRefused?: boolean;
@@ -118,8 +125,9 @@ export function throwIfQuotaWait(input: {
   // so the caller throws its generic error (also an immediate retry).
   // Only when every entry is cooled do we requeue, and then with the earliest
   // cooldown end, not the flat default.
-  if (input.runnerCooldowns && input.chain?.length) {
-    const named = input.chain.filter(
+  const cooldownChain = input.cooldownChain ?? input.chain;
+  if (input.runnerCooldowns && cooldownChain?.length) {
+    const named = cooldownChain.filter(
       (r): r is { model: string; name: string } => typeof (r as { name?: unknown }).name === "string"
     );
     if (named.length > 0) {

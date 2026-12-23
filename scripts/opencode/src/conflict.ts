@@ -1264,6 +1264,9 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
   // so that restart stays inside the narrowed set.
   let repoChain = opts.chain ?? claimed.effectiveChain;
   const repoBaseChain = opts.chain ?? claimed.effectiveChain;
+  // Secret scrubbing covers every configured runner, including runners that
+  // a cooldown (or the repository allow-list) removed from the attempt order.
+  const secretChain = repoBaseChain;
   if (repoBaseChain && repoBaseChain.length > 0) {
     // Only the resolve runs in the fail-open `try` (inside the helper);
     // the fail-closed sticky runs after it so a sticky failure propagates
@@ -1300,6 +1303,10 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
       independentReview: opts.independentReview,
       provenance: opts.provenance,
       provenanceJob: opts.provenanceJob,
+      ...(opts.runnerCooldowns ? { runnerCooldowns: opts.runnerCooldowns } : {}),
+      ...(opts.runnerCooldownConfig ? { runnerCooldownConfig: opts.runnerCooldownConfig } : {}),
+      ...(opts.cooldownNowMs ? { cooldownNowMs: opts.cooldownNowMs } : {}),
+      ...(opts.authFingerprints ? { authFingerprints: opts.authFingerprints } : {}),
       owner,
       repo,
       prNumber: pr.number,
@@ -1359,7 +1366,7 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
       worktree,
       store,
       key,
-      workerPublishSecrets(loop.auth.token, jobChain),
+      workerPublishSecrets(loop.auth.token, secretChain),
       log,
       seed
     );
@@ -1525,7 +1532,7 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
             handoffSeed: injectedHandoff ?? null,
             workerMcp: conflictWorkerMcpRef,
             workerStore: conflictWorkerStore,
-            chain: jobChain,
+            chain: secretChain,
             ...(conflictSetupBlock ? { repoSetupBlock: conflictSetupBlock } : {}),
             onPid: loop.engineOnPid(opts.onPid),
             onRunner: (r) => {
@@ -1540,6 +1547,7 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
               model: opts.model,
               fallbackModel: opts.fallbackModel,
               chain: jobChain,
+              ...(repoChain ? { cooldownChain: repoChain } : {}),
               previousError: opts.previousError,
               ...(opts.runnerCooldowns ? { runnerCooldowns: opts.runnerCooldowns } : {}),
               ...(opts.cooldownNowMs ? { nowMs: opts.cooldownNowMs() } : {}),
@@ -1685,6 +1693,7 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
                   model: opts.model,
                   fallbackModel: opts.fallbackModel,
                   chain: jobChain,
+                  ...(repoChain ? { cooldownChain: repoChain } : {}),
                   previousError: opts.previousError,
                   ...(opts.runnerCooldowns ? { runnerCooldowns: opts.runnerCooldowns } : {}),
                   ...(opts.cooldownNowMs ? { nowMs: opts.cooldownNowMs() } : {}),
@@ -1707,6 +1716,7 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
               model: opts.model,
               fallbackModel: opts.fallbackModel,
               chain: jobChain,
+              ...(repoChain ? { cooldownChain: repoChain } : {}),
               previousError: opts.previousError,
               ...(opts.runnerCooldowns ? { runnerCooldowns: opts.runnerCooldowns } : {}),
               ...(opts.cooldownNowMs ? { nowMs: opts.cooldownNowMs() } : {}),
@@ -1841,6 +1851,7 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
             model: opts.model,
             fallbackModel: opts.fallbackModel,
             chain: jobChain,
+            ...(repoChain ? { cooldownChain: repoChain } : {}),
             previousError: opts.previousError,
             ...(opts.runnerCooldowns ? { runnerCooldowns: opts.runnerCooldowns } : {}),
             ...(opts.cooldownNowMs ? { nowMs: opts.cooldownNowMs() } : {}),
@@ -1856,7 +1867,7 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
           return;
         }
         await sticky(
-          `Jumi failed: ${stickyFailureDetail(err, workerPublishSecrets(loop.auth.token, jobChain))}`,
+          `Jumi failed: ${stickyFailureDetail(err, workerPublishSecrets(loop.auth.token, secretChain))}`,
           pr.number
         ).catch(() => undefined);
         const errorHash = fingerprintError(errorMessage(err));
