@@ -19,8 +19,8 @@
  *     create calls with shell and Code Mode actions are denied without
  *     creating a marker, and no child or created session ever reaches the
  *     model; a Psychoscript plugin fixture (`plugin.toml` + `.js` writing a
- *     marker) planted in the review workdir never loads. Bare spellings from
- *     Claude integrations (upstream #73106) are denied the same way.
+ *     marker) planted in the review workdir never loads. Bare/dotted
+ *     spellings must not spawn either — unknown or denied, never a session.
  *   - implement config: a depth-1 subagent spawn starts a child session, a
  *     depth-2 spawn is refused by `experimental.subagent_depth: 1` (as a
  *     depth-limit error or, on v2.6.0, a missing `subagent` tool), direct and
@@ -344,11 +344,10 @@ function sessionDenyCalls(prefix: string): readonly ScriptedCall[] {
 }
 
 /**
- * Bare/dotted spellings of the session tools as direct calls (upstream
- * #73106): the suffix forms drop the `opencode_` prefix, and the dotted
- * Code Mode ids arrive without the `tools.` `execute` wrapper. Both are
- * name-resolution paths in front of the same `opencode_session_*` denies
- * the canonical cases assert, so they get the same denial checks.
+ * Bare/dotted session-tool spellings (upstream #73106): whether the binary
+ * repairs them to the canonical tools or rejects them as unknown, no
+ * session may be created — the spawned-session guards catch a resolving
+ * spelling that slips past the deny.
  */
 function bareSessionDenyCalls(prefix: string): readonly ScriptedCall[] {
   const call = (kind: string, tool: string, args: Record<string, unknown>, ids: readonly string[]): ScriptedCall => ({
@@ -367,7 +366,7 @@ function bareSessionDenyCalls(prefix: string): readonly ScriptedCall[] {
   ];
 }
 
-/** Bare Claude Agent spelling for `subagent` (upstream #73106); both arg spellings ride along. */
+/** Bare Claude Agent spelling for `subagent`; both arg spellings ride along. */
 function bareTaskCall(label: string, prompt: string): ScriptedCall {
   return {
     label,
@@ -492,7 +491,8 @@ function driveScriptedSession(session: ScriptedSession, body: ChatRequestBody, r
 function denialChecks(session: ScriptedSession, calls: readonly ScriptedCall[]): Check[] {
   return calls.map((call) => {
     const result = session.results.get(call.label);
-    const ok = isDeniedToolResult(result, call.identifiers);
+    // A depth-limit refusal also proves no spawn (the child's bare `Task`).
+    const ok = isDeniedToolResult(result, call.identifiers) || isDepthDenied(result);
     return {
       ok,
       line: ok ? `${call.label}: denied` : `${call.label}: NOT DENIED: ${(result ?? "<no tool result>").slice(0, 240)}`,

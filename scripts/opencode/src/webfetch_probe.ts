@@ -23,12 +23,12 @@
  * OpenCode 2 cancels the search headless and `run` exits 1 after a finished
  * session, which discards the review.
  *
- * OpenCode 2.6.5 also accepts the bare Claude Agent spelling `WebFetch` for
- * the `webfetch` tool (upstream #73106; on 2.6.4 the same call comes back
- * "No tool named"), so the table carries that spelling too: an allow control
- * proves the installed binary resolves it to the fetch tool, and the forge
- * deny case then proves the deny, not name resolution failing, is what
- * stops the fetch.
+ * The bare Claude Agent spelling `WebFetch` is pinned as unavailable:
+ * upstream #73106 does not resolve it at the model tool-call layer — the
+ * pinned 2.6.5 binary answered `No tool named "WebFetch"` on both bare
+ * rows in image-build. Pinning that makes a future resolving binary fail
+ * here loudly, so the rows get re-pointed at the permission deny instead
+ * of the spelling silently becoming a second path to the fetch tool.
  *
  * Exit 0 when every case matches its expectation, 1 otherwise.
  */
@@ -83,7 +83,8 @@ const SEARCH_OFFLINE_ENV = {
   NO_PROXY: "127.0.0.1",
 };
 
-type Expectation = "allow" | "deny";
+/** `unavailable`: the installed binary must reject the tool name outright, with no fetch at all. */
+type Expectation = "allow" | "deny" | "unavailable";
 
 interface ProbeCase {
   /** Why this row exists, printed in the report. */
@@ -126,18 +127,20 @@ function probeCases(origin: string): readonly ProbeCase[] {
       expect: "deny",
     },
     {
-      // Bare Claude Agent spelling (upstream #73106, OpenCode 2.6.5): the
-      // allow control proves the installed binary resolves `WebFetch` to the
-      // fetch tool, so the deny row below cannot pass on an unknown name.
-      name: "bare WebFetch, unrelated host is fetchable",
+      // Bare Claude Agent spelling: on 2.6.5 the binary does not resolve
+      // `WebFetch` to the fetch tool (image-build evidence in the header),
+      // on either URL. Both rows fail the moment a future binary resolves
+      // it — the unrelated-host row by fetching, the forge row by reaching
+      // the permission check instead of name resolution.
+      name: "bare WebFetch is not a tool, unrelated host",
       url: `${origin}/docs/upstream/readme`,
-      expect: "allow",
+      expect: "unavailable",
       toolName: "WebFetch",
     },
     {
-      name: "bare WebFetch, forge host reachable target",
+      name: "bare WebFetch is not a tool, forge host reachable target",
       url: `${origin}/gitea.kirmanak.stream/personal/jumi`,
-      expect: "deny",
+      expect: "unavailable",
       toolName: "WebFetch",
     },
   ];
@@ -625,6 +628,18 @@ function judge(probe: ProbeCase, state: RunState): CaseResult {
   if (probe.expect === "allow") {
     const ok = state.reached && result.includes(FETCH_MARKER);
     return { probe, ok, observed: ok ? "fetched" : `not fetched (reached=${state.reached}): ${result.slice(0, 200)}` };
+  }
+  if (probe.expect === "unavailable") {
+    // Keyed on the name-resolution text, not the absence of a hit: a resolved
+    // spelling fetches or permission-denies, and both must fail here.
+    const ok = /no tool named\W+webfetch/i.test(result) && !state.reached && !result.includes(FETCH_MARKER);
+    return {
+      probe,
+      ok,
+      observed: ok
+        ? "not a tool on the installed binary, no fetch"
+        : `resolved instead of unavailable (reached=${state.reached}): ${result.slice(0, 200)}`,
+    };
   }
   if (state.reached) {
     return { probe, ok: false, observed: "DENIED URL WAS FETCHED: the probe target received a request" };
