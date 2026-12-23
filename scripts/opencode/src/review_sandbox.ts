@@ -624,6 +624,31 @@ const AGY_REVIEW_FILE_TOOLS: readonly string[] = [
 ];
 export const OPENCODE_REVIEW_FILE_TOOLS: readonly string[] = ["read", "edit", "write", "grep", "glob", "list"];
 
+/**
+ * Bare Claude spellings for the canonical OpenCode tools: the names a
+ * Claude-native model or integration emits instead of the registry ids
+ * Jumi's permission denies key on. Every probe table is built from this one
+ * list (filtering the spellings it drives through its own rows), so adding a
+ * spelling for a future OpenCode bump adds it to each probe at once. The
+ * destructive `Edit`/`Write` spellings stay last for the plugin case's
+ * sequencing.
+ */
+export const OPENCODE_BARE_CLAUDE_TOOLS: readonly string[] = [
+  "Read",
+  "Grep",
+  "Glob",
+  "List",
+  "Bash",
+  "WebFetch",
+  "WebSearch",
+  "Task",
+  "Agent",
+  "AskUserQuestion",
+  "TodoWrite",
+  "Edit",
+  "Write",
+];
+
 /** Languages for the shared hook deny predicate (Python hooks and the OpenCode JS plugin). */
 export type ReviewShellDenyPredicateLanguage = "python" | "javascript";
 
@@ -976,10 +1001,12 @@ ${denyPredicate
       // File reads only: shell wrapping lives in create.before below (exactly
       // once). A rewrite here too would double-wrap.
       await ctx.tool.hook("execute.before", (event) => {
-        const tool = event.tool;
+        // Case-insensitive: a resolving bare Claude spelling (Read) must
+        // hit the same name-keyed deny as the canonical tool.
+        const tool = typeof event.tool === "string" ? event.tool.toLowerCase() : event.tool;
         if (typeof tool === "string" && fileTools.includes(tool)) {
           const toolInput = event.input ?? {};
-          const p = toolInput.filePath ?? toolInput.path;
+          const p = toolInput.filePath ?? toolInput.path ?? toolInput.file_path;
           if (isDenied(p)) throw new Error("Blocked: review sandbox denies reads of agent credentials");
         }
       });

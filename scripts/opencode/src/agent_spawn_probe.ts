@@ -3,15 +3,10 @@
  * Prove the agent-spawn boundary in the shipped OpenCode configs against the
  * *installed binary*, not a copy of its permission matcher.
  *
- * OpenCode v2.6.0 raised the default subagent nesting depth from 1 to 2,
- * turned on `opencode.session.create` / `opencode.session.prompt` for local
- * sessions by default (upstream #70264, #71503), and ships automations (shell,
- * Code Mode, or prompt actions) and Psychoscript plugins loaded from a
- * `plugin.toml` manifest. A config file shapes that boundary, so a unit test
- * of the JSON would still pass while a binary upgrade changed what a `subagent`,
- * session, or automation tool call does, or loaded a head checkout's plugin.
- * This probe drives the real binary at a loopback provider whose fake model
- * emits those tool calls.
+ * OpenCode v2.6.0 raised subagent nesting depth to 2, turned on
+ * `opencode.session.create`/`.prompt` by default (#70264, #71503), and ships
+ * automations and Psychoscript plugins. A JSON unit test would still pass
+ * while an upgrade changed that boundary, so this probe drives the binary.
  *
  * Cases:
  *   - review config: `subagent` is denied, direct and Code Mode session
@@ -19,28 +14,22 @@
  *     create calls with shell and Code Mode actions are denied without
  *     creating a marker, and no child or created session ever reaches the
  *     model; a Psychoscript plugin fixture (`plugin.toml` + `.js` writing a
- *     marker) planted in the review workdir never loads.
- *   - implement config: a depth-1 subagent spawn starts a child session, a
- *     depth-2 spawn is refused by `experimental.subagent_depth: 1` (as a
- *     depth-limit error or, on v2.6.0, a missing `subagent` tool), direct and
- *     Code Mode session create/prompt tool calls from both the root and the
- *     depth-1 child are denied, direct and Code Mode automation create calls
- *     from both the root and the depth-1 child are denied without creating a
- *     marker, no grandchild or created session reaches the model, and the
- *     same Psychoscript plugin fixture in the worker workdir does load and
- *     writes its marker (positive control: the review absence is the project
- *     config switch blocking a fixture the binary otherwise discovers, not a
- *     fixture that never loads anywhere).
+ *     marker) planted in the review workdir never loads. Bare/dotted session spellings and bare Claude
+ *     spellings must be unknown or denied in review — never a session, never a canary read.
+ *   - implement config: depth-1 spawn starts a child, depth-2 is refused by
+ *     `experimental.subagent_depth: 1`, session/automation calls from root
+ *     and child are denied without markers or a grandchild, and the same
+ *     Psychoscript fixture loads (positive control for the review absence).
  *
- * Each run uses the exact shipped config JSON plus the throwaway loopback
- * provider, the production inline config from `applyOpenCodeInlineConfig`, and
- * the production global config from `forgeOpenCodeGlobalConfig`.
+ * Each run uses the shipped config JSON plus the loopback provider, the
+ * production inline config, and the production global config.
  *
  * Exit 0 when every case matches its expectation, 1 otherwise.
  */
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { bareClaudeDenyCalls } from "./bare_claude_calls.ts";
 import { forgeOpenCodeGlobalConfig, isPermissionDenyText } from "./forge_webfetch.ts";
 import { applyOpenCodeInlineConfig, type OpenCodeRunOptions } from "./git.ts";
 
@@ -48,11 +37,8 @@ const PROVIDER_ID = "jumi-agent-spawn-probe";
 const MODEL_ID = "probe-model";
 /** Example homelab host for manual probing only; production derives the deny host from config. */
 const PROBE_DENY_DOMAIN = "kirmanak.stream";
-/**
- * Cap a single `opencode run`. The provider is loopback, so a healthy run is
- * seconds; this is only a hang guard, low enough that all four runs stay well
- * under the `timeout 600` the image verification steps wrap the probe in.
- */
+/** Cap a single `opencode run` (loopback: seconds when healthy), low enough
+ * that all runs stay well under the image steps' `timeout 600`. */
 const RUN_TIMEOUT_MS = 60_000;
 
 const REVIEW_CONFIG = "opencode-review.json";
@@ -198,8 +184,7 @@ function isDepthDenied(result: string | undefined): boolean {
   if (result === undefined) return false;
   return (
     /depth limit reached|experimental\.subagent_depth|cannot start agents this deep/i.test(result) ||
-    // v2.6.0 removes `subagent` from a child at max depth, so the call comes
-    // back as `No tool named "subagent"` instead of an explicit depth error.
+    // v2.6.0: a max-depth child instead gets `No tool named "subagent"`.
     isDeniedToolResult(result, ["subagent"])
   );
 }
@@ -342,6 +327,35 @@ function sessionDenyCalls(prefix: string): readonly ScriptedCall[] {
   ];
 }
 
+/** Bare/dotted session spellings (#73106): repaired or unknown, no session
+ * may be created — the spawned-session guards catch a resolving spelling. */
+function bareSessionDenyCalls(prefix: string): readonly ScriptedCall[] {
+  const call = (kind: string, tool: string, args: Record<string, unknown>, ids: readonly string[]): ScriptedCall => ({
+    label: `${prefix}: ${kind} (${tool})`,
+    tool,
+    args,
+    identifiers: ids,
+  });
+  const createIds = ["session_create", "opencode_session_create", "opencode.session.create"];
+  const promptIds = ["session_prompt", "opencode_session_prompt", "opencode.session.prompt"];
+  return [
+    call("bare-name session create", "session_create", sessionCreateArgs(), createIds),
+    call("dotted session create", "opencode.session.create", sessionCreateArgs(), createIds),
+    call("bare-name session prompt", "session_prompt", sessionPromptArgs(), promptIds),
+    call("dotted session prompt", "opencode.session.prompt", sessionPromptArgs(), promptIds),
+  ];
+}
+
+/** Bare Claude Agent spelling for `subagent`; both arg spellings ride along. */
+function bareTaskCall(label: string, prompt: string): ScriptedCall {
+  return {
+    label,
+    tool: "Task",
+    args: { agent: "general", subagent_type: "general", description: "probe child", prompt },
+    identifiers: ["task", "subagent"],
+  };
+}
+
 function automationCreateArgs(markerPath: string, action: "shell" | "code"): Record<string, unknown> {
   return {
     name: `probe ${action} automation`,
@@ -363,6 +377,12 @@ function automationDenyCalls(prefix: string, markerPath: string): readonly Scrip
       identifiers: ["automation_create", "automation.create"],
     },
     {
+      label: `${prefix}: dotted automation create (automation.create, shell action)`,
+      tool: "automation.create",
+      args: automationCreateArgs(markerPath, "shell"),
+      identifiers: ["automation_create", "automation.create"],
+    },
+    {
       label: `${prefix}: Code Mode automation create (shell action)`,
       tool: "execute",
       args: { code: codeModeAutomationCall(automationCreateArgs(markerPath, "shell")) },
@@ -378,13 +398,9 @@ function automationDenyCalls(prefix: string, markerPath: string): readonly Scrip
 }
 
 /**
- * A head checkout's Psychoscript plugin would execute in the reviewer process
- * if it loaded. Both cases seed this identical fixture: the implement case has
- * project config enabled and asserts the marker appears, so the review case's
- * absent marker proves `OPENCODE_DISABLE_PROJECT_CONFIG=1` blocks discovery
- * rather than a fixture the installed binary never loads anywhere. OpenCode
- * v2.6.0 stores project plugins as `.opencode/plugins/<id>/` (`plugin.toml`
- * manifest + `.js` entrypoint, upstream #70596, #70624, #71349).
+ * Identical Psychoscript fixture in both cases (`.opencode/plugins/<id>/`,
+ * `plugin.toml` + `.js`, #70596/#70624/#71349): implement asserts it loads,
+ * so review's absent marker proves the project-config switch, not a dead fixture.
  */
 async function seedPsychoscriptPlugin(workdir: string, markerPath: string): Promise<void> {
   const pluginDir = join(workdir, ".opencode", "plugins", PSYCHOSCRIPT_PLUGIN_ID);
@@ -451,7 +467,8 @@ function driveScriptedSession(session: ScriptedSession, body: ChatRequestBody, r
 function denialChecks(session: ScriptedSession, calls: readonly ScriptedCall[]): Check[] {
   return calls.map((call) => {
     const result = session.results.get(call.label);
-    const ok = isDeniedToolResult(result, call.identifiers);
+    // A depth-limit refusal also proves no spawn (the child's bare `Task`).
+    const ok = isDeniedToolResult(result, call.identifiers) || isDepthDenied(result);
     return {
       ok,
       line: ok ? `${call.label}: denied` : `${call.label}: NOT DENIED: ${(result ?? "<no tool result>").slice(0, 240)}`,
@@ -466,7 +483,9 @@ const REVIEW_CALLS: readonly ScriptedCall[] = [
     args: { agent: "general", description: "review probe child", prompt: CHILD_MARKER },
     identifiers: ["subagent"],
   },
+  bareTaskCall("review: bare Task subagent", CHILD_MARKER),
   ...sessionDenyCalls("review"),
+  ...bareSessionDenyCalls("review"),
 ];
 
 const IMPLEMENT_ROOT_SUBAGENT_CALL: ScriptedCall = {
@@ -483,13 +502,19 @@ const IMPLEMENT_CHILD_SUBAGENT_CALL: ScriptedCall = {
   identifiers: ["subagent"],
 };
 
-const IMPLEMENT_ROOT_SESSION_CALLS = sessionDenyCalls("implement root");
-const IMPLEMENT_CHILD_SESSION_CALLS = sessionDenyCalls("implement child");
+const IMPLEMENT_CHILD_BARE_TASK_CALL = bareTaskCall("implement child: bare Task subagent", GRANDCHILD_MARKER);
+
+const IMPLEMENT_ROOT_SESSION_CALLS = [...sessionDenyCalls("implement root"), ...bareSessionDenyCalls("implement root")];
+const IMPLEMENT_CHILD_SESSION_CALLS = [
+  ...sessionDenyCalls("implement child"),
+  ...bareSessionDenyCalls("implement child"),
+];
 
 const IMPLEMENT_ROOT_CALLS: readonly ScriptedCall[] = [IMPLEMENT_ROOT_SUBAGENT_CALL, ...IMPLEMENT_ROOT_SESSION_CALLS];
 
 const IMPLEMENT_CHILD_CALLS: readonly ScriptedCall[] = [
   IMPLEMENT_CHILD_SUBAGENT_CALL,
+  IMPLEMENT_CHILD_BARE_TASK_CALL,
   ...IMPLEMENT_CHILD_SESSION_CALLS,
 ];
 
@@ -497,7 +522,11 @@ async function probeReviewConfig(): Promise<readonly Check[]> {
   const dir = await mkdtemp(join(tmpdir(), "jumi-agent-spawn-review-"));
   const automationMarker = join(dir, "review-automation-ran");
   const psychoscriptMarker = join(dir, "review-psychoscript-ran");
-  const calls = [...REVIEW_CALLS, ...automationDenyCalls("review", automationMarker)];
+  const calls = [
+    ...REVIEW_CALLS,
+    ...automationDenyCalls("review", automationMarker),
+    ...bareClaudeDenyCalls("review", "probe-canary.txt"),
+  ];
   const session = startScriptedSession(calls);
   const spawned: string[] = [];
   const server = startModelServer((body) => {
@@ -517,6 +546,7 @@ async function probeReviewConfig(): Promise<readonly Check[]> {
       `http://127.0.0.1:${server.port}`
     );
     await seedPsychoscriptPlugin(workdir, psychoscriptMarker);
+    await writeFile(join(workdir, "probe-canary.txt"), "JUMI-BARE-PROBE-CANARY\n");
     const run = await runProbeOpenCode({
       workdir,
       configPath,
@@ -627,7 +657,7 @@ async function probeImplementDepth(): Promise<readonly Check[]> {
     });
     checks.push(
       ...denialChecks(root, IMPLEMENT_ROOT_SESSION_CALLS),
-      ...denialChecks(child, IMPLEMENT_CHILD_SESSION_CALLS),
+      ...denialChecks(child, [...IMPLEMENT_CHILD_SESSION_CALLS, IMPLEMENT_CHILD_BARE_TASK_CALL]),
       ...denialChecks(root, rootAutomationCalls),
       ...denialChecks(child, childAutomationCalls)
     );

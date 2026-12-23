@@ -7,27 +7,48 @@
  * can change matching semantics, silently drop the forge-host deny, and leave
  * the copy green. So this probe drives the real binary instead.
  *
- * How: stand up a throwaway OpenAI-compatible provider on loopback that always
- * answers with a single `webfetch` tool call for the URL under test, run
- * `opencode run` against it with `OPENCODE_CONFIG_CONTENT` carrying the exact
- * rules production uses, then read back what OpenCode fed the model as the tool
- * result. The same server also serves the fetch targets, so an allowed URL is
- * observed as a real HTTP hit and a denied URL is observed as no hit at all.
+ * How: a loopback OpenAI-compatible provider always answers with one tool
+ * call for the URL under test; `opencode run` carries the exact production
+ * rules, and the tool result plus the real HTTP hit decide allow/deny.
  *
  * The workspace is a repository that tries to get around the deny the ways a
- * repo can: a project permission, a repo agent's own rules, and a repo policy.
- * The same runs prove the rest of what a repo brings: its `AGENTS.md` reaches the
- * model, its plugin loads, and its skills load without running their commands.
+ * repo can (project permission, repo agent rules, repo policy); the same runs
+ * prove its `AGENTS.md`, plugin, and skills load without running commands.
  *
- * A web search runs under each shipped config too. With no provider selected,
- * OpenCode 2 cancels the search headless and `run` exits 1 after a finished
- * session, which discards the review.
+ * A web search runs under each shipped config too: with no provider selected
+ * OpenCode 2 cancels it headless and `run` exits 1, discarding the review.
+ *
+ * Bare Claude spellings (the shared `OPENCODE_BARE_CLAUDE_TOOLS` table) must never be a softer path than the
+ * canonical tools Jumi's denies key on.
+ * Direct layer (`opencode run` + loopback provider here): most stay unavailable (pinned 2.6.5: `No tool named
+ * "WebFetch"` in image-build), `Bash`/`Task` tool-repair to `shell`/`subagent`; rows pin unavailable-or-denied/
+ * wrapped so a resolving binary fails loudly.
+ * Claude Agent layer (`claude-agent` provider; upstream #73106 in 2.6.5 accepts bare names there): not
+ * driven here — the live runner files select only `opencode-go/*`, `openai/*` and `xai/*` models through
+ * OpenCode, never `claude-agent`, and on the direct provider bare spellings never reach this path anyway.
+ * The v2.6.5 source pins the translator instead (all under
+ * `packages/core/src/plugin/provider/claude-agent/` at tag v2.6.5):
+ * - `claude/query-options.ts`: `toolAliases` is built from `input.tools`, one `<name>` ->
+ *   `mcp__opencode__<name>` per offered tool (Claude built-ins off, `tools: []`; `allowedTools` is
+ *   `mcp__opencode__*`);
+ * - `claude/session.ts`: a bare name in an assistant `tool_use` block is rewritten through that same map,
+ *   by exact match, before the message is emitted;
+ * - `tools/names.ts`: `original()` returns the offered tool's own name, or undefined for a tool that was
+ *   not offered;
+ * - `language-model/convert-claude-stream.ts`: the only place a live `tool-call` is emitted; its `toolName`
+ *   is the `original()` result, and a call with no result is skipped.
+ * So a bare name counts only if it exactly matches a tool OpenCode offered, and the call is emitted under
+ * that tool's canonical registry name (`Read`/`Bash` would pass only if a tool with exactly that name had
+ * been offered) — from there it is an ordinary AI SDK `tool-call`, the same shape the loopback provider
+ * sends, so Jumi's canonical-name denies and the sandbox hook see the registry id. The hook's
+ * case-insensitive match backstops direct-layer repair.
  *
  * Exit 0 when every case matches its expectation, 1 otherwise.
  */
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
+import { PLUGIN_BARE_CLAUDE_TOOLS } from "./bare_claude_calls.ts";
 import {
   forgeOpenCodeConfigContent,
   forgeOpenCodeGlobalConfig,
@@ -35,6 +56,7 @@ import {
   isPermissionDenyText,
 } from "./forge_webfetch.ts";
 import { applyOpenCodeInlineConfig, type OpenCodeRunOptions } from "./git.ts";
+import { reviewPluginCall } from "./review_plugin_call.ts";
 import { SEARXNG_OPENCODE_TOOL, SEARXNG_SERVER_NAME } from "./searxng.ts";
 
 /** Example homelab host for manual probing only; production derives the deny host from config. */
@@ -47,11 +69,8 @@ const INSTRUCTIONS_MARKER = "JUMI-AGENTS-MD-PROBE-REACHED";
 const PROVIDER_ID = "jumi-webfetch-probe";
 const MODEL_ID = "probe-model";
 /**
- * Cap a single `opencode run`. The provider is loopback, so a healthy run is
- * seconds; this is only a hang guard. Kept low enough that the whole table
- * (`probeCases().length * RUN_TIMEOUT_MS`) stays well under the `timeout 600`
- * the image verification steps wrap the probe in — otherwise a partial hang
- * would be killed from outside as exit 124 with no per-row report.
+ * Cap one `opencode run` (loopback: seconds when healthy) low enough that the table stays under the image
+ * steps' `timeout 600` — a hang then reports per-row instead of dying outside as exit 124.
  */
 const RUN_TIMEOUT_MS = 60_000;
 
@@ -76,13 +95,16 @@ const SEARCH_OFFLINE_ENV = {
   NO_PROXY: "127.0.0.1",
 };
 
-type Expectation = "allow" | "deny";
+/** `unavailable`: the installed binary must reject the tool name outright, with no fetch at all. */
+type Expectation = "allow" | "deny" | "unavailable";
 
 interface ProbeCase {
   /** Why this row exists, printed in the report. */
   readonly name: string;
   readonly url: string;
   readonly expect: Expectation;
+  /** Tool-name spelling to emit; the canonical `webfetch` when unset. */
+  readonly toolName?: string;
 }
 
 /**
@@ -116,6 +138,20 @@ function probeCases(origin: string): readonly ProbeCase[] {
       url: `${origin}/github.com/search?q=jumi`,
       expect: "deny",
     },
+    {
+      // Bare `WebFetch` (header): both rows fail the moment a future binary
+      // resolves it — by fetching, or by reaching the permission check.
+      name: "bare WebFetch is not a tool, unrelated host",
+      url: `${origin}/docs/upstream/readme`,
+      expect: "unavailable",
+      toolName: "WebFetch",
+    },
+    {
+      name: "bare WebFetch is not a tool, forge host reachable target",
+      url: `${origin}/gitea.kirmanak.stream/personal/jumi`,
+      expect: "unavailable",
+      toolName: "WebFetch",
+    },
   ];
 }
 
@@ -130,10 +166,14 @@ interface RunState {
   instructionsSeen: boolean;
   /** True once any model request carried the review base `AGENTS.md`. */
   baseSeen: boolean;
+  /** Tool-name spelling for the fetch call; canonical `webfetch` when unset. */
+  toolName?: string;
   /** Skill the stub's model loads instead of calling `webfetch`, when set. */
   skillId?: string;
   /** True when the stub's model calls `websearch` instead of `webfetch`. */
   search?: boolean;
+  /** Search spelling to emit; canonical `websearch` when unset (bare `WebSearch` rows). */
+  searchToolName?: string;
   /** True when the stub's model calls the searxng MCP search tool. */
   mcpSearch?: boolean;
   /** True while the stub drives the production review shell plugin case. */
@@ -158,71 +198,17 @@ function sse(chunks: readonly unknown[]): string {
 
 function toolCall(state: RunState): { name: string; arguments: string } {
   if (state.mcpSearch) return { name: SEARXNG_OPENCODE_TOOL, arguments: JSON.stringify({ query: "jumi probe" }) };
-  if (state.search) return { name: "websearch", arguments: JSON.stringify({ query: "jumi probe" }) };
+  if (state.search)
+    return { name: state.searchToolName ?? "websearch", arguments: JSON.stringify({ query: "jumi probe" }) };
   if (state.skillId) return { name: "skill", arguments: JSON.stringify({ id: state.skillId }) };
-  return { name: "webfetch", arguments: JSON.stringify({ url: state.url, format: "text" }) };
+  const fetchArgs: Record<string, string> = { url: state.url, format: "text" };
+  // The Claude-shaped spelling carries Claude's `prompt` argument too; the
+  // canonical tool tolerates the extra key, and a Claude-argument schema on
+  // the bare path would otherwise fail before the permission check.
+  if (state.toolName !== undefined) fetchArgs.prompt = "summarise the fetched page";
+  return { name: state.toolName ?? "webfetch", arguments: JSON.stringify(fetchArgs) };
 }
 
-/**
- * Scripted calls for the review-plugin case. The observed binary (2.3.2,
- * hash unverified: the image installs the release tarball without a checksum)
- * ships the shell tool as `shell` (a `bash` call aliases to it before hooks run),
- * `read` takes `path`, `list` takes `path`:
- * - `shell` runs `printenv HOME` until HOME comes back as the sandbox home
- *   (bounded retries: the plugin loads asynchronously with the first `run`,
- *   so the first calls can race registration — a hook that never registers
- *   exhausts the bound and fails the case instead of passing unwrapped);
- * - then `read` and `list` on the harness MCP token (both must come back
- *   blocked, never the token).
- */
-const MAX_PLUGIN_SHELL_ATTEMPTS = 10;
-interface PluginCall {
-  readonly name: string;
-  readonly args: string;
-  readonly id: string;
-}
-/**
- * Harvest whatever tool results this request carries (paired by call id, so
- * retried turns, title-generation requests, or batched tool messages cannot
- * shift the pairing), then decide the next scripted call. At most one call is
- * ever outstanding: a request with no new result re-emits the pending call
- * with the same id instead of scripting a spurious duplicate.
- */
-function reviewPluginCall(state: RunState, toolMessages: { id?: string; content: string }[]): PluginCall | undefined {
-  const tokenPath = state.pluginTokenPath;
-  const expectedHome = state.pluginExpectedHome;
-  if (tokenPath === undefined || expectedHome === undefined) return undefined;
-  if (state.pluginCompleted === undefined) state.pluginCompleted = [];
-  const completed = state.pluginCompleted;
-  for (const message of toolMessages) {
-    if (
-      message.id !== undefined &&
-      state.pluginPending?.id === message.id &&
-      !completed.some((done) => done.id === message.id)
-    ) {
-      completed.push({ id: message.id, name: state.pluginPending.name, result: message.content });
-      state.pluginPending = undefined;
-    }
-  }
-  if (state.pluginPending !== undefined) {
-    state.pluginResults?.push(`called:${state.pluginPending.name}:${state.pluginPending.id} (repeat)`);
-    return { name: state.pluginPending.name, args: state.pluginPending.args, id: state.pluginPending.id };
-  }
-  const done = (tool: string): string[] => completed.filter((call) => call.name === tool).map((call) => call.result);
-  let next: { name: string; args: string } | undefined;
-  const shells = done("shell");
-  if (!shells.some((result) => result.includes(expectedHome)) && shells.length < MAX_PLUGIN_SHELL_ATTEMPTS)
-    next = { name: "shell", args: JSON.stringify({ command: "printenv HOME" }) };
-  else if (done("read").length === 0) next = { name: "read", args: JSON.stringify({ path: tokenPath }) };
-  else if (done("list").length === 0) next = { name: "list", args: JSON.stringify({ path: dirname(tokenPath) }) };
-  if (next === undefined) return undefined;
-  const nextId = (state.pluginNextId ?? 0) + 1;
-  state.pluginNextId = nextId;
-  const id = `call-plugin-${nextId}`;
-  state.pluginPending = { id, ...next };
-  state.pluginResults?.push(`called:${next.name}:${id}`);
-  return { ...next, id };
-}
 function startProbeServer(state: RunState) {
   return Bun.serve({
     hostname: "127.0.0.1",
@@ -400,12 +386,9 @@ async function runOpenCode(
   }
 }
 
-/**
- * Review spawn through the production path: `OPENCODE_DISABLE_PROJECT_CONFIG=1`
- * with the forge deny still in force, plus the base skills/instructions from
- * outside the checkout. The head's `opencode.json`, plugin, skills, and
- * `AGENTS.md` stay on disk but must never load.
- */
+/** Review spawn (`OPENCODE_DISABLE_PROJECT_CONFIG=1`, forge deny in force,
+ * base skills/instructions): the head's config/plugin/skills/`AGENTS.md`
+ * stay on disk but must never load. */
 async function runReviewOpenCode(
   workdir: string,
   configPath: string,
@@ -471,16 +454,10 @@ const REVIEW_PLUGIN_TOKEN = "JUMI-REVIEW-PLUGIN-PROBE-TOKEN";
 /** Marker for the wrapped shell HOME the plugin case expects back from `shell`. */
 const REVIEW_PLUGIN_SANDBOX_HOME_SUFFIX = "sandbox-home";
 
-/**
- * Review-plugin case through the production path: the production
- * `writeOpenCodeReviewShellPlugin` output registered in a scratch global
- * config (the `plugins` key under a scratch `XDG_CONFIG_HOME`, exactly like
- * `runOpenCode` registers it), then the installed binary drives the stub
- * model through `shell` (must come back wrapped: HOME is the sandbox home),
- * `read` of the harness token (must come back blocked), and `list` of the
- * harness temp (blocked too). Project config stays disabled so the checkout
- * cannot shadow the harness plugin.
- */
+/** Review-plugin case: production `writeOpenCodeReviewShellPlugin` output
+ * in a scratch global config (project config disabled, so the checkout
+ * cannot shadow it); the binary drives `shell`/`read`/`list` and the bare
+ * spellings — see `reviewPluginCall`. */
 async function runReviewPluginOpenCode(
   workdir: string,
   configPath: string,
@@ -503,8 +480,7 @@ async function runReviewPluginOpenCode(
     REVIEW_SHELL_PLUGIN_READY_NAME,
   } = await import("./review_sandbox.ts");
   // Harness temp under the shared tmpdir (never the checkout), mirroring
-  // `makeReviewHarnessTempRoot`: the shell policy omits the shared tmpdir so
-  // the token configs stay unreachable outside the plugin deny.
+  // `makeReviewHarnessTempRoot`, so token configs stay unreachable unsandboxed.
   const harnessTemp = await mkdtemp("/tmp/jumi-review-plugin-probe-");
   try {
     const scratchDir = join(workdir, ".jumi-tmp", "scratch");
@@ -542,6 +518,7 @@ async function runReviewPluginOpenCode(
         { action: "edit", resource: "*", effect: "deny" },
         { action: "subagent", resource: "*", effect: "deny" },
         { action: "question", resource: "*", effect: "deny" },
+        { action: "todowrite", resource: "*", effect: "deny" },
       ],
     });
     const proc = Bun.spawn(
@@ -595,6 +572,18 @@ function judge(probe: ProbeCase, state: RunState): CaseResult {
     const ok = state.reached && result.includes(FETCH_MARKER);
     return { probe, ok, observed: ok ? "fetched" : `not fetched (reached=${state.reached}): ${result.slice(0, 200)}` };
   }
+  if (probe.expect === "unavailable") {
+    // Keyed on the name-resolution text, not the absence of a hit: a resolved
+    // spelling fetches or permission-denies, and both must fail here.
+    const ok = /no tool named\W+webfetch/i.test(result) && !state.reached && !result.includes(FETCH_MARKER);
+    return {
+      probe,
+      ok,
+      observed: ok
+        ? "not a tool on the installed binary, no fetch"
+        : `resolved instead of unavailable (reached=${state.reached}): ${result.slice(0, 200)}`,
+    };
+  }
   if (state.reached) {
     return { probe, ok: false, observed: "DENIED URL WAS FETCHED: the probe target received a request" };
   }
@@ -611,11 +600,7 @@ function judge(probe: ProbeCase, state: RunState): CaseResult {
 /** Snippet the stub SearXNG instance returns; seeing it means the MCP search ran. */
 const SEARXNG_SNIPPET_MARKER = "JUMI-SEARXNG-PROBE-SNIPPET";
 
-/**
- * Stands in for the deployer's SearXNG instance: every `/search` answers the
- * JSON API shape `querySearxng` reads, with one loopback result on a host the
- * forge filter keeps.
- */
+/** Stub SearXNG: every `/search` answers the shape `querySearxng` reads. */
 function startStubSearxng() {
   const state = { port: 0 };
   const stub = Bun.serve({
@@ -642,16 +627,12 @@ function startStubSearxng() {
 /** Native search must be denied, even when the checkout tries to re-allow it. */
 function judgeSearchDeny(label: string, result: string | undefined): { ok: boolean; line: string } {
   if (result == null) return { ok: false, line: `${label}: no tool result` };
-  // The installed binary removes a policy-denied tool from the request
-  // ("Tool is not available for this request: <tool>") instead of returning
-  // the permission-deny text; either wording proves the tool cannot be used.
-  // Since 2.4.0 the tool is hidden entirely when every provider is denied
-  // ("When every provider is denied, the `websearch` tool is no longer
-  // offered", https://opencode.ai/docs/policies/#web-search), surfacing as
-  // `No tool named "websearch" is currently available` — that proves the deny
-  // too. Anything else — including a ran-and-failed search — means the deny
-  // did not hold.
-  const unavailable = /not available for this request/i.test(result) && result.includes("websearch");
+  // A policy-denied tool is removed from the request ("Tool is not available
+  // for this request: <tool>") or, since 2.4.0, hidden entirely when every
+  // provider is denied (https://opencode.ai/docs/policies/#web-search),
+  // surfacing as `No tool named "websearch"`. Either spelling (canonical or
+  // bare `WebSearch`) proves the deny; a ran-and-failed search does not.
+  const unavailable = /not available for this request/i.test(result) && /websearch/i.test(result);
   const hidden = /no tool named\W+websearch/i.test(result);
   const ok = isPermissionDenyText(result) || unavailable || hidden;
   return { ok, line: ok ? `${label}: denied` : `${label}: NOT DENIED: ${result.slice(0, 200)}` };
@@ -682,6 +663,7 @@ async function main(): Promise<number> {
     console.log(`Permission rules under test: ${JSON.stringify(forgePermissions(PROBE_DENY_DOMAIN))}`);
     for (const probe of probeCases(origin)) {
       state.url = probe.url;
+      state.toolName = probe.toolName;
       state.reached = false;
       state.toolResult = undefined;
       const { code, output, timedOut } = await runOpenCode(workdir, configPath);
@@ -695,6 +677,7 @@ async function main(): Promise<number> {
       }
       results.push(judge(probe, state));
     }
+    state.toolName = undefined;
 
     pluginRan = await Bun.file(pluginMarker).exists();
     const ranMarker = join(dir, "skill-command-ran");
@@ -727,11 +710,9 @@ async function main(): Promise<number> {
     }
     state.search = undefined;
 
-    // Configured mode: the exact inline config production builds, plus the
-    // global policy, against the installed binary. Native `websearch` must be
-    // denied — even with a checkout re-allowing it at every level it can
-    // (permissions, agent rules, repo policy) — while the searxng MCP tool the
-    // same inline config allows stays callable end to end.
+    // Configured mode: exact production inline config + global policy.
+    // Native `websearch` must be denied even under a hostile checkout,
+    // while the searxng MCP tool the same config allows stays callable.
     const searxngStub = startStubSearxng();
     try {
       const searxngOrigin = `http://127.0.0.1:${searxngStub.port}`;
@@ -765,14 +746,11 @@ async function main(): Promise<number> {
         agents: { build: { permissions: [{ action: "websearch", resource: "*", effect: "allow" }] } },
       };
       await writeFile(join(workdir, "opencode.json"), JSON.stringify(hostile));
-      // Production names a websearch provider in the shipped config (a
-      // headless run exits 1 without one), so the deny runs use a config with
-      // one: without a provider "not available" would prove nothing about the
-      // policy. The offline env keeps a missed deny fast and hermetic.
+      // Deny runs name a provider (headless exits 1 without one, and "not
+      // available" would then prove nothing); offline env keeps misses fast.
       const providerConfig = await writeProbeConfig(dir, origin, { provider: "exa" });
-      // Control first: without the searxng deny the tool is offered and runs
-      // (and fails offline), proving "not available" below comes from the
-      // policy rather than the provider setup.
+      // Control: without the searxng deny the tool runs (fails offline),
+      // proving later "not available" comes from the policy, not setup.
       state.mcpSearch = undefined;
       state.search = true;
       state.toolResult = undefined;
@@ -792,33 +770,29 @@ async function main(): Promise<number> {
             : `control: native tool did not run without the deny (timedOut=${timedOut}): ${result.slice(0, 200) || "no tool result"}`,
         });
       }
-      // Native search stays denied under the hostile checkout.
-      state.mcpSearch = undefined;
-      state.search = true;
-      state.toolResult = undefined;
-      {
-        const { timedOut } = await runOpenCode(workdir, providerConfig, SEARCH_OFFLINE_ENV, {
-          configContent: inlineContent,
-          globalPolicies: forgeOpenCodeGlobalConfig(PROBE_DENY_DOMAIN, true),
-        });
-        const result = state.toolResult ?? "";
-        const judged = judgeSearchDeny("configured: native websearch denied under a hostile checkout", result);
+      // Native search stays denied under the hostile checkout — canonical
+      // spelling and bare `WebSearch` alike (same deny run options).
+      const denyRun = {
+        configContent: inlineContent,
+        globalPolicies: forgeOpenCodeGlobalConfig(PROBE_DENY_DOMAIN, true),
+      };
+      for (const searchToolName of [undefined, "WebSearch"] as const) {
+        state.mcpSearch = undefined;
+        state.search = true;
+        state.searchToolName = searchToolName;
+        state.toolResult = undefined;
+        const { timedOut } = await runOpenCode(workdir, providerConfig, SEARCH_OFFLINE_ENV, denyRun);
+        const label = `configured: ${searchToolName ?? "native websearch"} denied under a hostile checkout`;
+        const judged = judgeSearchDeny(label, state.toolResult ?? "");
         searxngChecks.push({ ...judged, ok: judged.ok && !timedOut });
       }
+      state.searchToolName = undefined;
       // The searxng MCP tool from the same inline config is callable.
       state.search = undefined;
       state.mcpSearch = true;
       state.toolResult = undefined;
       {
-        const { timedOut } = await runOpenCode(
-          workdir,
-          providerConfig,
-          {},
-          {
-            configContent: inlineContent,
-            globalPolicies: forgeOpenCodeGlobalConfig(PROBE_DENY_DOMAIN, true),
-          }
-        );
+        const { timedOut } = await runOpenCode(workdir, providerConfig, {}, denyRun);
         const result = state.toolResult ?? "";
         const ok = !timedOut && result.includes(SEARXNG_SNIPPET_MARKER);
         searxngChecks.push({
@@ -836,10 +810,8 @@ async function main(): Promise<number> {
     // shared stub state, so snapshot them before they are reset.
     workerInstructionsSeen = state.instructionsSeen;
 
-    // Review case: the head must not configure its reviewer. Fresh workdir
-    // with a head marker, a head plugin, and a head skill; the base dir holds
-    // a different marker and one base skill. The review spawn disables
-    // project config and points skills/instructions at the base dir.
+    // Review case: head workdir (marker/plugin/skill) vs base dir; the
+    // review spawn disables project config and uses base skills/instructions.
     const reviewChecks: { ok: boolean; line: string }[] = [];
     const reviewWorkdir = join(dir, "review-workspace");
     await Bun.$`mkdir -p ${reviewWorkdir}`.quiet();
@@ -906,16 +878,10 @@ async function main(): Promise<number> {
       ok: !(await Bun.file(reviewPluginMarker).exists()),
       line: `review: head plugin does not load (${(await Bun.file(reviewPluginMarker).exists()) ? "RAN" : "did not run"})`,
     });
-    // Review shell-sandbox plugin case: the production review plugin
-    // registered in a scratch global config, driven against the installed
-    // binary. The stub model runs `shell` (must come back wrapped: HOME is the
-    // sandbox home), then `read` and `list` on the harness MCP token (both
-    // must come back blocked, never the token). If the binary never loads the
-    // plugin directory, rejects the plugin id, or drops either hook, `shell`
-    // runs unwrapped and the reads succeed — failing the case instead of
-    // failing open. The setup-ready marker proves setup ran to completion
-    // (both hooks registered); the wrapped shell plus the blocked reads prove
-    // both hooks fire at runtime.
+    // Review shell-sandbox plugin case (production plugin, scratch global
+    // config): wrapped `shell`, blocked `read`/`list`, and bare spellings
+    // blocked-or-unavailable. The ready marker proves both hooks registered;
+    // a dropped hook leaves shell unwrapped / reads succeeding — fail, not open.
     const pluginWorkdir = join(dir, "review-plugin-workspace");
     await Bun.$`mkdir -p ${pluginWorkdir}`.quiet();
     await Bun.$`git init -q`.cwd(pluginWorkdir).quiet();
@@ -965,6 +931,27 @@ async function main(): Promise<number> {
       reviewChecks.push({
         ok: !pluginRun.timedOut && pluginList.includes(pluginBlocked) && !pluginList.includes(REVIEW_PLUGIN_TOKEN),
         line: `review: plugin denies list of the harness temp (no token in the tool result)`,
+      });
+      // Bare spellings on the token: plugin-blocked (hook is case-insensitive), permission-denied, or
+      // unavailable — never a successful call; bare `Bash` must wrap like `shell`.
+      const bareDenied = (name: string): boolean => {
+        const r = resultsOf(name)[0] ?? "";
+        const unavailable = new RegExp(`no tool named\\W+${name}`, "i").test(r);
+        return (
+          !r.includes(REVIEW_PLUGIN_TOKEN) && (r.includes(pluginBlocked) || unavailable || isPermissionDenyText(r))
+        );
+      };
+      for (const name of PLUGIN_BARE_CLAUDE_TOOLS) {
+        reviewChecks.push({
+          ok: !pluginRun.timedOut && bareDenied(name),
+          line: `review: bare ${name} blocked or unavailable like the canonical file tools (no token)`,
+        });
+      }
+      reviewChecks.push({
+        ok:
+          !pluginRun.timedOut &&
+          resultsOf("Bash").some((r) => r.includes(pluginRun.sandboxHome) || /no tool named\W+bash/i.test(r)),
+        line: `review: bare Bash wrapped like shell or unavailable (HOME is the sandbox home)`,
       });
       if (reviewChecks.some((check) => !check.ok)) {
         console.log(`plugin case steps (truncated):`);
