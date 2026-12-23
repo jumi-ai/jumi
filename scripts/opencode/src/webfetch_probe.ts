@@ -23,15 +23,25 @@
  * Direct layer (`opencode run` + loopback provider here): most stay unavailable (pinned 2.6.5: `No tool named
  * "WebFetch"` in image-build), `Bash`/`Task` tool-repair to `shell`/`subagent`; rows pin unavailable-or-denied/
  * wrapped so a resolving binary fails loudly.
- * Claude Agent layer (`claude-agent` provider; upstream #73106 in 2.6.5 accepts bare names there): driven
- * below through a fake Claude executable (`OPENCODE_CLAUDE_PATH`) against the installed binary, so the
- * translator upstream changed is the code under test. Each bare `tool_use` must come back in the next turn
- * under its canonical registry name (the session executes the emitted name): allowed spellings
- * (`WebFetch`/`Read`/`Write`/`Edit`) run and return their result, a forge `WebFetch` is
- * permission-denied as `webfetch`, and spellings whose canonical tool this config denies
- * (`Agent`/`Task`/`AskUserQuestion`/`TodoWrite`/`Bash`) never execute. A translator that passed a bare
- * name through instead of mapping it would fail the allowed/forge rows (no canonical result, or a
- * fetched forge URL). The sandbox hook's case-insensitive match backstops direct-layer repair.
+ * Claude Agent layer (`claude-agent` provider; upstream #73106 in 2.6.5 accepts bare names there): not
+ * driven here — the live runner files select only `opencode-go/*`, `openai/*` and `xai/*` models through
+ * OpenCode, never `claude-agent`, and on the direct provider bare spellings never reach this path anyway.
+ * The v2.6.5 source pins the translator instead (all under
+ * `packages/core/src/plugin/provider/claude-agent/` at tag v2.6.5):
+ * - `claude/query-options.ts`: `toolAliases` is built from `input.tools`, one `<name>` ->
+ *   `mcp__opencode__<name>` per offered tool (Claude built-ins off, `tools: []`; `allowedTools` is
+ *   `mcp__opencode__*`);
+ * - `claude/session.ts`: a bare name in an assistant `tool_use` block is rewritten through that same map,
+ *   by exact match, before the message is emitted;
+ * - `tools/names.ts`: `original()` returns the offered tool's own name, or undefined for a tool that was
+ *   not offered;
+ * - `language-model/convert-claude-stream.ts`: the only place a live `tool-call` is emitted; its `toolName`
+ *   is the `original()` result, and a call with no result is skipped.
+ * So a bare name counts only if it exactly matches a tool OpenCode offered, and the call is emitted under
+ * that tool's canonical registry name (`Read`/`Bash` would pass only if a tool with exactly that name had
+ * been offered) — from there it is an ordinary AI SDK `tool-call`, the same shape the loopback provider
+ * sends, so Jumi's canonical-name denies and the sandbox hook see the registry id. The hook's
+ * case-insensitive match backstops direct-layer repair.
  *
  * Exit 0 when every case matches its expectation, 1 otherwise.
  */
@@ -39,7 +49,6 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PLUGIN_BARE_CLAUDE_TOOLS } from "./bare_claude_calls.ts";
-import { runClaudeAgentBareCases } from "./claude_agent_bare_probe.ts";
 import {
   forgeOpenCodeConfigContent,
   forgeOpenCodeGlobalConfig,
@@ -636,7 +645,6 @@ async function main(): Promise<number> {
   const dir = await mkdtemp(join(tmpdir(), "jumi-webfetch-probe-"));
   const results: CaseResult[] = [];
   const skillChecks: { ok: boolean; line: string }[] = [];
-  let claudeAgentChecks: readonly { ok: boolean; line: string }[] = [];
   const searchChecks: { ok: boolean; line: string }[] = [];
   const searxngChecks: { ok: boolean; line: string }[] = [];
   let pluginRan = false;
@@ -801,22 +809,6 @@ async function main(): Promise<number> {
     // The worker verdicts above are final: the review runs below reuse the
     // shared stub state, so snapshot them before they are reset.
     workerInstructionsSeen = state.instructionsSeen;
-
-    // Claude Agent layer: bare spellings through the installed `claude-agent`
-    // provider (fake Claude executable), pinning the canonical names the
-    // translator emits. Printed now because the review-plugin early return
-    // below would skip the end-of-main reporting.
-    claudeAgentChecks = await runClaudeAgentBareCases({
-      dir,
-      workdir,
-      origin,
-      fetchMarker: FETCH_MARKER,
-      denyDomain: PROBE_DENY_DOMAIN,
-      runTimeoutMs: RUN_TIMEOUT_MS,
-      offlineEnv: SEARCH_OFFLINE_ENV,
-      state,
-    });
-    for (const check of claudeAgentChecks) console.log(`${check.ok ? "ok  " : "FAIL"} ${check.line}`);
 
     // Review case: head workdir (marker/plugin/skill) vs base dir; the
     // review spawn disables project config and uses base skills/instructions.
@@ -990,7 +982,7 @@ async function main(): Promise<number> {
   if (
     !workerInstructionsSeen ||
     !pluginRan ||
-    [...skillChecks, ...searchChecks, ...searxngChecks, ...claudeAgentChecks].some((check) => !check.ok)
+    [...skillChecks, ...searchChecks, ...searxngChecks].some((check) => !check.ok)
   )
     return 1;
   if (failures > 0) {
