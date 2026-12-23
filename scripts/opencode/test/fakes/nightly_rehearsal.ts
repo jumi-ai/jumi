@@ -740,7 +740,7 @@ export async function runNightlyRehearsal(input: NightlyRehearsalInput): Promise
         } catch {
           throw new Error(`nightly rehearsal: step "${name}": verdict artifact path "${artifactPath}" does not exist`);
         }
-        remote.artifacts.set(artifactName, content);
+        remote.uploadedArtifacts.set(artifactName, content);
         if (step.id) executedStepIds.add(step.id);
         results.push({ name, id: step.id, status: "ran", exitCode: 0, stdout: `uploaded ${artifactName}`, stderr: "" });
         continue;
@@ -808,7 +808,7 @@ export async function runNightlyRehearsal(input: NightlyRehearsalInput): Promise
     const stepOutputsRecord: Record<string, Record<string, string>> = {};
     for (const [id, outputs] of stepOutputs) stepOutputsRecord[id] = Object.fromEntries(outputs);
     let verdictRecord: Record<string, unknown> | null = null;
-    const verdictContent = remote.artifacts.get("jumi-nightly-verdict-42-1");
+    const verdictContent = remote.uploadedArtifacts.get("jumi-nightly-verdict-42-1");
     if (verdictContent) verdictRecord = JSON.parse(verdictContent) as Record<string, unknown>;
     const gateOutputs = stepOutputsRecord.gate ?? {};
     return {

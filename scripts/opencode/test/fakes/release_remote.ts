@@ -1,13 +1,20 @@
 /**
- * Stateful in-process GitHub + GHCR HTTP fake for the nightly release
- * rehearsal (jumi#1486).
- *
- * One fake serves both APIs on a single loopback origin (the rehearsal
- * points `github.api_url` and `GHCR_API_URL` at it): every write is
- * recorded as an ordered event and is what later reads observe, so a
+ * Stateful in-process GitHub + GHCR HTTP fake shared by the nightly
+ * release rehearsal (jumi#1486) and the release allocation/publication
+ * tests (`release_allocation_check.test.ts`). One fake serves both
+ * APIs on a single loopback origin (the rehearsal points
+ * `github.api_url` and `GHCR_API_URL` at it): every write is recorded
+ * as an ordered event and is what later reads observe, so a
  * step-to-step handoff through the remote is exercised the way the
  * real night exercises it. Manifest digests are always the sha256 of
  * the exact stored bytes, never invented constants.
+ *
+ * The allocation tests' hostile knobs (`refCreateRace`,
+ * `onRefCreated`, `releaseCreateError`, `releaseListHtmlAfterOkCalls`)
+ * and the Actions run/artifact routes live here as optional state so
+ * this fake stays the one place to edit when a GHCR/GitHub route or
+ * digest-header behavior changes; the rehearsal extras (`events`,
+ * `statuses`, `/releases/latest`, `/issues`) ride the same handler.
  */
 
 import { createHash } from "node:crypto";
@@ -38,6 +45,22 @@ interface FakeReleaseEvent {
   detail: string;
 }
 
+interface FakeManifestEntry {
+  body: string;
+  contentType?: string;
+  /** Digest header override: omitted computes the sha256 of `body`; `null`/`""` sends no header (hostile probes). */
+  digestHeader?: string | null;
+  /** When set, the manifest route answers this status with the raw body and no digest header (rate-limit probe). */
+  status?: number;
+}
+
+interface FakeStoredArtifact {
+  id: number;
+  name: string;
+  expired?: boolean;
+  zip: Uint8Array;
+}
+
 export interface FakeReleaseRemote {
   /** Tag name -> ref object. */
   refs: Map<string, { sha: string; type: string }>;
@@ -48,14 +71,28 @@ export interface FakeReleaseRemote {
   /** Tag name -> published release record. */
   releases: Map<string, { tag_name: string; draft: boolean; body?: string; make_latest?: string }>;
   /** `<repository>@<ref>` -> stored manifest entry. */
-  manifests: Map<string, { body: string; contentType?: string }>;
+  manifests: Map<string, FakeManifestEntry>;
   /** Commit sha -> combined-status entries (`candidate-status` reads these). */
   statuses: Map<string, Array<{ context: string; state: string; description: string }>>;
-  /** Uploaded artifact name -> file content (the verdict upload step). */
-  artifacts: Map<string, string>;
+  /** `<runId>/<attempt>` -> workflow run record (provenance reads these). */
+  runs: Map<string, Record<string, unknown>>;
+  /** `<runId>/<attempt>` -> stored verdict artifacts for that run attempt. */
+  artifacts: Map<string, FakeStoredArtifact[]>;
+  /** Uploaded artifact name -> file content (the rehearsal verdict upload step). */
+  uploadedArtifacts: Map<string, string>;
   /** Ordered remote writes, for publication-order assertions. */
   events: FakeReleaseEvent[];
-  calls: Array<{ method: string; path: string }>;
+  calls: Array<{ method: string; path: string; url: string }>;
+  /** Count of tag objects minted by POST /git/tags on this remote (the first is `tagobj-created`). */
+  tagObjectSeq: number;
+  /** One-shot: return a winning ref on the next POST /git/refs (422) to simulate a lost create race. */
+  refCreateRace?: (() => { sha: string; type: string } | null) | null;
+  /** Runs after a successful POST /git/refs (e.g. a GHCR push landing between reserve and step 3). */
+  onRefCreated?: (() => void) | null;
+  /** When set, POST /releases answers this status/body instead of creating (hostile-body probe). */
+  releaseCreateError?: { status: number; body: string } | null;
+  /** When set, GET /releases answers this body with 200 after that many successful list responses (finish-path invalid-JSON probe). */
+  releaseListHtmlAfterOkCalls?: { okCalls: number; body: string } | null;
 }
 
 export function createFakeReleaseRemote(): FakeReleaseRemote {
@@ -66,9 +103,16 @@ export function createFakeReleaseRemote(): FakeReleaseRemote {
     releases: new Map(),
     manifests: new Map(),
     statuses: new Map(),
+    runs: new Map(),
     artifacts: new Map(),
+    uploadedArtifacts: new Map(),
     events: [],
     calls: [],
+    tagObjectSeq: 0,
+    refCreateRace: null,
+    onRefCreated: null,
+    releaseCreateError: null,
+    releaseListHtmlAfterOkCalls: null,
   };
 }
 
@@ -86,20 +130,18 @@ function jsonResponse(value: unknown, status = 200): Response {
   return new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
 }
 
-function manifestResponseOf(entry: { body: string; contentType?: string } | undefined): Response {
+function manifestResponseOf(entry: FakeManifestEntry | undefined): Response {
   if (!entry) {
     return new Response(JSON.stringify({ errors: [{ code: "MANIFEST_UNKNOWN", message: "manifest unknown" }] }), {
       status: 404,
       headers: { "content-type": "application/json" },
     });
   }
-  return new Response(entry.body, {
-    status: 200,
-    headers: {
-      "content-type": entry.contentType ?? IMAGE_MEDIA_TYPE,
-      "docker-content-digest": digestOfBody(entry.body),
-    },
-  });
+  if (entry.status !== undefined) return new Response(entry.body, { status: entry.status });
+  const headers: Record<string, string> = { "content-type": entry.contentType ?? IMAGE_MEDIA_TYPE };
+  const digestHeader = entry.digestHeader === undefined ? digestOfBody(entry.body) : entry.digestHeader;
+  if (digestHeader) headers["docker-content-digest"] = digestHeader;
+  return new Response(entry.body, { status: 200, headers });
 }
 
 function compareVersions(a: string, b: string): number {
@@ -117,16 +159,13 @@ function compareVersions(a: string, b: string): number {
   return 0;
 }
 
-let tagObjectSeq = 0;
-
 /** Handle one HTTP request against the fake. Mount loopback-only with `Bun.serve({ hostname: "127.0.0.1", port: 0, fetch })`. */
 export async function handleFakeReleaseRequest(remote: FakeReleaseRemote, req: Request): Promise<Response> {
   const url = new URL(req.url);
   const path = url.pathname;
   const method = req.method;
-  remote.calls.push({ method, path });
+  remote.calls.push({ method, path, url: req.url });
   const bodyText = method === "GET" || method === "HEAD" ? "" : await req.text();
-  const body: Record<string, unknown> = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
   const notFound = (): Response => jsonResponse({ message: "Not Found" }, 404);
 
   if (path === "/token") {
@@ -150,6 +189,7 @@ export async function handleFakeReleaseRequest(remote: FakeReleaseRemote, req: R
     }
     return manifestResponseOf(remote.manifests.get(key));
   }
+  const body: Record<string, unknown> = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
   if (method === "GET" && path === "/repos/jumi-ai/jumi") {
     return jsonResponse({ full_name: "jumi-ai/jumi", default_branch: "main" });
   }
@@ -157,6 +197,41 @@ export async function handleFakeReleaseRequest(remote: FakeReleaseRemote, req: R
   if (method === "GET" && statusMatch) {
     const sha = decodeURIComponent(statusMatch[1]!);
     return jsonResponse({ sha, statuses: remote.statuses.get(sha) ?? [] });
+  }
+  const runAttemptMatch = /\/actions\/runs\/(\d+)\/attempts\/(\d+)$/.exec(path);
+  if (runAttemptMatch && method === "GET") {
+    const run = remote.runs.get(`${runAttemptMatch[1]}/${runAttemptMatch[2]}`);
+    return run ? jsonResponse(run) : notFound();
+  }
+  // GitHub lists artifacts per workflow run across all attempts (there is
+  // no attempt-scoped artifacts route); the caller filters by exact name.
+  const runArtifactsMatch = /\/actions\/runs\/(\d+)\/artifacts$/.exec(path);
+  if (runArtifactsMatch && method === "GET") {
+    const perPage = Number(url.searchParams.get("per_page") ?? "100");
+    const page = Number(url.searchParams.get("page") ?? "1");
+    const all = [...remote.artifacts.entries()]
+      .filter(([key]) => key.split("/")[0] === runArtifactsMatch[1])
+      .flatMap(([, list]) => list);
+    return jsonResponse({
+      total_count: all.length,
+      artifacts: all
+        .slice((page - 1) * perPage, page * perPage)
+        .map((a) => ({ id: a.id, name: a.name, expired: a.expired ?? false })),
+    });
+  }
+  const artifactZipMatch = /\/actions\/artifacts\/(\d+)\/zip$/.exec(path);
+  if (artifactZipMatch && method === "GET") {
+    const artifactId = Number(artifactZipMatch[1]);
+    for (const list of remote.artifacts.values()) {
+      const found = list.find((a) => a.id === artifactId);
+      if (found) {
+        return new Response(found.zip.slice().buffer as ArrayBuffer, {
+          status: 200,
+          headers: { "content-type": "application/zip", "content-length": String(found.zip.length) },
+        });
+      }
+    }
+    return notFound();
   }
   if (method === "GET" && path.endsWith("/releases/latest")) {
     const published = [...remote.releases.values()]
@@ -182,6 +257,8 @@ export async function handleFakeReleaseRequest(remote: FakeReleaseRemote, req: R
       : notFound();
   }
   if (method === "GET" && path.endsWith("/tags")) {
+    // Like GitHub's tag list: each entry's commit.sha is already peeled
+    // (an annotated tag resolves through its tag object to the commit).
     const perPage = Number(url.searchParams.get("per_page") ?? "100");
     const page = Number(url.searchParams.get("page") ?? "1");
     const entries = [...remote.refs.entries()].map(([name, object]) => ({
@@ -191,8 +268,8 @@ export async function handleFakeReleaseRequest(remote: FakeReleaseRemote, req: R
     return jsonResponse(entries.slice((page - 1) * perPage, page * perPage));
   }
   if (method === "POST" && path.endsWith("/git/tags")) {
-    tagObjectSeq += 1;
-    const sha = `tagobj-${tagObjectSeq}`;
+    remote.tagObjectSeq += 1;
+    const sha = remote.tagObjectSeq === 1 ? "tagobj-created" : `tagobj-created-${remote.tagObjectSeq}`;
     remote.tagObjects.set(sha, String(body.object ?? ""));
     remote.tagMessages.set(sha, String(body.message ?? ""));
     remote.events.push({ kind: "tag-object", detail: String(body.tag ?? "") });
@@ -201,23 +278,46 @@ export async function handleFakeReleaseRequest(remote: FakeReleaseRemote, req: R
   if (method === "POST" && path.endsWith("/git/refs")) {
     const refName = String(body.ref ?? "");
     const version = refName.replace("refs/tags/", "");
+    if (remote.refCreateRace) {
+      const winner = remote.refCreateRace();
+      remote.refCreateRace = null;
+      if (winner) {
+        remote.refs.set(version, winner);
+        return jsonResponse({ message: "Reference already exists" }, 422);
+      }
+    }
     if (remote.refs.has(version)) return jsonResponse({ message: "Reference already exists" }, 422);
     remote.refs.set(version, { sha: String(body.sha ?? ""), type: "tag" });
     remote.events.push({ kind: "tag-ref", detail: version });
+    remote.onRefCreated?.();
     return jsonResponse({}, 201);
   }
   const releaseByTagMatch = /\/releases\/tags\/(.+)$/.exec(path);
   if (method === "GET" && releaseByTagMatch) {
     const release = remote.releases.get(decodeURIComponent(releaseByTagMatch[1]!));
+    // Like GitHub, the by-tag lookup only sees published releases.
     return release && !release.draft ? jsonResponse(release) : notFound();
   }
   if (path.endsWith("/releases") && method === "GET") {
+    if (remote.releaseListHtmlAfterOkCalls) {
+      const priorListGets =
+        remote.calls.filter((call) => call.method === "GET" && call.url.includes("/releases?per_page=")).length - 1;
+      if (priorListGets >= remote.releaseListHtmlAfterOkCalls.okCalls) {
+        return new Response(remote.releaseListHtmlAfterOkCalls.body, {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        });
+      }
+    }
     const perPage = Number(url.searchParams.get("per_page") ?? "100");
     const page = Number(url.searchParams.get("page") ?? "1");
     const entries = [...remote.releases.values()];
     return jsonResponse(entries.slice((page - 1) * perPage, page * perPage));
   }
   if (path.endsWith("/releases") && method === "POST") {
+    if (remote.releaseCreateError) {
+      return new Response(remote.releaseCreateError.body, { status: remote.releaseCreateError.status });
+    }
     const release = {
       tag_name: String(body.tag_name ?? ""),
       draft: false,
