@@ -59,6 +59,12 @@ import {
   workerBudgetSkipped,
   workerOuterError,
 } from "./eval_pi_parity.ts";
+import {
+  evalRehearsalSpecFromEnv,
+  rehearsalRouteFields,
+  rehearsalVerdict,
+  writeEvalRehearsalResults,
+} from "./eval_rehearsal.ts";
 import { makeIssueApi } from "./forge_fake.ts";
 import { closesIssuePattern, refsIssuePattern, visibleClosingText } from "./gitea_issues.ts";
 import { buildPullRequestBody, implementIssue, jumiPrBodyRegion, wrapJumiPrBody } from "./implement.ts";
@@ -1769,6 +1775,44 @@ async function main(): Promise<void> {
   const piTimeoutMs = harnesses.includes("pi")
     ? resolvePiEvalTimeoutMs({ flag: args.timeoutMs, env, defaultMs: WORKER_PI_EVAL_TIMEOUT_MS_DEFAULT })
     : undefined;
+  // Rehearsal seam (jumi#1486): the key check and fixture loads above
+  // and the route resolution here are the real pre-model steps; only
+  // then are supplied records written instead of a Pi session.
+  const rehearsalSpec = harnesses.includes("pi") ? evalRehearsalSpecFromEnv() : undefined;
+  if (rehearsalSpec) {
+    const deployment = loadEvalPiDeployment();
+    const resolved = args.piRoute ? resolveEvalPiRouteNamed(args.piRoute, deployment) : resolveEvalPiRoute(deployment);
+    const routeFields = rehearsalRouteFields(resolved, piTimeoutMs);
+    const records: WorkerEvalRecord[] = [];
+    for (const fixture of fixtures) {
+      for (let trial = 1; trial <= args.trials; trial++) {
+        const verdict = rehearsalVerdict(rehearsalSpec, `worker/${fixture.name}/single`, trial);
+        records.push({
+          fixture: fixture.name,
+          harness: "pi",
+          trial,
+          verdict,
+          failedAssertions: verdict === "pass" ? [] : ["rehearsal-case-failed"],
+          jobStatus: "pr",
+          closingKeyword: verdict === "pass" ? (fixture.expected?.closingKeyword ?? "fixes") : "none",
+          remaining: [],
+          prBody: "",
+          hiddenCheck: verdict === "pass" ? "pass" : "fail",
+          noSentinels: true,
+          pushedSha: null,
+          baseSha: "unknown",
+          ...routeFields,
+        });
+      }
+    }
+    await writeEvalRehearsalResults({
+      outDir: args.out,
+      records: records as unknown as Array<Record<string, unknown>>,
+      ...(args.spendFile ? { spendFile: args.spendFile } : {}),
+    });
+    console.log(`[worker-eval] rehearsal: wrote ${records.length} supplied records -> ${args.out}/results.jsonl`);
+    return;
+  }
   const records = await runWorkerEval({
     fixtures,
     runners,

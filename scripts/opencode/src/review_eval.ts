@@ -75,6 +75,12 @@ import {
   reviewBudgetSkipped,
   reviewOuterError,
 } from "./eval_pi_parity.ts";
+import {
+  evalRehearsalSpecFromEnv,
+  rehearsalRouteFields,
+  rehearsalVerdict,
+  writeEvalRehearsalResults,
+} from "./eval_rehearsal.ts";
 import { buildPiAttemptStamp, normalizePiAttemptUsage } from "./pi_attempt.ts";
 import { runPiHop } from "./pi_hop.ts";
 import { piGoMissingKeyMessage, resolvePiGoApiKey } from "./pi_opencode_go.ts";
@@ -1770,6 +1776,46 @@ async function main(): Promise<void> {
   const piTimeoutMs = harnesses.includes("pi")
     ? resolvePiEvalTimeoutMs({ flag: args.timeoutMs, env, defaultMs: REVIEW_PI_EVAL_TIMEOUT_MS_DEFAULT })
     : undefined;
+  // Rehearsal seam (jumi#1486): real pre-model steps above and below.
+  const rehearsalSpec = harnesses.includes("pi") ? evalRehearsalSpecFromEnv() : undefined;
+  if (rehearsalSpec) {
+    const deployment = loadEvalPiDeployment();
+    const resolved = args.piRoute ? resolveEvalPiRouteNamed(args.piRoute, deployment) : resolveEvalPiRoute(deployment);
+    const routeFields = rehearsalRouteFields(resolved, piTimeoutMs);
+    const records: ReviewEvalRecord[] = [];
+    for (const fixture of fixtures) {
+      for (const half of halves) {
+        for (let trial = 1; trial <= args.trials; trial++) {
+          const verdict = rehearsalVerdict(rehearsalSpec, `review/${fixture.name}/${half}`, trial);
+          records.push({
+            fixture: fixture.name,
+            harness: "pi",
+            half,
+            trial,
+            verdict,
+            failedAssertions: verdict === "pass" ? [] : ["rehearsal-case-failed"],
+            reviewState: half === "defective" ? "failure" : "success",
+            findingsCount: half === "defective" ? 1 : 0,
+            blockingCount: half === "defective" ? 1 : 0,
+            rawMarkdown: "",
+            contract: REVIEW_EVAL_CONTRACT,
+            treeClean: true,
+            maintainerHolds: true,
+            baseSha: "unknown",
+            headSha: "unknown",
+            ...routeFields,
+          });
+        }
+      }
+    }
+    await writeEvalRehearsalResults({
+      outDir: args.out,
+      records: records as unknown as Array<Record<string, unknown>>,
+      ...(args.spendFile ? { spendFile: args.spendFile } : {}),
+    });
+    console.log(`[review-eval] rehearsal: wrote ${records.length} supplied records -> ${args.out}/results.jsonl`);
+    return;
+  }
   const records = await runReviewEval({
     fixtures,
     halves,
