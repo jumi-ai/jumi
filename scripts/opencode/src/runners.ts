@@ -513,6 +513,21 @@ function applyCooldownToOrder(
 }
 
 /**
+ * Cooldown-only order for a chain whose attempt order is already chosen (for
+ * example independent-review preference after its random draw): cooled
+ * runners are removed and the survivors keep their relative order. When every
+ * runner is cooled, the one whose cooldown ends first is tried first, matching
+ * `orderChainForJob`.
+ */
+export function filterCooledPreservingOrder(
+  chain: readonly NamedRunner[],
+  cooldownOrdering?: CooldownOrdering
+): NamedRunner[] {
+  const applied = applyCooldownToOrder(chain, cooldownOrdering);
+  return applied ? applied.ordered : [...chain];
+}
+
+/**
  * Effective attempt order for one fresh job. Ordered (the default when the
  * option is absent) returns a copy in configured order. Random-start uniformly
  * picks a start from the eligible chain and rotates around it. Single-runner
