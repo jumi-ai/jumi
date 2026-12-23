@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,6 +22,15 @@ import {
   remoteAllocationDeps,
 } from "../src/release_allocation_check.ts";
 import { formatReleaseTagMessage, parseReleaseTagTuple } from "../src/release_publication.ts";
+import {
+  digestOfBody as digestOf,
+  type FakeReleaseRemote as FakeRemote,
+  handleFakeReleaseRequest,
+  rehearsalManifestBody as manifestJson,
+  createFakeReleaseRemote as newFakeRemote,
+  repositoryOfImage as repoOf,
+  seedManifest,
+} from "./fakes/release_remote.ts";
 
 const repoRoot = join(process.cwd(), "../..");
 const TARGET_SHA = "c".repeat(40);
@@ -33,18 +41,7 @@ const workerImage = "ghcr.io/jumi-ai/jumi-worker";
 // Manifest fixtures: digests are sha256 of the exact bytes served, never
 // invented constants (the observed Dec 18 pair is reproduced by shape:
 // two valid, different linux/amd64 manifests under one version name).
-const manifestJson = (seed: string): string =>
-  JSON.stringify({
-    schemaVersion: 2,
-    mediaType: "application/vnd.oci.image.manifest.v1+json",
-    config: {
-      mediaType: "application/vnd.oci.image.config.v1+json",
-      digest: `sha256:${createHash("sha256").update(`config:${seed}`).digest("hex")}`,
-      size: 2,
-    },
-    layers: [],
-  });
-const digestOf = (body: string): string => `sha256:${createHash("sha256").update(body, "utf8").digest("hex")}`;
+// `manifestJson`/`digestOf` are the shared fake's body/digest helpers.
 const reviewerBody = manifestJson("reviewer");
 const workerBody = manifestJson("worker");
 const otherBody = manifestJson("other");
@@ -606,55 +603,10 @@ describe("version allocation against canonical evidence", () => {
 
 // --- Fake GitHub + GHCR remote (in-process fetch and local HTTP server) ----
 
-interface FakeManifestEntry {
-  body: string;
-  contentType?: string;
-  digestHeader?: string | null;
-  status?: number;
-}
-
-interface FakeRemote {
-  refs: Map<string, { sha: string; type: string }>;
-  tagObjects: Map<string, string>;
-  tagMessages: Map<string, string>;
-  releases: Map<string, { tag_name: string; draft: boolean; body?: string; make_latest?: string }>;
-  manifests: Map<string, FakeManifestEntry>;
-  runs: Map<string, Record<string, unknown>>;
-  artifacts: Map<string, Array<{ id: number; name: string; expired?: boolean; zip: Uint8Array }>>;
-  calls: Array<{ method: string; url: string }>;
-  /** One-shot: return a winning ref on the next POST /git/refs (422) to simulate a lost create race. */
-  refCreateRace?: (() => { sha: string; type: string } | null) | null;
-  /** Runs after a successful POST /git/refs (e.g. a GHCR push landing between reserve and step 3). */
-  onRefCreated?: (() => void) | null;
-  /** When set, POST /releases answers this status/body instead of creating (hostile-body probe). */
-  releaseCreateError?: { status: number; body: string } | null;
-  /** When set, GET /releases answers this body with 200 after that many successful list responses (finish-path invalid-JSON probe). */
-  releaseListHtmlAfterOkCalls?: { okCalls: number; body: string } | null;
-}
-
-function newFakeRemote(): FakeRemote {
-  return {
-    refs: new Map(),
-    tagObjects: new Map(),
-    tagMessages: new Map(),
-    releases: new Map(),
-    manifests: new Map(),
-    runs: new Map(),
-    artifacts: new Map(),
-    calls: [],
-    refCreateRace: null,
-    onRefCreated: null,
-    releaseCreateError: null,
-    releaseListHtmlAfterOkCalls: null,
-  };
-}
-
-const repoOf = (image: string): string => image.slice(image.indexOf("/") + 1);
-
-function seedManifest(state: FakeRemote, image: string, ref: string, body: string): void {
-  state.manifests.set(`${repoOf(image)}@${ref}`, { body });
-}
-
+// The stateful GitHub+GHCR fake itself (state type, factory, manifest
+// seeding and the request handler) is shared with the nightly
+// rehearsal: see `./fakes/release_remote.ts`. This file only adds the
+// stored-entry zip writer and the reservation seeding below.
 function seedSources(state: FakeRemote): void {
   seedManifest(state, reviewerImage, reviewerDigest, reviewerBody);
   seedManifest(state, workerImage, workerDigest, workerBody);
@@ -808,188 +760,9 @@ function seedReservation(
   ]);
 }
 
-function manifestResponseOf(entry: FakeManifestEntry | undefined): Response {
-  if (!entry) {
-    return new Response(JSON.stringify({ errors: [{ code: "MANIFEST_UNKNOWN", message: "manifest unknown" }] }), {
-      status: 404,
-      headers: { "content-type": "application/json" },
-    });
-  }
-  if (entry.status !== undefined) return new Response(entry.body, { status: entry.status });
-  const headers: Record<string, string> = { "content-type": entry.contentType ?? IMAGE_TYPE };
-  const digestHeader = entry.digestHeader === undefined ? digestOf(entry.body) : entry.digestHeader;
-  if (digestHeader) headers["docker-content-digest"] = digestHeader;
-  return new Response(entry.body, { status: 200, headers });
-}
-
-async function handleRemote(
-  state: FakeRemote,
-  method: string,
-  url: string,
-  headers: Headers,
-  bodyText: string
-): Promise<Response> {
-  state.calls.push({ method, url });
-  const parsed = new URL(url);
-  const path = parsed.pathname;
-  const json = (value: unknown, status = 200): Response =>
-    new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
-  const notFound = (): Response => json({ message: "Not Found" }, 404);
-
-  if (path === "/token") {
-    return String(headers.get("authorization") ?? "").startsWith("Basic ")
-      ? json({ token: "pull-token" })
-      : json({ errors: [{ code: "DENIED", message: "denied" }] }, 401);
-  }
-  const manifestMatch = /\/v2\/(.+)\/manifests\/(.+)$/.exec(path);
-  if (manifestMatch) {
-    if (headers.get("authorization") !== "Bearer pull-token") {
-      return json({ errors: [{ code: "DENIED", message: "denied" }] }, 401);
-    }
-    const key = `${decodeURIComponent(manifestMatch[1]!)}@${decodeURIComponent(manifestMatch[2]!)}`;
-    if (method === "PUT") {
-      state.manifests.set(key, { body: bodyText, contentType: headers.get("content-type") ?? undefined });
-      return new Response("", {
-        status: 201,
-        headers: { "docker-content-digest": digestOf(bodyText), location: `/v2/${key}` },
-      });
-    }
-    return manifestResponseOf(state.manifests.get(key));
-  }
-  const body = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
-  if (method === "GET" && path === "/repos/jumi-ai/jumi") {
-    return json({ full_name: "jumi-ai/jumi", default_branch: "main" });
-  }
-  const runAttemptMatch = /\/actions\/runs\/(\d+)\/attempts\/(\d+)$/.exec(path);
-  if (runAttemptMatch && method === "GET") {
-    const run = state.runs.get(`${runAttemptMatch[1]}/${runAttemptMatch[2]}`);
-    return run ? json(run) : notFound();
-  }
-  // GitHub lists artifacts per workflow run across all attempts (there is
-  // no attempt-scoped artifacts route); the caller filters by exact name.
-  const runArtifactsMatch = /\/actions\/runs\/(\d+)\/artifacts$/.exec(path);
-  if (runArtifactsMatch && method === "GET") {
-    const perPage = Number(parsed.searchParams.get("per_page") ?? "100");
-    const page = Number(parsed.searchParams.get("page") ?? "1");
-    const all = [...state.artifacts.entries()]
-      .filter(([key]) => key.split("/")[0] === runArtifactsMatch[1])
-      .flatMap(([, list]) => list);
-    return json({
-      total_count: all.length,
-      artifacts: all
-        .slice((page - 1) * perPage, page * perPage)
-        .map((a) => ({ id: a.id, name: a.name, expired: a.expired ?? false })),
-    });
-  }
-  const artifactZipMatch = /\/actions\/artifacts\/(\d+)\/zip$/.exec(path);
-  if (artifactZipMatch && method === "GET") {
-    const artifactId = Number(artifactZipMatch[1]);
-    for (const list of state.artifacts.values()) {
-      const found = list.find((a) => a.id === artifactId);
-      if (found) {
-        return new Response(found.zip.slice().buffer as ArrayBuffer, {
-          status: 200,
-          headers: { "content-type": "application/zip", "content-length": String(found.zip.length) },
-        });
-      }
-    }
-    return notFound();
-  }
-  const refMatch = /\/git\/ref\/tags\/(.+)$/.exec(path);
-  if (refMatch && method === "GET") {
-    const ref = state.refs.get(decodeURIComponent(refMatch[1]!));
-    return ref ? json({ object: ref }) : notFound();
-  }
-  const tagObjMatch = /\/git\/tags\/(.+)$/.exec(path);
-  if (tagObjMatch && method === "GET") {
-    const objectSha = decodeURIComponent(tagObjMatch[1]!);
-    const peeled = state.tagObjects.get(objectSha);
-    return peeled
-      ? json({
-          sha: objectSha,
-          message: state.tagMessages.get(objectSha) ?? "",
-          object: { sha: peeled, type: "commit" },
-        })
-      : notFound();
-  }
-  if (path.endsWith("/tags") && method === "GET") {
-    // Like GitHub's tag list: each entry's commit.sha is already peeled
-    // (an annotated tag resolves through its tag object to the commit).
-    const perPage = Number(parsed.searchParams.get("per_page") ?? "100");
-    const page = Number(parsed.searchParams.get("page") ?? "1");
-    const entries = [...state.refs.entries()].map(([version, object]) => ({
-      name: version,
-      commit: { sha: object.type === "tag" ? (state.tagObjects.get(object.sha) ?? object.sha) : object.sha },
-    }));
-    return json(entries.slice((page - 1) * perPage, page * perPage));
-  }
-  if (path.endsWith("/git/tags") && method === "POST") {
-    state.tagObjects.set("tagobj-created", String(body.object));
-    state.tagMessages.set("tagobj-created", String(body.message ?? ""));
-    return json({ sha: "tagobj-created" }, 201);
-  }
-  if (path.endsWith("/git/refs") && method === "POST") {
-    const version = String(body.ref).replace("refs/tags/", "");
-    if (state.refCreateRace) {
-      const winner = state.refCreateRace();
-      state.refCreateRace = null;
-      if (winner) {
-        state.refs.set(version, winner);
-        return json({ message: "Reference already exists" }, 422);
-      }
-    }
-    state.refs.set(version, { sha: String(body.sha), type: "tag" });
-    state.onRefCreated?.();
-    return json({}, 201);
-  }
-  const releaseMatch = /\/releases\/tags\/(.+)$/.exec(path);
-  if (releaseMatch && method === "GET") {
-    const release = state.releases.get(decodeURIComponent(releaseMatch[1]!));
-    // Like GitHub, the by-tag lookup only sees published releases.
-    return release && !release.draft ? json(release) : notFound();
-  }
-  if (path.endsWith("/releases") && method === "GET") {
-    if (state.releaseListHtmlAfterOkCalls) {
-      const priorListGets =
-        state.calls.filter((call) => call.method === "GET" && call.url.includes("/releases?per_page=")).length - 1;
-      if (priorListGets >= state.releaseListHtmlAfterOkCalls.okCalls) {
-        return new Response(state.releaseListHtmlAfterOkCalls.body, {
-          status: 200,
-          headers: { "content-type": "text/html" },
-        });
-      }
-    }
-    const perPage = Number(parsed.searchParams.get("per_page") ?? "100");
-    const page = Number(parsed.searchParams.get("page") ?? "1");
-    const entries = [...state.releases.values()];
-    return json(entries.slice((page - 1) * perPage, page * perPage));
-  }
-  if (path.endsWith("/releases") && method === "POST") {
-    if (state.releaseCreateError) {
-      return new Response(state.releaseCreateError.body, { status: state.releaseCreateError.status });
-    }
-    state.releases.set(String(body.tag_name), {
-      tag_name: String(body.tag_name),
-      draft: false,
-      body: typeof body.body === "string" ? body.body : "",
-      make_latest: typeof body.make_latest === "string" ? body.make_latest : undefined,
-    });
-    return json({ tag_name: String(body.tag_name) }, 201);
-  }
-  return json({ message: "unexpected" }, 500);
-}
-
 function fakeFetchOf(state: FakeRemote) {
-  return async (input: string, init?: RequestInit): Promise<Response> => {
-    const headers = new Headers((init?.headers ?? {}) as Record<string, string>);
-    return handleRemote(
-      state,
-      init?.method ?? "GET",
-      String(input),
-      headers,
-      typeof init?.body === "string" ? init.body : ""
-    );
-  };
+  return async (input: string, init?: RequestInit): Promise<Response> =>
+    handleFakeReleaseRequest(state, new Request(input, init));
 }
 
 describe("remote allocation deps over fake GitHub/GHCR", () => {
@@ -1179,8 +952,7 @@ async function withServerRepo(
   seed(state);
   const server = Bun.serve({
     port: 0,
-    fetch: async (req: Request) =>
-      handleRemote(state, req.method, req.url, req.headers, req.method === "GET" ? "" : await req.text()),
+    fetch: (req: Request) => handleFakeReleaseRequest(state, req),
   });
   try {
     await withLocalRepo(async (dir, target) => {

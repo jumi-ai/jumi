@@ -59,6 +59,13 @@ import {
   workerBudgetSkipped,
   workerOuterError,
 } from "./eval_pi_parity.ts";
+import {
+  evalRehearsalSpecFromEnv,
+  rehearsalRouteFields,
+  rehearsalWorkerRecords,
+  writeEvalRehearsalResults,
+  writeEvalResultsFiles,
+} from "./eval_rehearsal.ts";
 import { makeIssueApi } from "./forge_fake.ts";
 import { closesIssuePattern, refsIssuePattern, visibleClosingText } from "./gitea_issues.ts";
 import { buildPullRequestBody, implementIssue, jumiPrBodyRegion, wrapJumiPrBody } from "./implement.ts";
@@ -1473,17 +1480,6 @@ export interface RunWorkerEvalOptions {
   spendFile?: string;
 }
 
-async function writeWorkerEvalRecords(
-  outDir: string,
-  preexisting: string[],
-  lines: string[],
-  runId: string
-): Promise<void> {
-  await mkdir(outDir, { recursive: true });
-  await writeFile(join(outDir, `results-${runId}.jsonl`), `${lines.join("\n")}\n`);
-  await writeFile(join(outDir, "results.jsonl"), `${[...preexisting, ...lines].join("\n")}\n`);
-}
-
 export async function runWorkerEval(opts: RunWorkerEvalOptions): Promise<WorkerEvalRecord[]> {
   await ensureEvalRoots([opts.outDir, opts.workdirRoot, opts.homeRoot, opts.tmpRoot]);
   const log = opts.logger ?? (() => undefined);
@@ -1529,7 +1525,7 @@ export async function runWorkerEval(opts: RunWorkerEvalOptions): Promise<WorkerE
     preexisting = [];
   }
   const flush = async () => {
-    await writeWorkerEvalRecords(opts.outDir, preexisting, lines, runId);
+    await writeEvalResultsFiles(opts.outDir, preexisting, lines, runId);
   };
   const budgetSkippedRecord = (
     fixture: LoadedWorkerEvalFixture,
@@ -1769,6 +1765,23 @@ async function main(): Promise<void> {
   const piTimeoutMs = harnesses.includes("pi")
     ? resolvePiEvalTimeoutMs({ flag: args.timeoutMs, env, defaultMs: WORKER_PI_EVAL_TIMEOUT_MS_DEFAULT })
     : undefined;
+  // Rehearsal seam (jumi#1486): the key check and fixture loads above
+  // and the route resolution here are the real pre-model steps; only
+  // then are supplied records written instead of a Pi session.
+  const rehearsalSpec = harnesses.includes("pi") ? evalRehearsalSpecFromEnv() : undefined;
+  if (rehearsalSpec) {
+    const deployment = loadEvalPiDeployment();
+    const resolved = args.piRoute ? resolveEvalPiRouteNamed(args.piRoute, deployment) : resolveEvalPiRoute(deployment);
+    const routeFields = rehearsalRouteFields(resolved, piTimeoutMs);
+    const records = rehearsalWorkerRecords(rehearsalSpec, fixtures, routeFields, args.trials);
+    await writeEvalRehearsalResults({
+      outDir: args.out,
+      records,
+      ...(args.spendFile ? { spendFile: args.spendFile } : {}),
+    });
+    console.log(`[worker-eval] rehearsal: wrote ${records.length} supplied records -> ${args.out}/results.jsonl`);
+    return;
+  }
   const records = await runWorkerEval({
     fixtures,
     runners,
