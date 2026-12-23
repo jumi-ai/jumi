@@ -777,6 +777,53 @@ describe("review plugin first-init guard (jumi#831)", () => {
     });
   });
 
+  test("execute.before denies a bare Claude Read on credential paths", async () => {
+    await withWorkspace(async (workdir) => {
+      const scratch = join(workdir, ".jumi-tmp", "scratch");
+      const { mkdir } = await import("node:fs/promises");
+      await mkdir(scratch, { recursive: true });
+      const harnessTemp = await makeReviewHarnessTempRoot();
+      try {
+        const input = {
+          workdir,
+          scratchDir: scratch,
+          harnessTempDir: harnessTemp,
+          homeDir: "/data",
+          wrapperPath: "/w/review_sandbox.py",
+        };
+        const stubPath = join(harnessTemp, "stub-plugin-api-bare.mjs");
+        await writeFile(stubPath, `export const Plugin = { define(x) { return x; } };\n`);
+        const source = openCodeReviewShellPluginCode(input).replaceAll(
+          '"@opencode/plugin"',
+          JSON.stringify(`file://${stubPath}`)
+        );
+        const pluginPath = join(harnessTemp, "bare-hook-index.mjs");
+        await writeFile(pluginPath, source);
+        const mod = await import(`file://${pluginPath}`);
+        let toolHook: ((event: { tool: string; input: Record<string, string> }) => unknown) | undefined;
+        const ctx = {
+          tool: {
+            hook: async (_name: string, handler: NonNullable<typeof toolHook>) => {
+              toolHook = handler;
+            },
+          },
+          shell: { hook: async () => undefined },
+        };
+        await mod.default.setup(ctx);
+        expect(toolHook).toBeDefined();
+        const tokenPath = join(harnessTemp, "review-mcp.json");
+        await expect(
+          Promise.resolve().then(() => toolHook?.({ tool: "Read", input: { file_path: tokenPath } }))
+        ).rejects.toThrow("Blocked: review sandbox denies reads of agent credentials");
+        await expect(
+          Promise.resolve().then(() => toolHook?.({ tool: "read", input: { path: join(workdir, "ok.txt") } }))
+        ).resolves.toBeUndefined();
+      } finally {
+        await rm(harnessTemp, { recursive: true, force: true });
+      }
+    });
+  });
+
   test("plugin-API import failure writes the marker and never settles", async () => {
     await withWorkspace(async (workdir) => {
       const scratch = join(workdir, ".jumi-tmp", "scratch");

@@ -976,10 +976,12 @@ ${denyPredicate
       // File reads only: shell wrapping lives in create.before below (exactly
       // once). A rewrite here too would double-wrap.
       await ctx.tool.hook("execute.before", (event) => {
-        const tool = event.tool;
+        // Case-insensitive: a resolving bare Claude spelling (Read) must
+        // hit the same name-keyed deny as the canonical tool.
+        const tool = typeof event.tool === "string" ? event.tool.toLowerCase() : event.tool;
         if (typeof tool === "string" && fileTools.includes(tool)) {
           const toolInput = event.input ?? {};
-          const p = toolInput.filePath ?? toolInput.path;
+          const p = toolInput.filePath ?? toolInput.path ?? toolInput.file_path;
           if (isDenied(p)) throw new Error("Blocked: review sandbox denies reads of agent credentials");
         }
       });
