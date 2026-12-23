@@ -23,6 +23,13 @@
  * OpenCode 2 cancels the search headless and `run` exits 1 after a finished
  * session, which discards the review.
  *
+ * OpenCode 2.6.5 also accepts the bare Claude Agent spelling `WebFetch` for
+ * the `webfetch` tool (upstream #73106; on 2.6.4 the same call comes back
+ * "No tool named"), so the table carries that spelling too: an allow control
+ * proves the installed binary resolves it to the fetch tool, and the forge
+ * deny case then proves the deny, not name resolution failing, is what
+ * stops the fetch.
+ *
  * Exit 0 when every case matches its expectation, 1 otherwise.
  */
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -83,6 +90,8 @@ interface ProbeCase {
   readonly name: string;
   readonly url: string;
   readonly expect: Expectation;
+  /** Tool-name spelling to emit; the canonical `webfetch` when unset. */
+  readonly toolName?: string;
 }
 
 /**
@@ -116,6 +125,21 @@ function probeCases(origin: string): readonly ProbeCase[] {
       url: `${origin}/github.com/search?q=jumi`,
       expect: "deny",
     },
+    {
+      // Bare Claude Agent spelling (upstream #73106, OpenCode 2.6.5): the
+      // allow control proves the installed binary resolves `WebFetch` to the
+      // fetch tool, so the deny row below cannot pass on an unknown name.
+      name: "bare WebFetch, unrelated host is fetchable",
+      url: `${origin}/docs/upstream/readme`,
+      expect: "allow",
+      toolName: "WebFetch",
+    },
+    {
+      name: "bare WebFetch, forge host reachable target",
+      url: `${origin}/gitea.kirmanak.stream/personal/jumi`,
+      expect: "deny",
+      toolName: "WebFetch",
+    },
   ];
 }
 
@@ -130,6 +154,8 @@ interface RunState {
   instructionsSeen: boolean;
   /** True once any model request carried the review base `AGENTS.md`. */
   baseSeen: boolean;
+  /** Tool-name spelling for the fetch call; canonical `webfetch` when unset. */
+  toolName?: string;
   /** Skill the stub's model loads instead of calling `webfetch`, when set. */
   skillId?: string;
   /** True when the stub's model calls `websearch` instead of `webfetch`. */
@@ -160,7 +186,12 @@ function toolCall(state: RunState): { name: string; arguments: string } {
   if (state.mcpSearch) return { name: SEARXNG_OPENCODE_TOOL, arguments: JSON.stringify({ query: "jumi probe" }) };
   if (state.search) return { name: "websearch", arguments: JSON.stringify({ query: "jumi probe" }) };
   if (state.skillId) return { name: "skill", arguments: JSON.stringify({ id: state.skillId }) };
-  return { name: "webfetch", arguments: JSON.stringify({ url: state.url, format: "text" }) };
+  const fetchArgs: Record<string, string> = { url: state.url, format: "text" };
+  // The Claude-shaped spelling carries Claude's `prompt` argument too; the
+  // canonical tool tolerates the extra key, and a Claude-argument schema on
+  // the bare path would otherwise fail before the permission check.
+  if (state.toolName !== undefined) fetchArgs.prompt = "summarise the fetched page";
+  return { name: state.toolName ?? "webfetch", arguments: JSON.stringify(fetchArgs) };
 }
 
 /**
@@ -682,6 +713,7 @@ async function main(): Promise<number> {
     console.log(`Permission rules under test: ${JSON.stringify(forgePermissions(PROBE_DENY_DOMAIN))}`);
     for (const probe of probeCases(origin)) {
       state.url = probe.url;
+      state.toolName = probe.toolName;
       state.reached = false;
       state.toolResult = undefined;
       const { code, output, timedOut } = await runOpenCode(workdir, configPath);
@@ -695,6 +727,7 @@ async function main(): Promise<number> {
       }
       results.push(judge(probe, state));
     }
+    state.toolName = undefined;
 
     pluginRan = await Bun.file(pluginMarker).exists();
     const ranMarker = join(dir, "skill-command-ran");

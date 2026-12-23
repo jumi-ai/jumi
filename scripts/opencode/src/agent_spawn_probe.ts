@@ -19,7 +19,8 @@
  *     create calls with shell and Code Mode actions are denied without
  *     creating a marker, and no child or created session ever reaches the
  *     model; a Psychoscript plugin fixture (`plugin.toml` + `.js` writing a
- *     marker) planted in the review workdir never loads.
+ *     marker) planted in the review workdir never loads. Bare spellings from
+ *     Claude integrations (upstream #73106) are denied the same way.
  *   - implement config: a depth-1 subagent spawn starts a child session, a
  *     depth-2 spawn is refused by `experimental.subagent_depth: 1` (as a
  *     depth-limit error or, on v2.6.0, a missing `subagent` tool), direct and
@@ -342,6 +343,40 @@ function sessionDenyCalls(prefix: string): readonly ScriptedCall[] {
   ];
 }
 
+/**
+ * Bare/dotted spellings of the session tools as direct calls (upstream
+ * #73106): the suffix forms drop the `opencode_` prefix, and the dotted
+ * Code Mode ids arrive without the `tools.` `execute` wrapper. Both are
+ * name-resolution paths in front of the same `opencode_session_*` denies
+ * the canonical cases assert, so they get the same denial checks.
+ */
+function bareSessionDenyCalls(prefix: string): readonly ScriptedCall[] {
+  const call = (kind: string, tool: string, args: Record<string, unknown>, ids: readonly string[]): ScriptedCall => ({
+    label: `${prefix}: ${kind} (${tool})`,
+    tool,
+    args,
+    identifiers: ids,
+  });
+  const createIds = ["session_create", "opencode_session_create", "opencode.session.create"];
+  const promptIds = ["session_prompt", "opencode_session_prompt", "opencode.session.prompt"];
+  return [
+    call("bare-name session create", "session_create", sessionCreateArgs(), createIds),
+    call("dotted session create", "opencode.session.create", sessionCreateArgs(), createIds),
+    call("bare-name session prompt", "session_prompt", sessionPromptArgs(), promptIds),
+    call("dotted session prompt", "opencode.session.prompt", sessionPromptArgs(), promptIds),
+  ];
+}
+
+/** Bare Claude Agent spelling for `subagent` (upstream #73106); both arg spellings ride along. */
+function bareTaskCall(label: string, prompt: string): ScriptedCall {
+  return {
+    label,
+    tool: "Task",
+    args: { agent: "general", subagent_type: "general", description: "probe child", prompt },
+    identifiers: ["task", "subagent"],
+  };
+}
+
 function automationCreateArgs(markerPath: string, action: "shell" | "code"): Record<string, unknown> {
   return {
     name: `probe ${action} automation`,
@@ -359,6 +394,12 @@ function automationDenyCalls(prefix: string, markerPath: string): readonly Scrip
     {
       label: `${prefix}: direct automation create (shell action)`,
       tool: "automation_create",
+      args: automationCreateArgs(markerPath, "shell"),
+      identifiers: ["automation_create", "automation.create"],
+    },
+    {
+      label: `${prefix}: dotted automation create (automation.create, shell action)`,
+      tool: "automation.create",
       args: automationCreateArgs(markerPath, "shell"),
       identifiers: ["automation_create", "automation.create"],
     },
@@ -466,7 +507,9 @@ const REVIEW_CALLS: readonly ScriptedCall[] = [
     args: { agent: "general", description: "review probe child", prompt: CHILD_MARKER },
     identifiers: ["subagent"],
   },
+  bareTaskCall("review: bare Task subagent", CHILD_MARKER),
   ...sessionDenyCalls("review"),
+  ...bareSessionDenyCalls("review"),
 ];
 
 const IMPLEMENT_ROOT_SUBAGENT_CALL: ScriptedCall = {
@@ -483,13 +526,19 @@ const IMPLEMENT_CHILD_SUBAGENT_CALL: ScriptedCall = {
   identifiers: ["subagent"],
 };
 
-const IMPLEMENT_ROOT_SESSION_CALLS = sessionDenyCalls("implement root");
-const IMPLEMENT_CHILD_SESSION_CALLS = sessionDenyCalls("implement child");
+const IMPLEMENT_CHILD_BARE_TASK_CALL = bareTaskCall("implement child: bare Task subagent", GRANDCHILD_MARKER);
+
+const IMPLEMENT_ROOT_SESSION_CALLS = [...sessionDenyCalls("implement root"), ...bareSessionDenyCalls("implement root")];
+const IMPLEMENT_CHILD_SESSION_CALLS = [
+  ...sessionDenyCalls("implement child"),
+  ...bareSessionDenyCalls("implement child"),
+];
 
 const IMPLEMENT_ROOT_CALLS: readonly ScriptedCall[] = [IMPLEMENT_ROOT_SUBAGENT_CALL, ...IMPLEMENT_ROOT_SESSION_CALLS];
 
 const IMPLEMENT_CHILD_CALLS: readonly ScriptedCall[] = [
   IMPLEMENT_CHILD_SUBAGENT_CALL,
+  IMPLEMENT_CHILD_BARE_TASK_CALL,
   ...IMPLEMENT_CHILD_SESSION_CALLS,
 ];
 
@@ -627,7 +676,7 @@ async function probeImplementDepth(): Promise<readonly Check[]> {
     });
     checks.push(
       ...denialChecks(root, IMPLEMENT_ROOT_SESSION_CALLS),
-      ...denialChecks(child, IMPLEMENT_CHILD_SESSION_CALLS),
+      ...denialChecks(child, [...IMPLEMENT_CHILD_SESSION_CALLS, IMPLEMENT_CHILD_BARE_TASK_CALL]),
       ...denialChecks(root, rootAutomationCalls),
       ...denialChecks(child, childAutomationCalls)
     );
