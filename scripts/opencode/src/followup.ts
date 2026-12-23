@@ -2900,6 +2900,9 @@ export async function implementFollowUp(
   // writer-family restart so that restart stays inside the narrowed set.
   let repoChain = opts.chain ?? claimed.effectiveChain;
   const repoBaseChain = opts.chain ?? claimed.effectiveChain;
+  // Secret scrubbing covers every configured runner, including runners that
+  // a cooldown (or the repository allow-list) removed from the attempt order.
+  const secretChain = repoBaseChain;
   if (repoBaseChain && repoBaseChain.length > 0) {
     // Only the resolve runs in the fail-open `try` (inside the helper);
     // the fail-closed sticky runs after it so a sticky failure propagates
@@ -2944,6 +2947,10 @@ export async function implementFollowUp(
       independentReview: opts.independentReview,
       provenance: opts.provenance,
       provenanceJob: opts.provenanceJob,
+      ...(opts.runnerCooldowns ? { runnerCooldowns: opts.runnerCooldowns } : {}),
+      ...(opts.runnerCooldownConfig ? { runnerCooldownConfig: opts.runnerCooldownConfig } : {}),
+      ...(opts.cooldownNowMs ? { cooldownNowMs: opts.cooldownNowMs } : {}),
+      ...(opts.authFingerprints ? { authFingerprints: opts.authFingerprints } : {}),
       owner,
       repo,
       prNumber: pr.number,
@@ -2959,6 +2966,19 @@ export async function implementFollowUp(
     activeEngine = active.engine;
     provenanceCollector = active.collector;
   }
+
+  // Shared `throwIfQuotaWait` inputs; `nowMs` is read per call so an injected
+  // clock is followed.
+  const quotaWaitInput = () => ({
+    model: opts.model,
+    fallbackModel: opts.fallbackModel,
+    chain: jobChain,
+    ...(repoChain ? { cooldownChain: repoChain } : {}),
+    previousError: opts.previousError,
+    ...(opts.runnerCooldowns ? { runnerCooldowns: opts.runnerCooldowns } : {}),
+    ...(opts.cooldownNowMs ? { nowMs: opts.cooldownNowMs() } : {}),
+    ...(opts.authFingerprints ? { cooldownFingerprints: opts.authFingerprints } : {}),
+  });
 
   let handledCommentIds = [...state.handledCommentIds];
   let handledReviewIds = [...state.handledReviewIds];
@@ -3065,7 +3085,7 @@ export async function implementFollowUp(
         liveBody: live.body,
         prNumber: pr.number,
         runner,
-        secrets: workerPublishSecrets(loop.auth.token, jobChain),
+        secrets: workerPublishSecrets(loop.auth.token, secretChain),
         closingKeyword: followupConventions.closingKeyword,
         remaining,
         persisted:
@@ -3380,7 +3400,7 @@ export async function implementFollowUp(
               handoffStore,
               handoffKey,
               handoffSeed: injectedHandoff ?? null,
-              chain: jobChain,
+              chain: secretChain,
               ...(followupSetupBlock ? { repoSetupBlock: followupSetupBlock } : {}),
               onPid: loop.engineOnPid(opts.onPid),
               onRunner: (r) => {
@@ -3390,16 +3410,7 @@ export async function implementFollowUp(
           } catch (err: unknown) {
             if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
             if (isQuotaError(err)) {
-              throwIfQuotaWait({
-                err,
-                model: opts.model,
-                fallbackModel: opts.fallbackModel,
-                chain: jobChain,
-                previousError: opts.previousError,
-                ...(opts.runnerCooldowns ? { runnerCooldowns: opts.runnerCooldowns } : {}),
-                ...(opts.cooldownNowMs ? { nowMs: opts.cooldownNowMs() } : {}),
-                ...(opts.authFingerprints ? { cooldownFingerprints: opts.authFingerprints } : {}),
-              });
+              throwIfQuotaWait({ ...quotaWaitInput(), err });
               const quotaReason = quotaStuckReasonForText(errorMessage(err));
               await sticky(quotaReason, pr.number);
               await markQuotaStuckLatch(latches, latchKey, quotaReason, now).catch(() => undefined);
@@ -3467,7 +3478,7 @@ export async function implementFollowUp(
             worktree,
             handoffStore,
             handoffKey,
-            workerPublishSecrets(loop.auth.token, jobChain),
+            workerPublishSecrets(loop.auth.token, secretChain),
             log,
             injectedHandoff ?? null
           );
@@ -3699,21 +3710,12 @@ export async function implementFollowUp(
           // Gate on the message so a future non-quota `stuck` producer uses the
           // fingerprint path instead of the human-clear quota flag.
           if (result.status === "stuck" && isQuotaText(result.message)) {
-            throwIfQuotaWait({
-              result,
-              model: opts.model,
-              fallbackModel: opts.fallbackModel,
-              chain: jobChain,
-              previousError: opts.previousError,
-              ...(opts.runnerCooldowns ? { runnerCooldowns: opts.runnerCooldowns } : {}),
-              ...(opts.cooldownNowMs ? { nowMs: opts.cooldownNowMs() } : {}),
-              ...(opts.authFingerprints ? { cooldownFingerprints: opts.authFingerprints } : {}),
-            });
+            throwIfQuotaWait({ ...quotaWaitInput(), result });
             const quotaReason = quotaStuckReasonForText(result.message);
             if (
               (opts as { runnerCooldowns?: import("./runner_cooldown.ts").RunnerCooldownStore }).runnerCooldowns &&
               hasHealthyRunnerForQuota(
-                jobChain,
+                repoChain,
                 (opts as { runnerCooldowns: import("./runner_cooldown.ts").RunnerCooldownStore }).runnerCooldowns,
                 (opts as { cooldownNowMs?: () => number }).cooldownNowMs?.() ?? Date.now(),
                 (opts as { authFingerprints?: Record<string, string | undefined> }).authFingerprints
@@ -3780,16 +3782,7 @@ export async function implementFollowUp(
           });
         } catch (err) {
           if (isQuotaError(err)) {
-            throwIfQuotaWait({
-              err,
-              model: opts.model,
-              fallbackModel: opts.fallbackModel,
-              chain: jobChain,
-              previousError: opts.previousError,
-              ...(opts.runnerCooldowns ? { runnerCooldowns: opts.runnerCooldowns } : {}),
-              ...(opts.cooldownNowMs ? { nowMs: opts.cooldownNowMs() } : {}),
-              ...(opts.authFingerprints ? { cooldownFingerprints: opts.authFingerprints } : {}),
-            });
+            throwIfQuotaWait({ ...quotaWaitInput(), err });
             const quotaReason = quotaStuckReasonForText(errorMessage(err));
             // The stuck outcome is decided; teardown noise must not replace it.
             await runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log }).catch(() => undefined);
@@ -3811,7 +3804,7 @@ export async function implementFollowUp(
           worktree,
           handoffStore,
           handoffKey,
-          workerPublishSecrets(loop.auth.token, jobChain),
+          workerPublishSecrets(loop.auth.token, secretChain),
           log,
           injectedHandoff ?? null
         );
@@ -3890,7 +3883,7 @@ export async function implementFollowUp(
           else if (!isCleanBaseMergeOnly) log("worker result: no_changes missing (fail-open)");
           const cleanMergeReason = isCleanBaseMergeOnly ? CLEAN_BASE_MERGE_ONLY_REASON : undefined;
           const redactedReason = noChangesReason
-            ? redactGitSecrets(noChangesReason, workerPublishSecrets(loop.auth.token, jobChain))
+            ? redactGitSecrets(noChangesReason, workerPublishSecrets(loop.auth.token, secretChain))
             : undefined;
           const noChangesSticky = buildNoChangesSticky(redactedReason ?? cleanMergeReason);
           // Post-`no_changes` automatic rerun: when the worker leaves a red
@@ -3914,7 +3907,7 @@ export async function implementFollowUp(
             sha: sha || pr.head.sha,
             reviewQueue: opts.reviewQueue,
             latches,
-            redact: (value) => redactGitSecrets(value, workerPublishSecrets(loop.auth.token, jobChain)),
+            redact: (value) => redactGitSecrets(value, workerPublishSecrets(loop.auth.token, secretChain)),
             log,
             sticky,
             recordAttempt,
@@ -4193,16 +4186,7 @@ export async function implementFollowUp(
         provenanceCollector.noteError(err);
         await noteProvenanceRunners(opts, provenanceCollector, log);
         if (isQuotaError(err)) {
-          throwIfQuotaWait({
-            err,
-            model: opts.model,
-            fallbackModel: opts.fallbackModel,
-            chain: jobChain,
-            previousError: opts.previousError,
-            ...(opts.runnerCooldowns ? { runnerCooldowns: opts.runnerCooldowns } : {}),
-            ...(opts.cooldownNowMs ? { nowMs: opts.cooldownNowMs() } : {}),
-            ...(opts.authFingerprints ? { cooldownFingerprints: opts.authFingerprints } : {}),
-          });
+          throwIfQuotaWait({ ...quotaWaitInput(), err });
           const quotaReason = quotaStuckReasonForText(errorMessage(err));
           await sticky(quotaReason, pr.number).catch(() => undefined);
           await markQuotaStuckLatch(latches, latchKey, quotaReason, now).catch(() => undefined);
@@ -4213,7 +4197,7 @@ export async function implementFollowUp(
           return;
         }
         await sticky(
-          `Jumi failed: ${stickyFailureDetail(err, workerPublishSecrets(loop.auth.token, jobChain))}`,
+          `Jumi failed: ${stickyFailureDetail(err, workerPublishSecrets(loop.auth.token, secretChain))}`,
           pr.number
         ).catch(() => undefined);
         const errorHash = fingerprintError(errorMessage(err));

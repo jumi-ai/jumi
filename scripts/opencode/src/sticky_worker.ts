@@ -5,8 +5,10 @@ import type { Engine } from "./engine.ts";
 import { withEngineChain } from "./fallback.ts";
 import { resolveStickyWorkerStart } from "./independent_review.ts";
 import { normalizeForge, ProvenanceCollector, type ProvenanceStore } from "./provenance.ts";
+import type { RunnerCooldownConfig, RunnerCooldownStore } from "./runner_cooldown.ts";
 import {
   describeAttemptOrder,
+  filterCooledPreservingOrder,
   type IndependentReviewConfig,
   type NamedRunner,
   resolveRunnerSelection,
@@ -165,9 +167,12 @@ export interface ActiveWorkerEngine {
 
 /**
  * Build the active worker engine for a follow-up-style job on a PR head.
- * Sticky writer families rotate the configured chain; otherwise the existing
- * effective (random-start) order is preserved. The engine always carries a
- * worktree-dirty probe so clean quota/auth hops are excluded from provenance.
+ * Sticky writer families rotate the configured chain first; cooldowns then
+ * only remove runners while the survivors keep their relative order (when
+ * every runner is cooled, the earliest expiry is tried first). Without a
+ * sticky family the existing effective order is filtered the same way. The
+ * engine always carries a worktree-dirty probe so clean quota/auth hops are
+ * excluded from provenance, and records new quota/credit/auth cooldowns.
  */
 export async function buildActiveWorkerEngine(input: {
   baseEngine: Engine;
@@ -178,6 +183,10 @@ export async function buildActiveWorkerEngine(input: {
   independentReview?: IndependentReviewConfig;
   provenance?: ProvenanceStore;
   provenanceJob?: { forge: string };
+  runnerCooldowns?: RunnerCooldownStore;
+  runnerCooldownConfig?: RunnerCooldownConfig;
+  cooldownNowMs?: () => number;
+  authFingerprints?: Record<string, string | undefined>;
   owner: string;
   repo: string;
   prNumber: number;
@@ -206,13 +215,24 @@ export async function buildActiveWorkerEngine(input: {
     jobKey: input.jobKey,
   });
   const selection = resolveRunnerSelection({ selection: input.runnerSelection ?? undefined });
-  const activeChain = resolution.chain ?? input.effectiveChain ?? input.baseChain;
+  const chosenChain = resolution.chain ?? input.effectiveChain ?? input.baseChain;
+  const cooldownOrdering = input.runnerCooldowns
+    ? {
+        cooldowns: input.runnerCooldowns,
+        nowMs: input.cooldownNowMs?.() ?? Date.now(),
+        logger: input.log,
+        ...(input.authFingerprints ? { fingerprints: input.authFingerprints } : {}),
+      }
+    : undefined;
+  const activeChain =
+    chosenChain && cooldownOrdering ? filterCooledPreservingOrder(chosenChain, cooldownOrdering) : chosenChain;
+  const activeResolution = { ...resolution, chain: activeChain };
   logStickyWorkerSelection(
     input.log,
     { owner: input.owner, repo: input.repo, prNumber: input.prNumber, headSha: input.headSha, jobKey: input.jobKey },
     selection,
     activeChain,
-    resolution
+    activeResolution
   );
   const engine = withEngineChain(input.baseEngine, {
     chain: activeChain,
@@ -222,9 +242,13 @@ export async function buildActiveWorkerEngine(input: {
     remainingLeaseMs: input.remainingLeaseMs,
     extendLease: input.extendLease,
     logger: input.log,
+    ...(input.runnerCooldowns ? { runnerCooldowns: input.runnerCooldowns } : {}),
+    ...(input.runnerCooldownConfig ? { runnerCooldownConfig: input.runnerCooldownConfig } : {}),
+    ...(input.cooldownNowMs ? { cooldownNowMs: input.cooldownNowMs } : {}),
+    ...(input.authFingerprints ? { authFingerprints: input.authFingerprints } : {}),
   });
   const collector = new ProvenanceCollector(activeChain);
-  return { chain: activeChain, engine, collector, resolution };
+  return { chain: activeChain, engine, collector, resolution: activeResolution };
 }
 
 // Re-export for callers that already order chains themselves.
