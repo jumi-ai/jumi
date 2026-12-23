@@ -146,17 +146,101 @@ export function rehearsalRouteFields(
 }
 
 /**
- * Write supplied records exactly where a real eval run writes them:
- * `<out>/results.jsonl` (preserving any preexisting lines, as the
- * production writers do) plus the per-run `results-<id>.jsonl`, and
- * add their spend to the shared spend file when one is named.
+ * The one results writer shared by production eval runs and the
+ * rehearsal: `results-<id>.jsonl` for this run plus `results.jsonl`
+ * with any preexisting lines preserved ahead of the new ones.
+ */
+export async function writeEvalResultsFiles(
+  outDir: string,
+  preexisting: string[],
+  lines: string[],
+  runId: string
+): Promise<void> {
+  await mkdir(outDir, { recursive: true });
+  await writeFile(join(outDir, `results-${runId}.jsonl`), `${lines.join("\n")}\n`);
+  await writeFile(join(outDir, "results.jsonl"), `${[...preexisting, ...lines].join("\n")}\n`);
+}
+
+/** Supplied worker records in the real `WorkerEvalRecord` shape. */
+export function rehearsalWorkerRecords(
+  spec: EvalRehearsalSpec,
+  fixtures: ReadonlyArray<{ name: string; expected?: { closingKeyword?: string } | null }>,
+  routeFields: ReturnType<typeof rehearsalRouteFields>,
+  trials: number
+): Array<Record<string, unknown>> {
+  const records: Array<Record<string, unknown>> = [];
+  for (const fixture of fixtures) {
+    for (let trial = 1; trial <= trials; trial++) {
+      const verdict = rehearsalVerdict(spec, `worker/${fixture.name}/single`, trial);
+      records.push({
+        fixture: fixture.name,
+        harness: "pi",
+        trial,
+        verdict,
+        failedAssertions: verdict === "pass" ? [] : ["rehearsal-case-failed"],
+        jobStatus: "pr",
+        closingKeyword: verdict === "pass" ? (fixture.expected?.closingKeyword ?? "fixes") : "none",
+        remaining: [],
+        prBody: "",
+        hiddenCheck: verdict === "pass" ? "pass" : "fail",
+        noSentinels: true,
+        pushedSha: null,
+        baseSha: "unknown",
+        ...routeFields,
+      });
+    }
+  }
+  return records;
+}
+
+/** Supplied review records in the real `ReviewEvalRecord` shape. */
+export function rehearsalReviewRecords(
+  spec: EvalRehearsalSpec,
+  fixtures: ReadonlyArray<{ name: string }>,
+  halves: ReadonlyArray<"defective" | "repaired">,
+  routeFields: ReturnType<typeof rehearsalRouteFields>,
+  trials: number,
+  contract: string
+): Array<Record<string, unknown>> {
+  const records: Array<Record<string, unknown>> = [];
+  for (const fixture of fixtures) {
+    for (const half of halves) {
+      for (let trial = 1; trial <= trials; trial++) {
+        const verdict = rehearsalVerdict(spec, `review/${fixture.name}/${half}`, trial);
+        records.push({
+          fixture: fixture.name,
+          harness: "pi",
+          half,
+          trial,
+          verdict,
+          failedAssertions: verdict === "pass" ? [] : ["rehearsal-case-failed"],
+          reviewState: half === "defective" ? "failure" : "success",
+          findingsCount: half === "defective" ? 1 : 0,
+          blockingCount: half === "defective" ? 1 : 0,
+          rawMarkdown: "",
+          contract,
+          treeClean: true,
+          maintainerHolds: true,
+          baseSha: "unknown",
+          headSha: "unknown",
+          ...routeFields,
+        });
+      }
+    }
+  }
+  return records;
+}
+
+/**
+ * Write supplied records exactly where a real eval run writes them
+ * (via `writeEvalResultsFiles`, preserving any preexisting lines),
+ * and add their spend to the shared spend file when one is named.
  */
 export async function writeEvalRehearsalResults(opts: {
   outDir: string;
   records: Array<Record<string, unknown>>;
   spendFile?: string;
 }): Promise<void> {
-  await mkdir(opts.outDir, { recursive: true });
   const lines = opts.records.map((record) => JSON.stringify(record));
   const runId = `${Date.now().toString(36)}-${process.pid.toString(36)}-${Math.floor(Math.random() * 2 ** 32).toString(36)}`;
   let preexisting: string[] = [];
@@ -167,8 +251,7 @@ export async function writeEvalRehearsalResults(opts: {
     const code = (err as { code?: unknown } | null)?.code;
     if (code !== "ENOENT") throw err;
   }
-  await writeFile(join(opts.outDir, `results-${runId}.jsonl`), `${lines.join("\n")}\n`);
-  await writeFile(join(opts.outDir, "results.jsonl"), `${[...preexisting, ...lines].join("\n")}\n`);
+  await writeEvalResultsFiles(opts.outDir, preexisting, lines, runId);
   if (opts.spendFile) {
     const spendSoFar = await readEvalSpendFile(opts.spendFile);
     const recordSpend = opts.records.reduce(

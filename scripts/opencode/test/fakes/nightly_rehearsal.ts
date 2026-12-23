@@ -17,11 +17,11 @@
  * synthetic repository built fresh per night.
  */
 
-import { spawnSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { CANDIDATE_STATUS_CONTEXTS } from "../../src/nightly_release.ts";
+import { git } from "../harness/git.ts";
 import {
   createFakeReleaseRemote,
   digestOfBody,
@@ -373,32 +373,24 @@ function substituteExpressions(text: string, ctx: ExprContext): string {
 const repoRootDir = join(import.meta.dir, "..", "..", "..", "..");
 const scriptsOpencodeDir = join(repoRootDir, "scripts", "opencode");
 
-function gitSync(args: string[], cwd: string): string {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8" });
-  if (result.status !== 0)
-    throw new Error(`git ${args.join(" ")} failed: ${(result.stderr || result.stdout || "").trim()}`);
-  return result.stdout.trim();
-}
-
 async function createSyntheticRepo(baseDir: string): Promise<{ root: string; headSha: string }> {
   const root = join(baseDir, "repo");
   await mkdir(root, { recursive: true });
-  gitSync(["init", "-b", "main"], root);
-  gitSync(["config", "user.email", "jumi@example.com"], root);
-  gitSync(["config", "user.name", "jumi"], root);
-  gitSync(["config", "commit.gpgsign", "false"], root);
+  // The deterministic `git` helper supplies identity and isolated global
+  // config, so host git config (signing, hooks) cannot leak into the fixture.
+  git(root, ["init", "-b", "main"]);
   await mkdir(join(root, "deploy"), { recursive: true });
   await writeFile(
     join(root, "deploy", "contract.md"),
     "# Deploy contract\n\n### reviewer\n- none\n\n### worker\n- none\n"
   );
-  gitSync(["add", "deploy/contract.md"], root);
-  gitSync(["commit", "-m", "baseline"], root);
-  gitSync(["tag", "-a", "v1.0.0", "-m", "v1.0.0"], root);
+  git(root, ["add", "deploy/contract.md"]);
+  git(root, ["commit", "-m", "baseline"]);
+  git(root, ["tag", "-a", "v1.0.0", "-m", "v1.0.0"]);
   await writeFile(join(root, "fix.txt"), "fix\n");
-  gitSync(["add", "fix.txt"], root);
-  gitSync(["commit", "-m", "code fix"], root);
-  const headSha = gitSync(["rev-parse", "HEAD"], root);
+  git(root, ["add", "fix.txt"]);
+  git(root, ["commit", "-m", "code fix"]);
+  const headSha = git(root, ["rev-parse", "HEAD"]);
   // Link the real CLI tree after the commits so HEAD stays the target:
   // `bun src/...` in scripts/opencode runs the checkout's real code
   // while every git query resolves inside this synthetic repository.
@@ -491,22 +483,39 @@ for (const m of parsedMounts) {
 containerEnv.JUMI_EVAL_REHEARSAL_SPEC = join(parsedMounts[0].host, ".jumi-eval-rehearsal.json");
 try {
   appendFileSync(config.logFile, JSON.stringify({ image, envNames, containerEnvNames: Object.keys(containerEnv), mounts: parsedMounts.map((m) => m.target) }) + "\n");
-} catch {}
+} catch (err) {
+  fail("cannot write docker call log " + config.logFile + ": " + (err instanceof Error ? err.message : String(err)));
+}
 const translated = command.map(translate);
 const proc = Bun.spawn(translated, { env: containerEnv, stdout: "inherit", stderr: "inherit", stdin: "inherit" });
 process.exit(await proc.exited);
 `;
 
 async function readDockerCalls(logFile: string): Promise<NightlyRehearsalResult["dockerCalls"]> {
+  let text: string;
   try {
-    const text = await readFile(logFile, "utf8");
-    return text
-      .split("\n")
-      .filter((line) => line.trim())
-      .map((line) => JSON.parse(line) as NightlyRehearsalResult["dockerCalls"][number]);
-  } catch {
-    return [];
+    text = await readFile(logFile, "utf8");
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code;
+    if (code === "ENOENT") return [];
+    throw new Error(
+      `nightly rehearsal: docker call log ${logFile} is unreadable: ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err }
+    );
   }
+  return text
+    .split("\n")
+    .filter((line) => line.trim())
+    .map((line) => {
+      try {
+        return JSON.parse(line) as NightlyRehearsalResult["dockerCalls"][number];
+      } catch (err) {
+        throw new Error(
+          `nightly rehearsal: docker call log ${logFile} has a malformed line: ${err instanceof Error ? err.message : String(err)}`,
+          { cause: err }
+        );
+      }
+    });
 }
 
 function parseOutputFile(text: string): Map<string, string> {
@@ -582,7 +591,11 @@ export async function runNightlyRehearsal(input: NightlyRehearsalInput): Promise
     },
   ]);
 
-  const server = Bun.serve({ port: 0, fetch: (req: Request) => handleFakeReleaseRequest(remote, req) });
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: (req: Request) => handleFakeReleaseRequest(remote, req),
+  });
   const fakeBase = `http://127.0.0.1:${server.port}`;
 
   const stubBinDir = join(baseDir, "stub-bin");

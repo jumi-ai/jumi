@@ -119,7 +119,7 @@ function compareVersions(a: string, b: string): number {
 
 let tagObjectSeq = 0;
 
-/** Handle one HTTP request against the fake. Mount with `Bun.serve({ fetch })`. */
+/** Handle one HTTP request against the fake. Mount loopback-only with `Bun.serve({ hostname: "127.0.0.1", port: 0, fetch })`. */
 export async function handleFakeReleaseRequest(remote: FakeReleaseRemote, req: Request): Promise<Response> {
   const url = new URL(req.url);
   const path = url.pathname;

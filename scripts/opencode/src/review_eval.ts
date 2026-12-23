@@ -35,7 +35,7 @@
  * quota, timeouts, and harness crashes record `inconclusive`, never `fail`.
  */
 
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isEngineTempPath, porcelainPaths } from "./claimed_worktree.ts";
 import { type Engine, EngineFailedError, throwIfEngineFailed } from "./engine.ts";
@@ -77,9 +77,10 @@ import {
 } from "./eval_pi_parity.ts";
 import {
   evalRehearsalSpecFromEnv,
+  rehearsalReviewRecords,
   rehearsalRouteFields,
-  rehearsalVerdict,
   writeEvalRehearsalResults,
+  writeEvalResultsFiles,
 } from "./eval_rehearsal.ts";
 import { buildPiAttemptStamp, normalizePiAttemptUsage } from "./pi_attempt.ts";
 import { runPiHop } from "./pi_hop.ts";
@@ -1444,17 +1445,6 @@ export interface RunReviewEvalOptions {
   spendFile?: string;
 }
 
-async function writeReviewEvalRecords(
-  outDir: string,
-  preexisting: string[],
-  lines: string[],
-  runId: string
-): Promise<void> {
-  await mkdir(outDir, { recursive: true });
-  await writeFile(join(outDir, `results-${runId}.jsonl`), `${lines.join("\n")}\n`);
-  await writeFile(join(outDir, "results.jsonl"), `${[...preexisting, ...lines].join("\n")}\n`);
-}
-
 export async function runReviewEval(opts: RunReviewEvalOptions): Promise<ReviewEvalRecord[]> {
   await ensureEvalRoots([opts.outDir, opts.workdirRoot, opts.homeRoot]);
   const log = opts.logger ?? (() => undefined);
@@ -1497,7 +1487,7 @@ export async function runReviewEval(opts: RunReviewEvalOptions): Promise<ReviewE
   const lines: string[] = [];
   const runId = `${Date.now().toString(36)}-${process.pid.toString(36)}-${Math.floor(Math.random() * 2 ** 32).toString(36)}`;
   const flush = async () => {
-    await writeReviewEvalRecords(opts.outDir, preexisting, lines, runId);
+    await writeEvalResultsFiles(opts.outDir, preexisting, lines, runId);
   };
   const budgetSkippedRecord = (
     fixture: LoadedReviewEvalFixture,
@@ -1782,35 +1772,17 @@ async function main(): Promise<void> {
     const deployment = loadEvalPiDeployment();
     const resolved = args.piRoute ? resolveEvalPiRouteNamed(args.piRoute, deployment) : resolveEvalPiRoute(deployment);
     const routeFields = rehearsalRouteFields(resolved, piTimeoutMs);
-    const records: ReviewEvalRecord[] = [];
-    for (const fixture of fixtures) {
-      for (const half of halves) {
-        for (let trial = 1; trial <= args.trials; trial++) {
-          const verdict = rehearsalVerdict(rehearsalSpec, `review/${fixture.name}/${half}`, trial);
-          records.push({
-            fixture: fixture.name,
-            harness: "pi",
-            half,
-            trial,
-            verdict,
-            failedAssertions: verdict === "pass" ? [] : ["rehearsal-case-failed"],
-            reviewState: half === "defective" ? "failure" : "success",
-            findingsCount: half === "defective" ? 1 : 0,
-            blockingCount: half === "defective" ? 1 : 0,
-            rawMarkdown: "",
-            contract: REVIEW_EVAL_CONTRACT,
-            treeClean: true,
-            maintainerHolds: true,
-            baseSha: "unknown",
-            headSha: "unknown",
-            ...routeFields,
-          });
-        }
-      }
-    }
+    const records = rehearsalReviewRecords(
+      rehearsalSpec,
+      fixtures,
+      halves,
+      routeFields,
+      args.trials,
+      REVIEW_EVAL_CONTRACT
+    );
     await writeEvalRehearsalResults({
       outDir: args.out,
-      records: records as unknown as Array<Record<string, unknown>>,
+      records,
       ...(args.spendFile ? { spendFile: args.spendFile } : {}),
     });
     console.log(`[review-eval] rehearsal: wrote ${records.length} supplied records -> ${args.out}/results.jsonl`);

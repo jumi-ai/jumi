@@ -62,8 +62,9 @@ import {
 import {
   evalRehearsalSpecFromEnv,
   rehearsalRouteFields,
-  rehearsalVerdict,
+  rehearsalWorkerRecords,
   writeEvalRehearsalResults,
+  writeEvalResultsFiles,
 } from "./eval_rehearsal.ts";
 import { makeIssueApi } from "./forge_fake.ts";
 import { closesIssuePattern, refsIssuePattern, visibleClosingText } from "./gitea_issues.ts";
@@ -1479,17 +1480,6 @@ export interface RunWorkerEvalOptions {
   spendFile?: string;
 }
 
-async function writeWorkerEvalRecords(
-  outDir: string,
-  preexisting: string[],
-  lines: string[],
-  runId: string
-): Promise<void> {
-  await mkdir(outDir, { recursive: true });
-  await writeFile(join(outDir, `results-${runId}.jsonl`), `${lines.join("\n")}\n`);
-  await writeFile(join(outDir, "results.jsonl"), `${[...preexisting, ...lines].join("\n")}\n`);
-}
-
 export async function runWorkerEval(opts: RunWorkerEvalOptions): Promise<WorkerEvalRecord[]> {
   await ensureEvalRoots([opts.outDir, opts.workdirRoot, opts.homeRoot, opts.tmpRoot]);
   const log = opts.logger ?? (() => undefined);
@@ -1535,7 +1525,7 @@ export async function runWorkerEval(opts: RunWorkerEvalOptions): Promise<WorkerE
     preexisting = [];
   }
   const flush = async () => {
-    await writeWorkerEvalRecords(opts.outDir, preexisting, lines, runId);
+    await writeEvalResultsFiles(opts.outDir, preexisting, lines, runId);
   };
   const budgetSkippedRecord = (
     fixture: LoadedWorkerEvalFixture,
@@ -1783,31 +1773,10 @@ async function main(): Promise<void> {
     const deployment = loadEvalPiDeployment();
     const resolved = args.piRoute ? resolveEvalPiRouteNamed(args.piRoute, deployment) : resolveEvalPiRoute(deployment);
     const routeFields = rehearsalRouteFields(resolved, piTimeoutMs);
-    const records: WorkerEvalRecord[] = [];
-    for (const fixture of fixtures) {
-      for (let trial = 1; trial <= args.trials; trial++) {
-        const verdict = rehearsalVerdict(rehearsalSpec, `worker/${fixture.name}/single`, trial);
-        records.push({
-          fixture: fixture.name,
-          harness: "pi",
-          trial,
-          verdict,
-          failedAssertions: verdict === "pass" ? [] : ["rehearsal-case-failed"],
-          jobStatus: "pr",
-          closingKeyword: verdict === "pass" ? (fixture.expected?.closingKeyword ?? "fixes") : "none",
-          remaining: [],
-          prBody: "",
-          hiddenCheck: verdict === "pass" ? "pass" : "fail",
-          noSentinels: true,
-          pushedSha: null,
-          baseSha: "unknown",
-          ...routeFields,
-        });
-      }
-    }
+    const records = rehearsalWorkerRecords(rehearsalSpec, fixtures, routeFields, args.trials);
     await writeEvalRehearsalResults({
       outDir: args.out,
-      records: records as unknown as Array<Record<string, unknown>>,
+      records,
       ...(args.spendFile ? { spendFile: args.spendFile } : {}),
     });
     console.log(`[worker-eval] rehearsal: wrote ${records.length} supplied records -> ${args.out}/results.jsonl`);
