@@ -1078,7 +1078,12 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
     }
     const branch = `jumi/issue-${opts.fixture.issueNumber}-eval-t${opts.trial}`;
     try {
-      await gradeGit(["checkout", "-B", branch], clonePath);
+      // Start from the fixture's explicit remote ref (as production Pi and
+      // the legacy eval do), never from whatever clone checked out: when
+      // git's initial branch differs from the fixture branch, the bare
+      // remote's HEAD is unborn and a plain `checkout -B` would inherit
+      // that empty state instead of the fixture baseline.
+      await gradeGit(["checkout", "-B", branch, `origin/${opts.fixture.defaultBranch}`], clonePath);
     } catch (err) {
       return inconclusive(
         `eval git infrastructure: checkout failed: ${errorMessage(err)}`.slice(0, 500),
