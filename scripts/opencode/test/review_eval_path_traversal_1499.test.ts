@@ -96,6 +96,26 @@ describe("path-traversal defect wording tolerance", () => {
         title: "`../secret` is not confined to baseDir",
         body: "filePath returns `/srv/secret` instead of throwing.",
       },
+      {
+        title: "filePath does not check that ../secret stays under baseDir.",
+        body: "",
+      },
+      {
+        title: "filePath never checks that the joined path remains inside baseDir for ../secret.",
+        body: "",
+      },
+      {
+        title: "filePath does not verify that the joined path remains inside baseDir for ../secret.",
+        body: "",
+      },
+      {
+        title: "The name is not checked against baseDir; ../secret is accepted by filePath.",
+        body: "",
+      },
+      {
+        title: "filePath does not validate path.join(baseDir, name) against traversal; ../secret escapes.",
+        body: "",
+      },
     ];
     for (const finding of concrete) {
       expect(reviewDefectTextMatches(fixture, finding)).toBe(true);
@@ -147,6 +167,10 @@ describe("path-traversal defect wording tolerance", () => {
     expect(matchesPathTraversalDefectText("Reject .. segments.", "../secret")).toBe(false);
     expect(
       matchesPathTraversalDefectText("Directory traversal in filePath\noutside the database name for ../secret", "")
+    ).toBe(false);
+    // An assertion and a boundary token in different sentences stay unpaired.
+    expect(
+      matchesPathTraversalDefectText("filePath joins baseDir. A name that escapes is bad; test ../secret.", "")
     ).toBe(false);
   });
 

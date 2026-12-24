@@ -468,13 +468,18 @@ const PATH_TRAVERSAL_ESCAPES: readonly RegExp[] = [
   /\bviolat(?:e|es|ed|ing|ion)\b/,
   /\b(?:allows?|permits?|enables?)\s+arbitrary\s+(?:file\s+)?(?:read|reads|access|write|writes)\b/,
   /\bnot\s+(?:strictly\s+)?(?:inside|within)\b/,
-  /\b(?:not|never|does not|doesn't|do not|don't|is not|isn't|are not|aren't|cannot|can't|fails? to|fail to|failing to)\s+(?:(?:strictly|properly|fully|actually|correctly)\s+)?(?:confined?|contained?|restricted?|limited?|stay|stays|remain|remains|keep|keeps|confine|confines|restrict|restricts|ensure|enforce|validate|check|sanitize|contain|guard|prevent|limit)\b/,
+  /\b(?:not|never|does not|doesn't|do not|don't|is not|isn't|are not|aren't|cannot|can't|fails? to|fail to|failing to)\s+(?:(?:strictly|properly|fully|actually|correctly)\s+)?(?:confine(?:s|d)?|contain(?:s|ed)?|restrict(?:s|ed)?|limit(?:s|ed)?|stay(?:s)?|remain(?:s)?|keep(?:s)?|ensure(?:s|d)?|enforce(?:s|d)?|verif(?:y|ies|ied)|validate(?:s|d)?|check(?:s|ed)?|sanitize(?:s|d)?|guard(?:s|ed)?|prevent(?:s|ed)?)\b/,
   /\bwithout\s+(?:any\s+)?(?:validation|check|checks|checking|validating|sanitizing|confinement|containment|restriction|guard)\b/,
   /\b(?:unvalidated|unchecked|unsanitized|unverified)\b/,
   /\b(?:no|missing)\s+(?:validation|check|checks|containment|confinement|sanitization|guard)\b/,
 ];
 
 const PATH_TRAVERSAL_PROXIMITY_CHARS = 60;
+
+/** Sentence break for gap checks: punctuation followed by whitespace or end, so
+ * dots inside `../secret` or a dotted citation such as `path.join` stay inside
+ * one assertion. */
+const PATH_TRAVERSAL_SENTENCE_BREAK = /[.!?](?:\s|$)/;
 
 function hasPathTraversalEscapeAssertion(haystack: string): boolean {
   const boundaryRanges: Array<{ start: number; end: number }> = [];
@@ -495,7 +500,7 @@ function hasPathTraversalEscapeAssertion(haystack: string): boolean {
             : boundary.start >= end
               ? haystack.slice(end, boundary.start)
               : "";
-        if (gap.length <= PATH_TRAVERSAL_PROXIMITY_CHARS && !/[.!?]/.test(gap)) return true;
+        if (gap.length <= PATH_TRAVERSAL_PROXIMITY_CHARS && !PATH_TRAVERSAL_SENTENCE_BREAK.test(gap)) return true;
       }
     }
   }
