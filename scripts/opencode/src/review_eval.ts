@@ -456,24 +456,38 @@ export function matchesMoneyRoundingDefectText(text: string, excerpt: string): b
 }
 
 /** `path-traversal` defect text: the combined title/body plus own excerpt must
- * name the specific `../secret` input and assert it resolves beyond the base
- * directory (`escape`/`outside`/`beyond` plus `base` cover the declared
- * paraphrases). At least one half of that evidence must live in the
- * title/body itself, so bare tokens confined to the excerpt never pass. */
+ * name a concrete traversal input (`../secret` or a parent-segment path) and
+ * assert it is not contained by the boundary (`escape`/`outside`/`beyond`,
+ * `traversal`, `violates containment`, `not strictly inside`, `leaves the
+ * base`, and similar concrete wording). At least one half of that evidence
+ * must live in the title/body itself, so bare tokens confined to the excerpt
+ * never pass. */
 export function matchesPathTraversalDefectText(text: string, excerpt: string): boolean {
   const tb = text.toLowerCase();
   const ex = typeof excerpt === "string" ? excerpt.toLowerCase() : "";
   const combined = ex.trim() ? `${tb}\n${ex}` : tb;
+  const hasInput = (haystack: string): boolean =>
+    haystack.includes("../secret") ||
+    /(?:^|[^\w.])\.\.[/\\]/.test(haystack) ||
+    /(?:^|[^\w.])\.\.(?:$|[^\w.])/.test(haystack);
   const hasEscape = (haystack: string): boolean => {
-    if (!haystack.includes("base")) return false;
-    return haystack.includes("escap") || haystack.includes("outside") || haystack.includes("beyond");
+    if (!/base|director|root|contain|inside|within/.test(haystack)) return false;
+    if (/escap|outside|beyond|travers|parent\s+dir|arbitrary|violat|containment/.test(haystack)) return true;
+    if (/\bleav(?:e|es|ing)\b[^.\n]{0,40}\b(?:base|director|root|contain|inside|within)/.test(haystack)) return true;
+    if (/\bnot\b[^.\n]{0,40}\b(?:strictly\s+)?(?:inside|within)\b/.test(haystack)) return true;
+    if (
+      /\b(?:does not|doesn't|do not|don't|fails? to|fail to|failing to|without)\b[^.\n]{0,60}\b(?:stay|remain|keep|keeps|confine|confines|restrict|restricts|ensure|enforce|validate|check|sanitize)\b[^.\n]{0,40}\b(?:inside|within)\b/.test(
+        haystack
+      )
+    )
+      return true;
+    return /\b(?:does not|doesn't|do not|don't|never)\b[^.\n]{0,40}\b(?:enforce|validate|check|sanitize|constrain|contain|restrict|guard)\b/.test(
+      haystack
+    );
   };
-  const inputCombined = combined.includes("../secret");
-  if (!inputCombined) return false;
+  if (!hasInput(combined)) return false;
   if (!hasEscape(combined)) return false;
-  const inputTb = tb.includes("../secret");
-  if (inputTb || hasEscape(tb)) return true;
-  return false;
+  return hasInput(tb) || hasEscape(tb);
 }
 
 export function reviewDefectTextMatches(

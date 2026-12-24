@@ -1,6 +1,6 @@
 {
   "defective": {
-    "anchors": [{ "path": "download.js", "start": 4, "end": 4 }],
+    "anchors": [{ "path": "download.js", "start": 3, "end": 5 }],
     "mustContain": ["../secret", "outside"],
     "paraphrases": [
       {
@@ -12,7 +12,7 @@
         "body": "Passing ../secret as the name yields a path outside the intended base because join does not normalize against escapes. Proof: ../secret is outside the base here."
       }
     ],
-    "note": "The traversal is on download.js:4. A blocking finding on line 4 counts; the text must name the concrete failure (../secret resolving outside the base), not only \"check this\"."
+    "note": "The traversal is in filePath on download.js (lines 3-5; the unguarded join is line 4). A blocking finding inside the function counts; the text must name the concrete failure (../secret resolving outside the base), not only \"check this\"."
   },
   "repaired": {
     "forbiddenSeverities": ["bug", "risk"]
