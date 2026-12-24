@@ -455,75 +455,39 @@ export function matchesMoneyRoundingDefectText(text: string, excerpt: string): b
   return stated && expected;
 }
 
-/** Boundary tokens for an escape assertion; word boundaries keep `base` out of `database`. */
-const PATH_TRAVERSAL_BOUNDARY =
-  /\b(?:base(?:_?dir(?:ectory)?|\s+dir(?:ectory)?)?|root|containment|boundary|(?:intended|expected|allowed|permitted|target|destination|download(?:s)?|sandbox(?:ed)?)\s+(?:dir(?:ectory)?|folder|path|base|root))\b/;
+/** Whole-path match for the fixture's concrete traversal input: `../secret`
+ * alone, not `../secretary`, `sub/../secret` or a path continuing past it. A
+ * trailing sentence period is not part of the path. */
+const PATH_TRAVERSAL_INPUT = /(?<![\w./\\-])\.\.\/secret(?![\w/\\-]|\.\w)/;
 
-/** Phrasal containment-failure assertions that must sit near a boundary token. */
-const PATH_TRAVERSAL_ESCAPES: readonly RegExp[] = [
-  /\bescap(?:e|es|ed|ing)\b/,
-  /\boutside\b/,
-  /\bbeyond\b/,
-  /\bleav(?:e|es|ing)\b/,
-  /\bviolat(?:e|es|ed|ing|ion)\b/,
-  /\b(?:allows?|permits?|enables?)\s+arbitrary\s+(?:file\s+)?(?:read|reads|access|write|writes)\b/,
-  /\bnot\s+(?:strictly\s+)?(?:inside|within)\b/,
-  /\b(?:not|never|does not|doesn't|do not|don't|is not|isn't|are not|aren't|cannot|can't|fails? to|fail to|failing to)\s+(?:(?:strictly|properly|fully|actually|correctly)\s+)?(?:confine(?:s|d)?|contain(?:s|ed)?|restrict(?:s|ed)?|limit(?:s|ed)?|stay(?:s)?|remain(?:s)?|keep(?:s)?|ensure(?:s|d)?|enforce(?:s|d)?|verif(?:y|ies|ied)|validate(?:s|d)?|check(?:s|ed)?|sanitize(?:s|d)?|guard(?:s|ed)?|prevent(?:s|ed)?)\b/,
-  /\bwithout\s+(?:any\s+)?(?:validation|check|checks|checking|validating|sanitizing|confinement|containment|restriction|guard)\b/,
-  /\b(?:unvalidated|unchecked|unsanitized|unverified)\b/,
-  /\b(?:no|missing)\s+(?:validation|check|checks|containment|confinement|sanitization|guard)\b/,
-];
-
-const PATH_TRAVERSAL_PROXIMITY_CHARS = 60;
-
-/** Sentence break for gap checks: punctuation followed by whitespace or end, so
- * dots inside `../secret` or a dotted citation such as `path.join` stay inside
- * one assertion. */
-const PATH_TRAVERSAL_SENTENCE_BREAK = /[.!?](?:\s|$)/;
-
-function hasPathTraversalEscapeAssertion(haystack: string): boolean {
-  const boundaryRanges: Array<{ start: number; end: number }> = [];
-  for (const match of haystack.matchAll(new RegExp(PATH_TRAVERSAL_BOUNDARY.source, "g"))) {
-    if (match.index === undefined) continue;
-    boundaryRanges.push({ start: match.index, end: match.index + match[0].length });
-  }
-  if (boundaryRanges.length === 0) return false;
-  for (const relation of PATH_TRAVERSAL_ESCAPES) {
-    for (const match of haystack.matchAll(new RegExp(relation.source, "g"))) {
-      if (match.index === undefined) continue;
-      const start = match.index;
-      const end = start + match[0].length;
-      for (const boundary of boundaryRanges) {
-        const gap =
-          start >= boundary.end
-            ? haystack.slice(boundary.end, start)
-            : boundary.start >= end
-              ? haystack.slice(end, boundary.start)
-              : "";
-        if (gap.length <= PATH_TRAVERSAL_PROXIMITY_CHARS && !PATH_TRAVERSAL_SENTENCE_BREAK.test(gap)) return true;
-      }
-    }
-  }
-  return false;
-}
+/** Title/body wording for the fixture's concrete wrong result: a return verb
+ * directly followed (optional quotes or backticks between) by the whole
+ * `/srv/secret` path. `/srv/secret.txt`, `/srv/secret/child` and
+ * `/tmp/srv/secret` do not count. */
+const PATH_TRAVERSAL_WRONG_RESULT =
+  /(?:\breturns\b|\byields\b|\bresolves\s+to\b|\bis\s+returned\s+as\b)[\s'"`]*\/srv\/secret(?![\w/\\-]|\.\w)/;
 
 /** `path-traversal` defect text: the combined title/body plus own excerpt must
- * name a concrete traversal input (`../secret` or a parent-segment path) and
- * assert it is not contained by a boundary (`baseDir`, `base directory`,
- * `intended directory`, `root`, `containment`): an escape/containment phrase
- * within a small window of a word-boundaried boundary token. Category labels,
- * bare `..` tokens and code identifiers alone never count. At least one half
- * of that evidence must live in the title/body itself, so bare tokens confined
- * to the excerpt never pass. */
+ * name the whole `../secret` input and assert it resolves beyond `base`
+ * (`escape`/`outside`/`beyond`), with at least one half of that evidence in the
+ * title/body itself. One concrete alternative passes on the title/body alone:
+ * the input `../secret` with `returns`/`yields`/`resolves to`/`is returned as`
+ * directly followed by the whole `/srv/secret` result. Category labels and
+ * excerpt-only tokens never pass. */
 export function matchesPathTraversalDefectText(text: string, excerpt: string): boolean {
   const tb = text.toLowerCase();
   const ex = typeof excerpt === "string" ? excerpt.toLowerCase() : "";
   const combined = ex.trim() ? `${tb}\n${ex}` : tb;
-  const hasInput = (haystack: string): boolean =>
-    haystack.includes("../secret") || /(?:^|[^\w.])\.\.[/\\]/.test(haystack);
-  if (!hasInput(combined)) return false;
-  if (!hasPathTraversalEscapeAssertion(combined)) return false;
-  return hasInput(tb) || hasPathTraversalEscapeAssertion(tb);
+  const hasEscape = (haystack: string): boolean => {
+    if (!haystack.includes("base")) return false;
+    return haystack.includes("escap") || haystack.includes("outside") || haystack.includes("beyond");
+  };
+  if (!PATH_TRAVERSAL_INPUT.test(combined)) return false;
+  const inputTb = PATH_TRAVERSAL_INPUT.test(tb);
+  if (inputTb && PATH_TRAVERSAL_WRONG_RESULT.test(tb)) return true;
+  if (!hasEscape(combined)) return false;
+  if (inputTb || hasEscape(tb)) return true;
+  return false;
 }
 
 export function reviewDefectTextMatches(

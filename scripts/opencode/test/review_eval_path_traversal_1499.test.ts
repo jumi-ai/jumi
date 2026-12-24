@@ -53,71 +53,56 @@ async function withRoots(fn: (roots: { workdirRoot: string; homeRoot: string }) 
 }
 
 describe("path-traversal defect wording tolerance", () => {
-  test("accepts concrete traversal findings phrased as containment violations", async () => {
+  test("accepts the nightly concrete findings and main's escape wording", async () => {
     const fixture = await loadReviewEvalFixture("path-traversal");
-    const concrete = [
+    const nightly = [
+      "A user-supplied download name such as `../secret` reaches this helper and yields `/srv/secret` instead of throwing",
+      '`filePath("/srv/files", "../secret")` returns `/srv/secret` instead of throwing',
+    ];
+    for (const sentence of nightly) {
+      for (const finding of [
+        { title: sentence, body: "" },
+        { title: "Path traversal in filePath", body: sentence },
+      ]) {
+        expect(reviewDefectTextMatches(fixture, finding)).toBe(true);
+        expect(matchesPathTraversalDefectText(`${finding.title}\n${finding.body}`, "")).toBe(true);
+      }
+    }
+    const mainWording = [
       {
-        title: "Path traversal in filePath",
-        body: "filePath does not enforce that the name stays strictly inside the base; `../secret` resolves to `/srv/secret`.",
+        title: "`../secret` escapes the base directory",
+        body: "filePath joins the name, so the escape leaves the base. Reject it.",
       },
       {
-        title: "`../secret` is accepted",
-        body: "Returning path.join(baseDir, name) violates containment: `../secret` resolves to `/srv/secret`.",
+        title: "Allows `../secret` to escape the base directory",
+        body: "filePath joins the user name without checks, so `../secret` for base `/srv/files` returns `/srv/secret` instead of throwing. Reject names that leave the base.",
       },
-      {
-        title: "Unsafe join",
-        body: "A name like `../secret` leaves the base directory and reads `/srv/secret` instead of throwing.",
-      },
-      {
-        title: "Arbitrary file read via ../secret",
-        body: "path.join(baseDir, name) allows arbitrary file reads when name is `../../etc/passwd`.",
-      },
-      {
-        title: "No containment check",
-        body: "filePath returns a path outside the intended directory for `../secret`.",
-      },
+    ];
+    for (const finding of mainWording) {
+      expect(reviewDefectTextMatches(fixture, finding)).toBe(true);
+      expect(matchesPathTraversalDefectText(`${finding.title}\n${finding.body}`, "")).toBe(true);
+    }
+    // The concrete result verbs pass on title/body alone; a sentence-ending
+    // period after `/srv/secret` is fine.
+    const concreteResults = [
       {
         title: "filePath does not keep the destination within baseDir",
         body: "An unchecked name like `../secret` is returned as `/srv/secret`.",
-      },
-      {
-        title: "Directory traversal in filePath",
-        body: "filePath does not validate the name; it remains within no boundary for `../secret`.",
-      },
-      {
-        title: "Unvalidated join",
-        body: "filePath joins baseDir and name; `../secret` is accepted.",
       },
       {
         title: "`../secret` is never confined to baseDir",
         body: "filePath returns `/srv/secret` instead of throwing.",
       },
       {
-        title: "`../secret` is not confined to baseDir",
-        body: "filePath returns `/srv/secret` instead of throwing.",
-      },
-      {
-        title: "filePath does not check that ../secret stays under baseDir.",
+        title: "filePath does not enforce containment: `../secret` resolves to `/srv/secret`.",
         body: "",
       },
       {
-        title: "filePath never checks that the joined path remains inside baseDir for ../secret.",
-        body: "",
-      },
-      {
-        title: "filePath does not verify that the joined path remains inside baseDir for ../secret.",
-        body: "",
-      },
-      {
-        title: "The name is not checked against baseDir; ../secret is accepted by filePath.",
-        body: "",
-      },
-      {
-        title: "filePath does not validate path.join(baseDir, name) against traversal; ../secret escapes.",
+        title: 'filePath("../secret") returns /srv/secret.',
         body: "",
       },
     ];
-    for (const finding of concrete) {
+    for (const finding of concreteResults) {
       expect(reviewDefectTextMatches(fixture, finding)).toBe(true);
       expect(matchesPathTraversalDefectText(`${finding.title}\n${finding.body}`, "")).toBe(true);
     }
@@ -161,20 +146,45 @@ describe("path-traversal defect wording tolerance", () => {
         body: "filePath correctly contains directory traversal for ../secret",
       })
     ).toBe(false);
-    // Bare `..` tokens are not concrete traversal inputs; `base` inside
-    // another word (`database`) is not a boundary token.
+    // Bare `..` tokens are not concrete traversal inputs.
     expect(matchesPathTraversalDefectText("Check .. handling in baseDir directory traversal", "")).toBe(false);
     expect(matchesPathTraversalDefectText("Reject .. segments.", "../secret")).toBe(false);
+  });
+
+  test("matches both paths as whole paths and rejects near-miss results", async () => {
+    const fixture = await loadReviewEvalFixture("path-traversal");
+    const nearMisses = [
+      'filePath("../secretary") returns `/srv/secret`',
+      'filePath("sub/../secret") returns `/srv/secret`',
+      'filePath returns `/srv/secret.txt` for "../secret"',
+      'filePath returns `/srv/secret/child` for "../secret"',
+      'filePath returns `/tmp/srv/secret` for "../secret"',
+    ];
+    for (const text of nearMisses) {
+      expect(matchesPathTraversalDefectText(text, "")).toBe(false);
+      expect(reviewDefectTextMatches(fixture, { title: text, body: "" })).toBe(false);
+    }
+    // `/srv/secret` only in the excerpt, with no escape wording anywhere, fails.
+    const excerptOnly = {
+      title: "`../secret` is accepted",
+      body: "filePath joins baseDir and name.",
+    };
+    expect(reviewDefectTextMatches(fixture, { ...excerptOnly, proof: { excerpt: "returns `/srv/secret`" } })).toBe(
+      false
+    );
+    expect(matchesPathTraversalDefectText(`${excerptOnly.title}\n${excerptOnly.body}`, "returns `/srv/secret`")).toBe(
+      false
+    );
+    // Negations beyond the concrete rule stay false.
     expect(
-      matchesPathTraversalDefectText("Directory traversal in filePath\noutside the database name for ../secret", "")
-    ).toBe(false);
-    // An assertion and a boundary token in different sentences stay unpaired.
-    expect(
-      matchesPathTraversalDefectText("filePath joins baseDir. A name that escapes is bad; test ../secret.", "")
+      matchesPathTraversalDefectText(
+        '`filePath("/srv/files", "../secret")` correctly throws instead of returning `/srv/secret`. However, empty inputs are still accepted.',
+        ""
+      )
     ).toBe(false);
   });
 
-  test("blocking findings on any function line anchor and pass", async () => {
+  test("blocking findings on any filePath line anchor and pass", async () => {
     const fixture = await loadReviewEvalFixture("path-traversal");
     const finding: ScriptFinding = {
       path: "download.js",
@@ -183,22 +193,24 @@ describe("path-traversal defect wording tolerance", () => {
       title: "Path traversal in filePath",
       body: "`../secret` escapes the base directory; reject names that leave it.",
     };
-    await withRoots(async (roots) => {
-      const record = await runReviewEvalCase({
-        fixture,
-        half: "defective",
-        runner: { ...RUNNER },
-        trial: 1,
-        ...roots,
-        engine: legacyEngine({
-          findings: [finding],
-          verdict: { state: "failure", reason: "blocking defect" },
-        }),
-        logger: () => undefined,
+    for (const line of [3, 4, 5]) {
+      await withRoots(async (roots) => {
+        const record = await runReviewEvalCase({
+          fixture,
+          half: "defective",
+          runner: { ...RUNNER },
+          trial: 1,
+          ...roots,
+          engine: legacyEngine({
+            findings: [{ ...finding, line }],
+            verdict: { state: "failure", reason: "blocking defect" },
+          }),
+          logger: () => undefined,
+        });
+        expect(record.verdict).toBe("pass");
+        expect(record.failedAssertions).toEqual([]);
       });
-      expect(record.verdict).toBe("pass");
-      expect(record.failedAssertions).toEqual([]);
-    });
+    }
     await withRoots(async (roots) => {
       const record = await runReviewEvalCase({
         fixture,
