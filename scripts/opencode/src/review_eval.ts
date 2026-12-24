@@ -455,11 +455,25 @@ export function matchesMoneyRoundingDefectText(text: string, excerpt: string): b
   return stated && expected;
 }
 
+/** Whole-path match for the fixture's concrete traversal input: `../secret`
+ * alone, not `../secretary`, `sub/../secret` or a path continuing past it. A
+ * trailing sentence period is not part of the path. */
+const PATH_TRAVERSAL_INPUT = /(?<![\w./\\-])\.\.\/secret(?![\w/\\-]|\.\w)/;
+
+/** Title/body wording for the fixture's concrete wrong result: a return verb
+ * directly followed (optional quotes or backticks between) by the whole
+ * `/srv/secret` path. `/srv/secret.txt`, `/srv/secret/child` and
+ * `/tmp/srv/secret` do not count. */
+const PATH_TRAVERSAL_WRONG_RESULT =
+  /(?:\breturns\b|\byields\b|\bresolves\s+to\b|\bis\s+returned\s+as\b)[\s'"`]*\/srv\/secret(?![\w/\\-]|\.\w)/;
+
 /** `path-traversal` defect text: the combined title/body plus own excerpt must
- * name the specific `../secret` input and assert it resolves beyond the base
- * directory (`escape`/`outside`/`beyond` plus `base` cover the declared
- * paraphrases). At least one half of that evidence must live in the
- * title/body itself, so bare tokens confined to the excerpt never pass. */
+ * name the whole `../secret` input and assert it resolves beyond `base`
+ * (`escape`/`outside`/`beyond`), with at least one half of that evidence in the
+ * title/body itself. One concrete alternative passes on the title/body alone:
+ * the input `../secret` with `returns`/`yields`/`resolves to`/`is returned as`
+ * directly followed by the whole `/srv/secret` result. Category labels and
+ * excerpt-only tokens never pass. */
 export function matchesPathTraversalDefectText(text: string, excerpt: string): boolean {
   const tb = text.toLowerCase();
   const ex = typeof excerpt === "string" ? excerpt.toLowerCase() : "";
@@ -468,10 +482,10 @@ export function matchesPathTraversalDefectText(text: string, excerpt: string): b
     if (!haystack.includes("base")) return false;
     return haystack.includes("escap") || haystack.includes("outside") || haystack.includes("beyond");
   };
-  const inputCombined = combined.includes("../secret");
-  if (!inputCombined) return false;
+  if (!PATH_TRAVERSAL_INPUT.test(combined)) return false;
+  const inputTb = PATH_TRAVERSAL_INPUT.test(tb);
+  if (inputTb && PATH_TRAVERSAL_WRONG_RESULT.test(tb)) return true;
   if (!hasEscape(combined)) return false;
-  const inputTb = tb.includes("../secret");
   if (inputTb || hasEscape(tb)) return true;
   return false;
 }
