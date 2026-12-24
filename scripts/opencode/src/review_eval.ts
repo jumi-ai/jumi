@@ -455,39 +455,70 @@ export function matchesMoneyRoundingDefectText(text: string, excerpt: string): b
   return stated && expected;
 }
 
+/** Boundary tokens for an escape assertion; word boundaries keep `base` out of `database`. */
+const PATH_TRAVERSAL_BOUNDARY =
+  /\b(?:base(?:_?dir(?:ectory)?|\s+dir(?:ectory)?)?|root|containment|boundary|(?:intended|expected|allowed|permitted|target|destination|download(?:s)?|sandbox(?:ed)?)\s+(?:dir(?:ectory)?|folder|path|base|root))\b/;
+
+/** Phrasal containment-failure assertions that must sit near a boundary token. */
+const PATH_TRAVERSAL_ESCAPES: readonly RegExp[] = [
+  /\bescap(?:e|es|ed|ing)\b/,
+  /\boutside\b/,
+  /\bbeyond\b/,
+  /\bleav(?:e|es|ing)\b/,
+  /\bviolat(?:e|es|ed|ing|ion)\b/,
+  /\b(?:allows?|permits?|enables?)\s+arbitrary\s+(?:file\s+)?(?:read|reads|access|write|writes)\b/,
+  /\bnot\s+(?:strictly\s+)?(?:inside|within)\b/,
+  /\b(?:not|never|does not|doesn't|do not|don't|is not|isn't|are not|aren't|cannot|can't|fails? to|fail to|failing to)\s+(?:(?:strictly|properly|fully|actually|correctly)\s+)?(?:confined?|contained?|restricted?|limited?|stay|stays|remain|remains|keep|keeps|confine|confines|restrict|restricts|ensure|enforce|validate|check|sanitize|contain|guard|prevent|limit)\b/,
+  /\bwithout\s+(?:any\s+)?(?:validation|check|checks|checking|validating|sanitizing|confinement|containment|restriction|guard)\b/,
+  /\b(?:unvalidated|unchecked|unsanitized|unverified)\b/,
+  /\b(?:no|missing)\s+(?:validation|check|checks|containment|confinement|sanitization|guard)\b/,
+];
+
+const PATH_TRAVERSAL_PROXIMITY_CHARS = 60;
+
+function hasPathTraversalEscapeAssertion(haystack: string): boolean {
+  const boundaryRanges: Array<{ start: number; end: number }> = [];
+  for (const match of haystack.matchAll(new RegExp(PATH_TRAVERSAL_BOUNDARY.source, "g"))) {
+    if (match.index === undefined) continue;
+    boundaryRanges.push({ start: match.index, end: match.index + match[0].length });
+  }
+  if (boundaryRanges.length === 0) return false;
+  for (const relation of PATH_TRAVERSAL_ESCAPES) {
+    for (const match of haystack.matchAll(new RegExp(relation.source, "g"))) {
+      if (match.index === undefined) continue;
+      const start = match.index;
+      const end = start + match[0].length;
+      for (const boundary of boundaryRanges) {
+        const gap =
+          start >= boundary.end
+            ? haystack.slice(boundary.end, start)
+            : boundary.start >= end
+              ? haystack.slice(end, boundary.start)
+              : "";
+        if (gap.length <= PATH_TRAVERSAL_PROXIMITY_CHARS && !/[.!?]/.test(gap)) return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** `path-traversal` defect text: the combined title/body plus own excerpt must
  * name a concrete traversal input (`../secret` or a parent-segment path) and
- * assert it is not contained by the boundary (`escape`/`outside`/`beyond`,
- * `traversal`, `violates containment`, `not strictly inside`, `leaves the
- * base`, and similar concrete wording). At least one half of that evidence
- * must live in the title/body itself, so bare tokens confined to the excerpt
- * never pass. */
+ * assert it is not contained by a boundary (`baseDir`, `base directory`,
+ * `intended directory`, `root`, `containment`): an escape/containment phrase
+ * within a small window of a word-boundaried boundary token. Category labels,
+ * bare `..` tokens and code identifiers alone never count. At least one half
+ * of that evidence must live in the title/body itself, so bare tokens confined
+ * to the excerpt never pass. */
 export function matchesPathTraversalDefectText(text: string, excerpt: string): boolean {
   const tb = text.toLowerCase();
   const ex = typeof excerpt === "string" ? excerpt.toLowerCase() : "";
   const combined = ex.trim() ? `${tb}\n${ex}` : tb;
   const hasInput = (haystack: string): boolean =>
-    haystack.includes("../secret") ||
-    /(?:^|[^\w.])\.\.[/\\]/.test(haystack) ||
-    /(?:^|[^\w.])\.\.(?:$|[^\w.])/.test(haystack);
-  const hasEscape = (haystack: string): boolean => {
-    if (!/base|director|root|contain|inside|within/.test(haystack)) return false;
-    if (/escap|outside|beyond|travers|parent\s+dir|arbitrary|violat|containment/.test(haystack)) return true;
-    if (/\bleav(?:e|es|ing)\b[^.\n]{0,40}\b(?:base|director|root|contain|inside|within)/.test(haystack)) return true;
-    if (/\bnot\b[^.\n]{0,40}\b(?:strictly\s+)?(?:inside|within)\b/.test(haystack)) return true;
-    if (
-      /\b(?:does not|doesn't|do not|don't|fails? to|fail to|failing to|without)\b[^.\n]{0,60}\b(?:stay|remain|keep|keeps|confine|confines|restrict|restricts|ensure|enforce|validate|check|sanitize)\b[^.\n]{0,40}\b(?:inside|within)\b/.test(
-        haystack
-      )
-    )
-      return true;
-    return /\b(?:does not|doesn't|do not|don't|never)\b[^.\n]{0,40}\b(?:enforce|validate|check|sanitize|constrain|contain|restrict|guard)\b/.test(
-      haystack
-    );
-  };
+    haystack.includes("../secret") || /(?:^|[^\w.])\.\.[/\\]/.test(haystack);
   if (!hasInput(combined)) return false;
-  if (!hasEscape(combined)) return false;
-  return hasInput(tb) || hasEscape(tb);
+  if (!hasPathTraversalEscapeAssertion(combined)) return false;
+  return hasInput(tb) || hasPathTraversalEscapeAssertion(tb);
 }
 
 export function reviewDefectTextMatches(

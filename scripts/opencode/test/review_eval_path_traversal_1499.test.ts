@@ -84,6 +84,18 @@ describe("path-traversal defect wording tolerance", () => {
         title: "Directory traversal in filePath",
         body: "filePath does not validate the name; it remains within no boundary for `../secret`.",
       },
+      {
+        title: "Unvalidated join",
+        body: "filePath joins baseDir and name; `../secret` is accepted.",
+      },
+      {
+        title: "`../secret` is never confined to baseDir",
+        body: "filePath returns `/srv/secret` instead of throwing.",
+      },
+      {
+        title: "`../secret` is not confined to baseDir",
+        body: "filePath returns `/srv/secret` instead of throwing.",
+      },
     ];
     for (const finding of concrete) {
       expect(reviewDefectTextMatches(fixture, finding)).toBe(true);
@@ -105,6 +117,37 @@ describe("path-traversal defect wording tolerance", () => {
     expect(reviewDefectTextMatches(fixture, { title: "`../secret` is invalid", body: "It should be rejected." })).toBe(
       false
     );
+    // Category label plus a code identifier, with the excerpt supplying the
+    // only concrete input, must not pass.
+    expect(
+      reviewDefectTextMatches(fixture, {
+        title: "Directory traversal in filePath",
+        body: "baseDir join",
+        proof: { excerpt: "../secret" },
+      })
+    ).toBe(false);
+    expect(matchesPathTraversalDefectText("Directory traversal in filePath\nbaseDir join", "../secret")).toBe(false);
+    // `Test ../secret handling` names the input but asserts no containment failure.
+    const vagueHandling = {
+      title: "Path traversal in filePath",
+      body: "filePath joins name with baseDir. Test ../secret handling.",
+    };
+    expect(reviewDefectTextMatches(fixture, vagueHandling)).toBe(false);
+    expect(matchesPathTraversalDefectText(`${vagueHandling.title}\n${vagueHandling.body}`, "")).toBe(false);
+    // Positive-containment polarity (`stays inside`) is not an escape assertion.
+    expect(
+      reviewDefectTextMatches(fixture, {
+        title: "../secret stays inside the base directory",
+        body: "filePath correctly contains directory traversal for ../secret",
+      })
+    ).toBe(false);
+    // Bare `..` tokens are not concrete traversal inputs; `base` inside
+    // another word (`database`) is not a boundary token.
+    expect(matchesPathTraversalDefectText("Check .. handling in baseDir directory traversal", "")).toBe(false);
+    expect(matchesPathTraversalDefectText("Reject .. segments.", "../secret")).toBe(false);
+    expect(
+      matchesPathTraversalDefectText("Directory traversal in filePath\noutside the database name for ../secret", "")
+    ).toBe(false);
   });
 
   test("blocking findings on any function line anchor and pass", async () => {
