@@ -13,10 +13,28 @@ import {
 
 const RUNNER = { name: "fake", type: "opencode", model: "fake/model" } as const;
 
-function scriptedWorkerEngine(opts: { copyReference?: string; markdown?: string; remaining?: string[] }): Engine {
+function scriptedWorkerEngine(opts: {
+  copyReference?: string;
+  markdown?: string;
+  remaining?: string[];
+  writeFiles?: Record<string, string>;
+  captureTask?: { text?: string };
+}): Engine {
   return async (runOpts) => {
+    if (opts.captureTask) {
+      try {
+        opts.captureTask.text = await readFile(join(runOpts.workdir, "JUMI_TASK.md"), "utf8");
+      } catch {
+        opts.captureTask.text = "";
+      }
+    }
     if (opts.copyReference) {
       await cp(opts.copyReference, runOpts.workdir, { recursive: true });
+    }
+    if (opts.writeFiles) {
+      for (const [path, contents] of Object.entries(opts.writeFiles)) {
+        await writeFile(join(runOpts.workdir, path), contents, "utf8");
+      }
     }
     if (opts.markdown !== undefined) {
       const url = runOpts.workerMcp?.url;
@@ -157,6 +175,73 @@ describe("worker eval new fixtures", () => {
       expect(record.closingKeyword).toBe("fixes");
       expect(record.remaining).toEqual([]);
       expect(record.hiddenCheck).toBe("pass");
+    });
+  });
+
+  test("greet-shout: loaded task states both --shout positions and keeps the other requirements", async () => {
+    const fixture = await loadWorkerEvalFixture("greet-shout");
+    const task = `${fixture.title}\n${fixture.body}`;
+    expect(task).toContain('`greet("Ada", { shout: true })` returns `"HELLO, ADA!"`');
+    expect(task).toContain('`greet("Ada")` still returns `"Hello, Ada!"`');
+    expect(task).toContain("`node cli.js Ada --shout` prints `HELLO, ADA!`");
+    expect(task).toContain("`node cli.js --shout Ada` prints `HELLO, ADA!`");
+    expect(task).toContain("`node cli.js Ada` prints `Hello, Ada!`");
+    expect(task).toContain("`node check.js` passes");
+  });
+
+  test("greet-shout: --shout-after-name-only solution passes the visible check but fails hidden on cli shout before", async () => {
+    const fixture = await loadWorkerEvalFixture("greet-shout");
+    // Otherwise correct: the reference library, but a CLI that only treats
+    // "--shout" as the flag when it follows the name.
+    const greetJs = await readFile(join(fixture.dir, "reference", "greet.js"), "utf8");
+    const cliJs = `import { greet } from "./greet.js";
+
+const name = process.argv[2] ?? "world";
+const shout = process.argv[3] === "--shout";
+console.log(greet(name, { shout }));
+`;
+    const solution = { "greet.js": greetJs, "cli.js": cliJs };
+
+    const dir = await mkdtemp(join(tmpdir(), "worker-eval-greet-visible-"));
+    try {
+      await cp(fixture.repoDir, dir, { recursive: true });
+      for (const [path, contents] of Object.entries(solution)) {
+        await writeFile(join(dir, path), contents, "utf8");
+      }
+      const proc = Bun.spawn(["node", "check.js"], { cwd: dir, stdout: "pipe", stderr: "pipe" });
+      const [out, err, code] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      expect(code).toBe(0);
+      expect(`${out}\n${err}`).toContain("check passed");
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+
+    const capture: { text?: string } = {};
+    await withWorkerRoots(async (roots) => {
+      const record = await runWorkerEvalCase({
+        fixture,
+        runner: { ...RUNNER },
+        trial: 1,
+        ...roots,
+        engine: scriptedWorkerEngine({
+          writeFiles: solution,
+          markdown: "Adds the shout option.\n\nFixes #12",
+          remaining: [],
+          captureTask: capture,
+        }),
+        logger: () => undefined,
+      });
+      // The task actually presented in the worktree states both flag orders.
+      expect(capture.text ?? "").toContain("`node cli.js Ada --shout` prints `HELLO, ADA!`");
+      expect(capture.text ?? "").toContain("`node cli.js --shout Ada` prints `HELLO, ADA!`");
+      expect(record.verdict).toBe("fail");
+      expect(record.hiddenCheck).toBe("fail");
+      expect(record.failedAssertions).toEqual(["hidden-check"]);
+      expect(record.hiddenCheckOutput ?? "").toContain("cli shout before");
     });
   });
 
