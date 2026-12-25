@@ -17,7 +17,8 @@ import { opencodeGoProvider } from "@earendil-works/pi-ai/providers/opencode-go"
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createPiClaudeSessionDeps, isPiClaudeModel, PI_CLAUDE_PROVIDER } from "./pi_claude.ts";
 import { validatePiStartupEnv } from "./pi_env.ts";
-import { assertPiGoPaidEmberModelRegistration, piGoProviderWithPaidEmber } from "./pi_go_paid_ember_model.ts";
+import { piGoProviderWithWiredModels } from "./pi_go_model_catalog.ts";
+import { assertPiGoPaidEmberModelRegistration } from "./pi_go_paid_ember_model.ts";
 import { createPiGrokSessionDeps, PI_GROK_MODEL, PI_GROK_PROVIDER } from "./pi_grok.ts";
 import { PI_HOP_MAX_ROUTES } from "./pi_hop.ts";
 import {
@@ -162,8 +163,7 @@ export async function createPiGoSessionDeps(opts: {
   }
   const sessionId = opts.sessionId ?? createPiGoSessionId();
   const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false } as never);
-  const baseProvider =
-    modelId === PI_GO_PAID_EMBER_MODEL_ID ? piGoProviderWithPaidEmber(opencodeGoProvider()) : opencodeGoProvider();
+  const baseProvider = piGoProviderWithWiredModels(opencodeGoProvider());
   // Spark keeps the header/identity transport; candidates add the exact
   // model plus explicit `max` enforcement (same header/identity inside).
   const provider = isCandidate

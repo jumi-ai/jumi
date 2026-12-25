@@ -18,11 +18,7 @@ import {
   GO_WIRE_RESPONSES_PATH,
   GO_WIRE_RESPONSES_URL,
 } from "../src/pi_go_candidate_wire.ts";
-import {
-  assertPiGoPaidEmberModelRegistration,
-  piGoPaidEmberModelDefinition,
-  piGoProviderWithPaidEmber,
-} from "../src/pi_go_paid_ember_model.ts";
+import { assertPiGoPaidEmberModelRegistration, piGoPaidEmberModelDefinition } from "../src/pi_go_paid_ember_model.ts";
 import { REVIEW_EXPECTED_JUMI_TOOLS, WORKER_EXPECTED_JUMI_TOOLS } from "../src/pi_go_wire_probe.ts";
 import { runPiHop } from "../src/pi_hop.ts";
 import {
@@ -603,16 +599,6 @@ describe("paid Ember startup, selection and routing identity", () => {
     ] as Array<[string, Record<string, unknown>]>) {
       expect(() => assertPiGoPaidEmberModelRegistration(bad), label).toThrow(PiRouteDeniedError);
     }
-  });
-
-  test("paid Ember provider keeps the pinned Go catalog and adds the paid model", async () => {
-    const { opencodeGoProvider } = await import("@earendil-works/pi-ai/providers/opencode-go");
-    const base = opencodeGoProvider();
-    const withPaid = piGoProviderWithPaidEmber(base) as { getModels(): readonly { id: string }[] };
-    expect(base.getModels().some((m) => m.id === PAID_EMBER_MODEL)).toBe(false);
-    expect(withPaid.getModels().some((m) => m.id === PAID_EMBER_MODEL)).toBe(true);
-    expect(withPaid.getModels().some((m) => m.id === FLASH_MODEL)).toBe(true);
-    expect(withPaid.getModels().some((m) => m.id === SPARK_MODEL)).toBe(true);
   });
 });
 

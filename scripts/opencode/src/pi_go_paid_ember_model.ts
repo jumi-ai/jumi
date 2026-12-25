@@ -2,12 +2,12 @@
  * Paid Muse Ember 1.1 (`muse-ember-1.1`) registered under OpenCode Go
  * (jumi#1353).
  *
- * The pinned Pi SDK (`@earendil-works/pi-ai` 1.10.0) lists the paid ID only
- * under Meta (`dist/providers/data/meta.json`: `openai-responses`,
- * `baseUrl https://api.meta.ai/v1`, `reasoning: true`,
- * `thinkingLevelMap.max: "max"`, cost $0.07 input / $0.002 cache read /
- * $0.35 output per million tokens) and only the free Ember variant under
- * OpenCode Go (`dist/providers/data/opencode-go.json`). Go's gateway serves
+ * `@earendil-works/pi-ai` 1.11.0 lists the paid ID under OpenCode Go
+ * (`dist/providers/data/opencode-go.json`) as well as Meta; the pinned
+ * fallback below adapts it for Go when a catalog omits it (as 1.10.0 did:
+ * Meta's `openai-responses` entry with `baseUrl https://api.meta.ai/v1`,
+ * `reasoning: true`, `thinkingLevelMap.max: "max"`, cost $0.07 input /
+ * $0.002 cache read / $0.35 output per million tokens). Go's gateway serves
  * the paid ID through the same Responses base URL as its other
  * `openai-responses` models (`https://opencode.ai/inference/go/openai/v1`)
  * with the Go provider's `openai-nosession` affinity format, so Jumi's Go
@@ -43,9 +43,8 @@ export function piGoPaidEmberModelDefinition(): Record<string, unknown> {
       `${PAID_EMBER_INVALID}: missing from the pinned Meta catalog`
     );
   }
-  const goEmberCompat = (
-    OPENCODE_GO_MODELS as unknown as Record<string, { compat?: Record<string, unknown> } | undefined>
-  )[PI_GO_EMBER_MODEL_ID]?.compat;
+  const goModels = OPENCODE_GO_MODELS as unknown as Record<string, { compat?: Record<string, unknown> } | undefined>;
+  const goEmberCompat = goModels[PI_GO_PAID_EMBER_MODEL_ID]?.compat ?? goModels[PI_GO_EMBER_MODEL_ID]?.compat;
   return {
     ...meta,
     id: PI_GO_PAID_EMBER_MODEL_ID,
@@ -63,24 +62,6 @@ export function piGoPaidEmberModelDefinition(): Record<string, unknown> {
     },
     ...(goEmberCompat ? { compat: { ...goEmberCompat } } : {}),
   };
-}
-
-/**
- * Return the Go provider with the paid Ember model registered alongside the
- * pinned Go catalog. `getModel` resolves through `getModels`, and
- * `getAllModels` stays complete for typed lookups.
- */
-export function piGoProviderWithPaidEmber<
-  TProvider extends { getModels(): readonly unknown[]; getAllModels?(): readonly unknown[] },
->(provider: TProvider): TProvider {
-  const extra = piGoPaidEmberModelDefinition();
-  const getModels = provider.getModels.bind(provider);
-  const getAllModels = provider.getAllModels?.bind(provider);
-  return {
-    ...provider,
-    getModels: () => [...getModels(), extra],
-    ...(getAllModels ? { getAllModels: () => [...getAllModels(), extra] } : {}),
-  } as TProvider;
 }
 
 /** Fail closed when the registered paid Ember model is missing or drifted before any request. */
