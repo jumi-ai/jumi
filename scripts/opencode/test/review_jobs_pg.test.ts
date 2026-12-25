@@ -20,12 +20,14 @@ import {
   isReclaimOwner,
   isRouterWaitMarker,
   isUniqueViolation,
+  LIVE_WORKER_HOLDER_MAX_AGE_MS,
   MAX_ATTEMPTS_REASON,
   MarkCancelledRefusedError,
   MarkPublishedRefusedError,
   openPgReviewJobStoreForJob,
   PgReviewJobStore,
   QueueUnavailableError,
+  RECLAIM_LEASED_BY,
   renderQueueMetrics,
   WORKER_JOB_KINDS,
   WORKER_MAX_ATTEMPTS_REASON,
@@ -1718,6 +1720,237 @@ describePg("PgReviewJobStore against real postgres", () => {
       "# HELP jumi_review_ci_waiting_queued Reviews parked at a router wait (CI, merge conflict, strict refresh), not dispatchable"
     );
     expect(text).toContain("jumi_review_ci_waiting_queued 4");
+  });
+
+  // oldestQueuedAgeSeconds live-holder exclusion (#1512), Postgres twin of
+  // the in-memory suite in review_jobs.test.ts. Timestamps are stamped
+  // relative to a captured `nowMs` so ages are deterministic.
+  const PG_CONFLICT_AGE_MS = 1_800_000;
+
+  async function stampRow(id: number, createdAtMs: number, updatedAtMs: number, leasedUntilMs?: number) {
+    await sql.unsafe(
+      `UPDATE review_jobs SET created_at = $2::timestamptz, updated_at = $3::timestamptz,
+         leased_until = COALESCE($4::timestamptz, leased_until) WHERE id = $1`,
+      [
+        id,
+        new Date(createdAtMs).toISOString(),
+        new Date(updatedAtMs).toISOString(),
+        leasedUntilMs ? new Date(leasedUntilMs).toISOString() : null,
+      ]
+    );
+  }
+
+  async function singleRowId(where: string, params: unknown[] = []): Promise<number> {
+    const rows = asRows<{ id: unknown }>(await sql.unsafe(`SELECT id FROM review_jobs WHERE ${where}`, params));
+    expect(rows).toHaveLength(1);
+    return Number(rows[0]!.id);
+  }
+
+  async function heldConflictPg() {
+    const nowMs = Date.now();
+    await store.enqueueIssue(
+      makeIssueJob({ mode: "follow-up", prNumber: 7, headSha: "pg-holder-sha", delivery: "pg-holder-d" })
+    );
+    await store.enqueueIssue(
+      makeIssueJob({ mode: "conflict", prNumber: 7, headSha: "pg-conflict-sha", delivery: "pg-conflict-d" })
+    );
+    const holder = await store.lease("worker-1", 3_600_000, new Date(nowMs - 60_000), WORKER_JOB_KINDS);
+    expect(holder?.kind).toBe("follow-up");
+    const conflictId = await singleRowId(`state = 'queued'`);
+    await stampRow(conflictId, nowMs - PG_CONFLICT_AGE_MS, nowMs - PG_CONFLICT_AGE_MS);
+    await stampRow(holder!.id, nowMs - 3_600_000, nowMs - 60_000, nowMs + 3_540_000);
+    return { nowMs, holderId: holder!.id, conflictId };
+  }
+
+  test("oldestQueuedAgeSeconds: a queued conflict held by a live follow-up reports age 0 on postgres", async () => {
+    const { nowMs } = await heldConflictPg();
+    const ages = await store.oldestQueuedAgeSeconds(new Date(nowMs));
+    expect(ages.conflict).toBe(0);
+    const text = await renderQueueMetrics(store, new Date(nowMs));
+    expect(text).toContain('jumi_review_jobs_oldest_queued_age_seconds{kind="conflict"} 0');
+    expect(text).toContain(
+      "# HELP jumi_review_jobs_oldest_queued_age_seconds Age in seconds of the oldest queued job by kind; worker rows waiting for a live job on the same issue are excluded"
+    );
+  });
+
+  test("oldestQueuedAgeSeconds: a stale holder heartbeat does not hide the queued conflict on postgres, even with leased_until in the future", async () => {
+    const { nowMs, holderId } = await heldConflictPg();
+    await stampRow(holderId, nowMs - 3_600_000, nowMs - LIVE_WORKER_HOLDER_MAX_AGE_MS - 60_000, nowMs + 3_540_000);
+    const ages = await store.oldestQueuedAgeSeconds(new Date(nowMs));
+    expect(Math.round(ages.conflict)).toBe(1_800);
+  });
+
+  test("oldestQueuedAgeSeconds: a held conflict plus a newer unheld conflict on another issue reports the unheld row's age on postgres", async () => {
+    const { nowMs } = await heldConflictPg();
+    await store.enqueueIssue(
+      makeIssueJob({
+        issueNumber: 13,
+        htmlUrl: "https://gitea.kirmanak.stream/kirmanak/demo/issues/13",
+        mode: "conflict",
+        prNumber: 8,
+        headSha: "pg-other-sha",
+        delivery: "pg-other-d",
+      })
+    );
+    const otherId = await singleRowId(`kind = 'conflict' AND issue_number = 13`);
+    await stampRow(otherId, nowMs - 600_000, nowMs - 600_000);
+    const ages = await store.oldestQueuedAgeSeconds(new Date(nowMs));
+    expect(Math.round(ages.conflict)).toBe(600);
+  });
+
+  test("oldestQueuedAgeSeconds: a leased row for the same issue number in another repo does not hide the queued conflict on postgres", async () => {
+    const nowMs = Date.now();
+    await store.enqueueIssue(
+      makeIssueJob({ mode: "follow-up", prNumber: 7, headSha: "pg-holder-sha", delivery: "pg-holder-d" })
+    );
+    await store.enqueueIssue(
+      makeIssueJob({
+        repo: "other",
+        htmlUrl: "https://gitea.kirmanak.stream/kirmanak/other/issues/12",
+        mode: "conflict",
+        prNumber: 7,
+        headSha: "pg-conflict-sha",
+        delivery: "pg-conflict-d",
+      })
+    );
+    const holder = await store.lease("worker-1", 3_600_000, new Date(nowMs - 60_000), WORKER_JOB_KINDS);
+    expect(holder?.kind).toBe("follow-up");
+    const conflictId = await singleRowId(`kind = 'conflict'`);
+    await stampRow(conflictId, nowMs - PG_CONFLICT_AGE_MS, nowMs - PG_CONFLICT_AGE_MS);
+    await stampRow(holder!.id, nowMs - 3_600_000, nowMs - 60_000, nowMs + 3_540_000);
+    const ages = await store.oldestQueuedAgeSeconds(new Date(nowMs));
+    expect(Math.round(ages.conflict)).toBe(1_800);
+  });
+
+  test("oldestQueuedAgeSeconds: a leased review row does not hide a queued worker row and queued review ages are unchanged on postgres", async () => {
+    const nowMs = Date.now();
+    await store.enqueue(makeJob({ prNumber: 7, headSha: "pg-review-sha-1", delivery: "pg-review-d1" }));
+    await store.enqueue(makeJob({ prNumber: 8, headSha: "pg-review-sha-2", delivery: "pg-review-d2" }));
+    await store.enqueueIssue(
+      makeIssueJob({ mode: "conflict", prNumber: 7, headSha: "pg-conflict-sha", delivery: "pg-conflict-d" })
+    );
+    const leasedReview = await store.lease("engine-1", 3_600_000, new Date(nowMs - 60_000));
+    expect(leasedReview?.kind).toBe("review");
+    // Give the review holder the worker issue number so only its kind can
+    // keep it from hiding the queued conflict.
+    await sql.unsafe(`UPDATE review_jobs SET issue_number = 12, updated_at = $2::timestamptz WHERE id = $1`, [
+      leasedReview!.id,
+      new Date(nowMs - 60_000).toISOString(),
+    ]);
+    const queuedReviewId = await singleRowId(`kind = 'review' AND state = 'queued'`);
+    await stampRow(queuedReviewId, nowMs - 900_000, nowMs - 900_000);
+    const conflictId = await singleRowId(`kind = 'conflict' AND state = 'queued'`);
+    await stampRow(conflictId, nowMs - PG_CONFLICT_AGE_MS, nowMs - PG_CONFLICT_AGE_MS);
+    const ages = await store.oldestQueuedAgeSeconds(new Date(nowMs));
+    expect(Math.round(ages.conflict)).toBe(1_800);
+    expect(Math.round(ages.review)).toBe(900);
+  });
+
+  test("oldestQueuedAgeSeconds: reclaim-owner holders (exact and prefixed) do not hide the queued conflict on postgres", async () => {
+    const { nowMs, holderId } = await heldConflictPg();
+    for (const owner of [RECLAIM_LEASED_BY, "reclaim:pg-test-token"]) {
+      await sql.unsafe(`UPDATE review_jobs SET leased_by = $2, updated_at = $3::timestamptz WHERE id = $1`, [
+        holderId,
+        owner,
+        new Date(nowMs - 60_000).toISOString(),
+      ]);
+      expect(isReclaimOwner(owner)).toBe(true);
+      const ages = await store.oldestQueuedAgeSeconds(new Date(nowMs));
+      expect(Math.round(ages.conflict)).toBe(1_800);
+    }
+  });
+
+  test("oldestQueuedAgeSeconds: a holder left with leased_by NULL by expireLease does not hide the queued conflict on postgres", async () => {
+    const { nowMs, holderId } = await heldConflictPg();
+    expect(await store.expireLease(holderId, "worker-1", new Date(nowMs - 60_000))).toBe(true);
+    const holder = await store.get(holderId);
+    expect(holder?.state).toBe("leased");
+    expect(holder?.leasedBy).toBeNull();
+    await sql.unsafe(`UPDATE review_jobs SET updated_at = $2::timestamptz WHERE id = $1`, [
+      holderId,
+      new Date(nowMs - 60_000).toISOString(),
+    ]);
+    const ages = await store.oldestQueuedAgeSeconds(new Date(nowMs));
+    expect(Math.round(ages.conflict)).toBe(1_800);
+  });
+
+  test("oldestQueuedAgeSeconds: a holder left with leased_by NULL by forceExpireLease does not hide the queued conflict on postgres", async () => {
+    const { nowMs, holderId } = await heldConflictPg();
+    const observed = await store.get(holderId);
+    const expected = {
+      generation: observed!.payload?.generation ?? 0,
+      attempt: observed!.attempt,
+      leasedBy: observed!.leasedBy,
+    };
+    expect(await store.forceExpireLease(holderId, expected, new Date(nowMs - 60_000))).toBe(true);
+    const holder = await store.get(holderId);
+    expect(holder?.state).toBe("leased");
+    expect(holder?.leasedBy).toBeNull();
+    await sql.unsafe(`UPDATE review_jobs SET updated_at = $2::timestamptz WHERE id = $1`, [
+      holderId,
+      new Date(nowMs - 60_000).toISOString(),
+    ]);
+    const ages = await store.oldestQueuedAgeSeconds(new Date(nowMs));
+    expect(Math.round(ages.conflict)).toBe(1_800);
+  });
+
+  test("oldestQueuedAgeSeconds: a cancel-requested holder with a fresh heartbeat does not hide the queued conflict on postgres", async () => {
+    const nowMs = Date.now();
+    await store.enqueueIssue(
+      makeIssueJob({ mode: "follow-up", prNumber: 7, headSha: "pg-holder-sha", delivery: "pg-holder-d" })
+    );
+    const leased = await store.lease("worker-1", 3_600_000, new Date(nowMs - 60_000), WORKER_JOB_KINDS);
+    expect(leased?.kind).toBe("follow-up");
+    // No queued sibling yet: the cancel only flags the leased holder.
+    expect(await store.cancelQueuedForIssue("kirmanak", "demo", 12)).toBe(0);
+    expect(await store.isCancelRequested(leased!.id)).toBe(true);
+    await store.enqueueIssue(
+      makeIssueJob({ mode: "conflict", prNumber: 7, headSha: "pg-conflict-sha", delivery: "pg-conflict-d" })
+    );
+    const conflictId = await singleRowId(`kind = 'conflict' AND state = 'queued'`);
+    await stampRow(conflictId, nowMs - PG_CONFLICT_AGE_MS, nowMs - PG_CONFLICT_AGE_MS);
+    await sql.unsafe(`UPDATE review_jobs SET updated_at = $2::timestamptz WHERE id = $1`, [
+      leased!.id,
+      new Date(nowMs - 60_000).toISOString(),
+    ]);
+    const ages = await store.oldestQueuedAgeSeconds(new Date(nowMs));
+    expect(Math.round(ages.conflict)).toBe(1_800);
+  });
+
+  test("oldestQueuedAgeSeconds: a queued quota-wait conflict reports its age with no holder on postgres", async () => {
+    const nowMs = Date.now();
+    await store.enqueueIssue(
+      makeIssueJob({ mode: "conflict", prNumber: 7, headSha: "pg-conflict-sha", delivery: "pg-conflict-d" })
+    );
+    const conflictId = await singleRowId(`kind = 'conflict' AND state = 'queued'`);
+    await stampRow(conflictId, nowMs - PG_CONFLICT_AGE_MS, nowMs - PG_CONFLICT_AGE_MS, nowMs + 60_000);
+    await sql.unsafe(`UPDATE review_jobs SET error = $2 WHERE id = $1`, [
+      conflictId,
+      encodeQuotaWaitMarker(1, nowMs - PG_CONFLICT_AGE_MS),
+    ]);
+    const ages = await store.oldestQueuedAgeSeconds(new Date(nowMs));
+    expect(Math.round(ages.conflict)).toBe(1_800);
+  });
+
+  test("oldestQueuedAgeSeconds: a queued quota-wait conflict reports its age even with a live holder on the same issue on postgres", async () => {
+    const { nowMs, conflictId } = await heldConflictPg();
+    await sql.unsafe(`UPDATE review_jobs SET error = $2, leased_until = $3::timestamptz WHERE id = $1`, [
+      conflictId,
+      encodeQuotaWaitMarker(1, nowMs - PG_CONFLICT_AGE_MS),
+      new Date(nowMs + 60_000).toISOString(),
+    ]);
+    const ages = await store.oldestQueuedAgeSeconds(new Date(nowMs));
+    expect(Math.round(ages.conflict)).toBe(1_800);
+  });
+
+  test("oldestQueuedAgeSeconds: once the holder settles, the queued conflict's age counts from its original created_at again on postgres", async () => {
+    const { nowMs, holderId, conflictId } = await heldConflictPg();
+    expect((await store.oldestQueuedAgeSeconds(new Date(nowMs))).conflict).toBe(0);
+    await store.markPublished(holderId, "worker-1", { state: "succeeded" });
+    const conflict = await store.get(conflictId);
+    expect(conflict?.state).toBe("queued");
+    const ages = await store.oldestQueuedAgeSeconds(new Date(nowMs));
+    expect(Math.round(ages.conflict)).toBe(1_800);
   });
 
   test("finding responses update the newest matching row on postgres", async () => {
