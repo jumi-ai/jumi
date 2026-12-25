@@ -18,11 +18,7 @@ import {
   GO_WIRE_RESPONSES_PATH,
   GO_WIRE_RESPONSES_URL,
 } from "../src/pi_go_candidate_wire.ts";
-import {
-  assertPiGoPaidEmberModelRegistration,
-  piGoPaidEmberModelDefinition,
-  piGoProviderWithPaidEmber,
-} from "../src/pi_go_paid_ember_model.ts";
+import { assertPiGoPaidEmberModelRegistration, piGoPaidEmberModelDefinition } from "../src/pi_go_paid_ember_model.ts";
 import { REVIEW_EXPECTED_JUMI_TOOLS, WORKER_EXPECTED_JUMI_TOOLS } from "../src/pi_go_wire_probe.ts";
 import { runPiHop } from "../src/pi_hop.ts";
 import {
@@ -571,6 +567,7 @@ describe("paid Ember startup, selection and routing identity", () => {
     expect(model.reasoning).toBe(true);
     expect((model.thinkingLevelMap as Record<string, unknown>).max).toBe("max");
     expect(model.cost).toMatchObject({ input: 0.07, cacheRead: 0.002, output: 0.35, cacheWrite: 0 });
+    expect(model.compat).toMatchObject({ sessionAffinityFormat: "openai-nosession" });
     expect(() => assertPiGoPaidEmberModelRegistration(model)).not.toThrow();
 
     const routed = await createPiSessionDepsForRoute(
@@ -600,19 +597,10 @@ describe("paid Ember startup, selection and routing identity", () => {
       ["reasoning", { ...good, reasoning: false }],
       ["cost", { ...good, cost: { ...(good.cost as object), input: 0.15 } }],
       ["baseUrl", { ...good, baseUrl: "https://api.meta.ai/v1" }],
+      ["compat", { ...good, compat: { sessionAffinityFormat: "openai" } }],
     ] as Array<[string, Record<string, unknown>]>) {
       expect(() => assertPiGoPaidEmberModelRegistration(bad), label).toThrow(PiRouteDeniedError);
     }
-  });
-
-  test("paid Ember provider keeps the pinned Go catalog and adds the paid model", async () => {
-    const { opencodeGoProvider } = await import("@earendil-works/pi-ai/providers/opencode-go");
-    const base = opencodeGoProvider();
-    const withPaid = piGoProviderWithPaidEmber(base) as { getModels(): readonly { id: string }[] };
-    expect(base.getModels().some((m) => m.id === PAID_EMBER_MODEL)).toBe(false);
-    expect(withPaid.getModels().some((m) => m.id === PAID_EMBER_MODEL)).toBe(true);
-    expect(withPaid.getModels().some((m) => m.id === FLASH_MODEL)).toBe(true);
-    expect(withPaid.getModels().some((m) => m.id === SPARK_MODEL)).toBe(true);
   });
 });
 

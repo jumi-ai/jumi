@@ -9,9 +9,10 @@
  * `FORGE=github`, effort `max`. Pinned Go catalog maps Flash to
  * `openai-completions` and Ember to `openai-responses`, both with `max`.
  * Flash and paid Ember share `go-pool` with Spark (paid Go quota is shared);
- * free Ember aliases use `go-ember-free`. The paid Ember ID is listed only
- * under Meta in the pinned SDK and is registered under Go in
- * `pi_go_paid_ember_model.ts` with the paid Go catalog costs.
+ * free Ember aliases use `go-ember-free`. `pi_go_model_catalog.ts` pins the
+ * Spark/free Ember definitions dropped by the 1.11 Go catalog and registers a
+ * missing paid Ember under Go (`pi_go_paid_ember_model.ts` fallback with the
+ * paid Go catalog costs).
  */
 
 import type { PiDataScope, PiProfileCatalog, PiResolvedRoute } from "./pi_profiles.ts";
