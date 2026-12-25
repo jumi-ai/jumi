@@ -30,9 +30,10 @@
  *   payer `go-subscription`, credential `env:OPENCODE_API_KEY`, endpoint
  *   `https://opencode.ai/inference/go`, scopes `["public"]`, explicit
  *   `FORGE=github`. Pinned Go catalog maps Flash to `openai-completions` and
- *   free Ember to `openai-responses`, both with `max`; the paid Ember ID is
- *   listed only under Meta and is registered under Go with the paid Go
- *   catalog costs and explicit `thinkingLevelMap.max: "max"`. Contributor
+ *   free Ember to `openai-responses`, both with `max`; `pi_go_model_catalog.ts`
+ *   pins Spark and free Ember after the 1.11 catalog dropped them, and keeps
+ *   paid Ember registered under Go with the paid Go catalog costs and explicit
+ *   `thinkingLevelMap.max: "max"` (Meta-based fallback when absent). Contributor
  *   SKUs train on request data, so the private scope is refused in code
  *   (`PiRouteScopeRefusedError`); Flash and both Ember variants stay
  *   public-only as well.
