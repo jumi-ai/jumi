@@ -6,7 +6,8 @@ import { errorMessage } from "./util/error.ts";
  *
  * A confirmed conflict (`mergeable === false`) parks automatic review with a
  * visible, actionable wait reason instead of running the model. The park is a
- * router waiting row (`conflict-wait:<firstSeen>` in `review_jobs.error`
+ * router waiting row (`conflict-wait:<firstSeen>` or the probe-timed
+ * `conflict-wait:<firstSeen>:<probesDone>:<nextProbeAt>` in `review_jobs.error`
  * with `leased_until` in the future) so control's `peekRunnable`/`lease`
  * skips it without forge access, the same slot semantics as the CI and
  * strict-refresh waits. A later head push, a push to the PR's actual target
@@ -104,7 +105,7 @@ export function decideConflictLookupRetry(prevError: string | null | undefined, 
   // Also bound a conflict-wait park that somehow re-enters lookup: treat the
   // wait's firstSeen as the budget start so an unknown state cannot spin.
   if (isConflictWaitMarker(prevError) && prevError) {
-    const firstSeen = Number(prevError.slice(CONFLICT_WAIT_PREFIX.length));
+    const firstSeen = Number(prevError.slice(CONFLICT_WAIT_PREFIX.length).split(":")[0]);
     if (Number.isFinite(firstSeen)) {
       if (nowMs - firstSeen >= CONFLICT_LOOKUP_BUDGET_MS) return { action: "exhaust" };
       return {

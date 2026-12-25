@@ -25,6 +25,7 @@ import {
   listQueuedCiWaitPendingPg,
   type QueuedCiWaitChange,
   type QueuedCiWaitPendingRow,
+  type QueuedCiWaitScanOptions,
 } from "./ci_wait_row_store.ts";
 import {
   listTerminalFollowUpsMemory,
@@ -712,8 +713,8 @@ export interface ReviewJobStore {
    * Backs the read-only board MCP `issue_history` tool. Capped at 50 rows.
    */
   listRowsForNumber(owner: string, repo: string, number: number, limit?: number): Promise<ReviewJobRecord[]>;
-  /** Queued `ci-wait-pending` review rows for the router probe; bounded ledger scan, no forge calls. */
-  listQueuedCiWaitPending(limit?: number): Promise<QueuedCiWaitPendingRow[]>;
+  /** Queued `ci-wait-pending` (plus Gitea `conflict-wait`) review rows for the router probe; bounded scan, no forge calls. */
+  listQueuedCiWaitPending(limit?: number, options?: QueuedCiWaitScanOptions): Promise<QueuedCiWaitPendingRow[]>;
   /** Compare-and-swap write on the exact still-queued review row marker; never creates or supersedes rows. */
   applyQueuedCiWaitChange(id: number, expectedMarker: string, change: QueuedCiWaitChange): Promise<boolean>;
   /**
@@ -3147,8 +3148,8 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     });
   }
 
-  listQueuedCiWaitPending(limit = 200): Promise<QueuedCiWaitPendingRow[]> {
-    return this.locked(() => listQueuedCiWaitPendingMemory(this.rows, limit));
+  listQueuedCiWaitPending(limit = 200, options?: QueuedCiWaitScanOptions): Promise<QueuedCiWaitPendingRow[]> {
+    return this.locked(() => listQueuedCiWaitPendingMemory(this.rows, limit, options));
   }
 
   applyQueuedCiWaitChange(id: number, expectedMarker: string, change: QueuedCiWaitChange): Promise<boolean> {
@@ -6553,8 +6554,8 @@ export class PgReviewJobStore implements ReviewJobStore {
     return rows.map(mapRow);
   }
 
-  listQueuedCiWaitPending(limit = 200): Promise<QueuedCiWaitPendingRow[]> {
-    return listQueuedCiWaitPendingPg(this.sql, limit);
+  listQueuedCiWaitPending(limit = 200, options?: QueuedCiWaitScanOptions): Promise<QueuedCiWaitPendingRow[]> {
+    return listQueuedCiWaitPendingPg(this.sql, limit, options);
   }
 
   applyQueuedCiWaitChange(id: number, expectedMarker: string, change: QueuedCiWaitChange): Promise<boolean> {

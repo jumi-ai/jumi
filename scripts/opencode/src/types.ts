@@ -259,7 +259,7 @@ export interface GiteaPushPayload {
   commits?: unknown[];
 }
 
-type GiteaCommitStatusState = "pending" | "success" | "error" | "failure" | "warning";
+type GiteaCommitStatusState = "pending" | "success" | "error" | "failure" | "warning" | "skipped";
 
 export interface GiteaCommitStatusPayload {
   state: GiteaCommitStatusState;

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { encodeCiAbsentWait, encodeCiPendingWait } from "../src/ci.ts";
 import {
   encodeCiPendingProbeWait,
+  encodeConflictProbeWait,
   parseCiPendingWaitTiming,
   recoverCiWaitPendingReviewsOnTick,
 } from "../src/ci_wait_recovery.ts";
@@ -23,6 +24,7 @@ import { describePg, openTestSqlClient, pgDatabaseUrl } from "./pg.ts";
 const MINUTE = 60_000;
 const FIVE_MIN = 5 * MINUTE;
 const TEN_MIN = 10 * MINUTE;
+const TWENTY_MIN = 20 * MINUTE;
 const DAY = 24 * 60 * MINUTE;
 const HEAD = "0123456789abcdef0123456789abcdef01234567";
 
@@ -196,6 +198,27 @@ describePg("ci-wait pending recovery against real postgres and dispatcher", () =
     const row = await store.get(pending[0]!.id);
     expect(row?.state).toBe("queued");
     return row!;
+  }
+
+  async function seedConflict(now: number, overrides: Partial<ReviewJob> = {}) {
+    const job = makeJob({
+      headSha: HEAD,
+      prNumber: 7,
+      delivery: `dc-${now}`,
+      prUpdatedAt: new Date(now).toISOString(),
+      ...overrides,
+    });
+    const result = await store.enqueue(job, {
+      waitUntilMs: now + DAY,
+      waitMarker: encodeConflictWait(now),
+      nowMs: now,
+    });
+    expect(result.queued).toBe(true);
+    const row = (await store.listRowsForNumber("kirmanak", "demo", 7, 10))[0]!;
+    expect(row.state).toBe("queued");
+    expect(row.error).toBe(encodeConflictWait(now));
+    expect(row.leasedUntil).toBe(now + DAY);
+    return row;
   }
 
   function engineConfig(templateFile: string): ControlConfig {
@@ -496,6 +519,127 @@ describePg("ci-wait pending recovery against real postgres and dispatcher", () =
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  }, 30000);
+
+  test("Gitea conflict-wait selection and conditional change on postgres", async () => {
+    const now = Date.now();
+    const seeded = await seedConflict(now);
+    const originalFallback = seeded.leasedUntil!;
+
+    // One bounded scan sees pending and conflict rows; GitHub narrows it to pending only.
+    expect((await store.listQueuedCiWaitPending()).map((row) => row.id)).toEqual([seeded.id]);
+    expect(await store.listQueuedCiWaitPending(200, { includeConflictWait: false })).toEqual([]);
+    expect((await store.listQueuedCiWaitPending(200, { includeConflictWait: true })).map((row) => row.id)).toEqual([
+      seeded.id,
+    ]);
+
+    // GitHub recovery leaves the Gitea conflict row untouched.
+    const githubApi = ciApi({ getPR: async () => openPr({ mergeable: true }) });
+    const github = await recoverCiWaitPendingReviewsOnTick({
+      store: store as never,
+      api: githubApi as never,
+      home: "/tmp",
+      nowMs: now + FIVE_MIN,
+      forgeKind: "github",
+      probeState: probeState(),
+    });
+    expect(github.probed).toBe(0);
+    expect(await rawReviewRow(seeded.id)).toEqual({
+      id: seeded.id,
+      state: "queued",
+      error: encodeConflictWait(now),
+      leasedUntil: originalFallback,
+    });
+
+    // Gitea false keeps the conflict wait with persisted timing and the original fallback.
+    const falseApi = ciApi({ getPR: async () => openPr({ mergeable: false }) });
+    const first = await recoverCiWaitPendingReviewsOnTick({
+      store: store as never,
+      api: falseApi as never,
+      home: "/tmp",
+      nowMs: now + FIVE_MIN,
+      forgeKind: "gitea",
+      probeState: probeState(),
+    });
+    expect(first.probed).toBe(1);
+    expect(first.conflicts).toBe(1);
+    const conflictMarker = encodeConflictProbeWait(now, 1, now + FIVE_MIN + TEN_MIN);
+    expect(await rawReviewRow(seeded.id)).toEqual({
+      id: seeded.id,
+      state: "queued",
+      error: conflictMarker,
+      leasedUntil: originalFallback,
+    });
+    expect(falseApi.calls.some((call) => call.method === "getPR")).toBe(true);
+    expect(falseApi.calls.some((call) => call.method === "listCommitStatuses")).toBe(false);
+
+    // A stale marker cannot change the row; the exact marker can.
+    expect(
+      await store.applyQueuedCiWaitChange(seeded.id, encodeConflictWait(now), {
+        action: "promote",
+        nowMs: now + FIVE_MIN,
+      })
+    ).toBe(false);
+    expect((await rawReviewRow(seeded.id)).error).toBe(conflictMarker);
+
+    // Gitea true with Plan pending and skipped Buildah clears into a pending-CI wait
+    // with the same firstSeen, schedule and original fallback.
+    const pendingStatuses = [
+      { id: 1, context: "Plan", status: "pending" },
+      { id: 2, context: "Buildah", status: "skipped" },
+    ];
+    const trueApi = ciApi({
+      getPR: async () => openPr({ mergeable: true }),
+      getBranch: async () => ({ enableStatusCheck: true, requiredContexts: ["Plan", "Buildah"] }),
+      listCommitStatuses: async () => pendingStatuses as never,
+      listCheckRuns: async () => [],
+      listActionJobs: async () => [],
+    });
+    const second = await recoverCiWaitPendingReviewsOnTick({
+      store: store as never,
+      api: trueApi as never,
+      home: "/tmp",
+      nowMs: now + FIVE_MIN + TEN_MIN,
+      forgeKind: "gitea",
+      probeState: probeState(),
+    });
+    expect(second.deferred).toBe(1);
+    const pendingMarker = encodeCiPendingProbeWait(now, 2, now + FIVE_MIN + TEN_MIN + TWENTY_MIN);
+    expect(await rawReviewRow(seeded.id)).toEqual({
+      id: seeded.id,
+      state: "queued",
+      error: pendingMarker,
+      leasedUntil: originalFallback,
+    });
+
+    // Settled Plan plus skipped Buildah clears the marker and deadline for ordinary handling.
+    const greenApi = ciApi({
+      getPR: async () => openPr({ mergeable: true }),
+      getBranch: async () => ({ enableStatusCheck: true, requiredContexts: ["Plan", "Buildah"] }),
+      listCommitStatuses: async () => [
+        { id: 1, context: "Plan", status: "success" },
+        { id: 2, context: "Buildah", status: "skipped" },
+      ],
+      listCheckRuns: async () => [],
+      listActionJobs: async () => [],
+    });
+    const third = await recoverCiWaitPendingReviewsOnTick({
+      store: store as never,
+      api: greenApi as never,
+      home: "/tmp",
+      nowMs: now + FIVE_MIN + TEN_MIN + TWENTY_MIN,
+      forgeKind: "gitea",
+      probeState: probeState(),
+    });
+    expect(third.promoted).toBe(1);
+    expect(await rawReviewRow(seeded.id)).toEqual({
+      id: seeded.id,
+      state: "queued",
+      error: null,
+      leasedUntil: null,
+    });
+    expect(await store.listQueuedCiWaitPending(200, { includeConflictWait: true })).toEqual([]);
+    expect(await reviewJobCount()).toBe(1);
   }, 30000);
 
   test("failed compare-and-swap write retries with backoff without repeating forge reads", async () => {

@@ -1,4 +1,4 @@
-export type CheckState = "pending" | "success" | "error" | "failure" | "warning";
+export type CheckState = "pending" | "success" | "error" | "failure" | "warning" | "skipped";
 
 interface Actor {
   login: string;
