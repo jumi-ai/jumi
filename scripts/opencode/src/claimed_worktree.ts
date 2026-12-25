@@ -146,7 +146,7 @@ export async function beginClaimedWorktree(
       : opts.chain
         ? [...opts.chain]
         : undefined;
-  if (effectiveChain && opts.chain && effectiveChain.length === opts.chain.length && opts.logger) {
+  if (effectiveChain && effectiveChain.length > 0 && opts.logger) {
     logDiagnostic(opts.logger, "runner_selection", {
       job: `${opts.job.owner}/${opts.job.repo}#${opts.job.issueNumber}`,
       selection: runnerSelection,

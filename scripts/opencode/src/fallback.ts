@@ -55,6 +55,7 @@ const CODEX_THREAD_USAGE_FILE = "codex-thread-usage";
 export { looksLikeProviderUnavailable } from "./infra.ts";
 
 export interface ModelHopOptions {
+  /** Compatibility hop model for callers with no non-empty runner chain. */
   fallbackModel?: string;
   fallbackVariant?: string;
   remainingLeaseMs?: () => number | Promise<number>;
@@ -63,6 +64,7 @@ export interface ModelHopOptions {
 }
 
 export interface EngineChainOptions extends ModelHopOptions {
+  /** Authoritative runner chain, even when cooldowns leave one entry. */
   chain?: NamedRunner[];
   /**
    * Opt-in per-factory selection mode. `ordered` (default when absent) keeps
@@ -528,9 +530,12 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
   // running ordered. File load already rejects it at process start.
   const selection = resolveRunnerSelection({ selection: hop.selection ?? undefined });
 
+  // A supplied non-empty chain is authoritative, including a chain cooldowns
+  // reduced to one entry: each entry keeps its own name, type, model,
+  // effort/variant, and credential. `fallbackModel` only builds the
+  // synthesized chain when no chain was supplied.
   let configured: NamedRunner[] | undefined;
-  if (hop.chain && hop.chain.length >= 2) configured = [...hop.chain];
-  else if (hop.chain?.length === 1 && !hop.fallbackModel) configured = [...hop.chain];
+  if (hop.chain && hop.chain.length > 0) configured = [...hop.chain];
   let effective: NamedRunner[] | undefined;
   let selectionLogged = false;
   let index = 0;
@@ -570,9 +575,8 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
     if (configured) return ensureEffective(opts, configured);
     if (effective) return effective;
     const lazy = lazyChain(opts, hop);
-    // A synthesized 1-2 entry env-compatible chain keeps ordered behavior
-    // when the option is absent; an explicit random-start still distributes
-    // its two entries. Single-runner chains behave as before.
+    // Env-synthesized fallback chain (no supplied chain): ordered unless
+    // random-start explicitly distributes its two entries.
     if (selection === RUNNER_SELECTION_ORDERED) {
       effective = [...lazy];
       return effective;
