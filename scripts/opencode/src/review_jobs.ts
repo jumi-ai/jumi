@@ -1397,6 +1397,10 @@ function sqlLikeAnyPrefix(column: string, prefixes: readonly string[]): string {
 }
 
 const BACKOFF_ERROR_PREDICATE = `(error IS NULL OR ${sqlLikeAnyPrefix("error", BACKOFF_ERROR_PREFIXES)})`;
+/** SQL twin of `!isBackoffMarker(error)`: a NULL `error` is not a backoff
+ * marker. Not the negation of `BACKOFF_ERROR_PREDICATE`, which also matches
+ * NULL ("clearable"), so negating it would exclude plain queued rows. */
+const NOT_BACKOFF_ERROR_PREDICATE = `(error IS NULL OR NOT (${sqlLikeAnyPrefix("error", BACKOFF_ERROR_PREFIXES)}))`;
 const CREDIT_WAIT_ERROR_GUARD = `NOT (${sqlLikeAnyPrefix("COALESCE(error, '')", PI_CREDIT_WAIT_PREFIXES)})`;
 
 function isPiFreshPrLookupBackoffMarker(error: string | null | undefined): boolean {
@@ -6491,8 +6495,9 @@ export class PgReviewJobStore implements ReviewJobStore {
 
   async oldestQueuedAgeSeconds(now = new Date()): Promise<Record<JobKind, number>> {
     // SQL twin of the memory exclusion. `$4`/`$5` mirror `isReclaimOwner`,
-    // `$3` derives from `LIVE_WORKER_HOLDER_MAX_AGE_MS`, and inverting the
-    // backoff predicate keeps quota/infra holds paging (`review` never $2).
+    // `$3` derives from `LIVE_WORKER_HOLDER_MAX_AGE_MS`, and
+    // `NOT_BACKOFF_ERROR_PREDICATE` (`!isBackoffMarker`, NULL included)
+    // keeps quota/infra holds paging (`review` never $2).
     const workerKinds = pgTextArrayLiteral([...WORKER_JOB_KINDS]);
     const liveCutoff = new Date(now.getTime() - LIVE_WORKER_HOLDER_MAX_AGE_MS).toISOString();
     const rows = asRows<{ kind: unknown; age: unknown }>(
@@ -6500,7 +6505,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         `SELECT kind, EXTRACT(EPOCH FROM ($1::timestamptz - MIN(created_at))) AS age
          FROM review_jobs
          WHERE state = 'queued' AND NOT (
-           kind = ANY($2::text[]) AND NOT ${BACKOFF_ERROR_PREDICATE}
+           kind = ANY($2::text[]) AND ${NOT_BACKOFF_ERROR_PREDICATE}
            AND EXISTS (SELECT 1 FROM review_jobs held
              WHERE held.state = 'leased' AND held.kind = ANY($2::text[])
                AND held.owner = review_jobs.owner AND held.repo = review_jobs.repo
