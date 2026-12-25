@@ -275,6 +275,9 @@ export const WORKER_MAX_ATTEMPTS_REASON = "Jumi failed: max attempts exceeded";
  */
 export const RECLAIM_PUBLISH_MAX_FAILURES = 5;
 export const HEARTBEAT_MS = 30_000;
+/** Max `updated_at` age for a leased holder to count as live in
+ * `oldestQueuedAgeSeconds` (workers heartbeat every `HEARTBEAT_MS`). */
+export const LIVE_WORKER_HOLDER_MAX_AGE_MS = 5 * 60 * 1000;
 export const QUEUE_POLL_MS = 1_000;
 export const RECLAIM_LEASED_BY = "reclaim";
 const RECLAIM_PREFIX = `${RECLAIM_LEASED_BY}:`;
@@ -1394,6 +1397,10 @@ function sqlLikeAnyPrefix(column: string, prefixes: readonly string[]): string {
 }
 
 const BACKOFF_ERROR_PREDICATE = `(error IS NULL OR ${sqlLikeAnyPrefix("error", BACKOFF_ERROR_PREFIXES)})`;
+/** SQL twin of `!isBackoffMarker(error)`: a NULL `error` is not a backoff
+ * marker. Not the negation of `BACKOFF_ERROR_PREDICATE`, which also matches
+ * NULL ("clearable"), so negating it would exclude plain queued rows. */
+const NOT_BACKOFF_ERROR_PREDICATE = `(error IS NULL OR NOT (${sqlLikeAnyPrefix("error", BACKOFF_ERROR_PREFIXES)}))`;
 const CREDIT_WAIT_ERROR_GUARD = `NOT (${sqlLikeAnyPrefix("COALESCE(error, '')", PI_CREDIT_WAIT_PREFIXES)})`;
 
 function isPiFreshPrLookupBackoffMarker(error: string | null | undefined): boolean {
@@ -1671,6 +1678,26 @@ function workerIssueIsLeased(
 ): boolean {
   return rows.some(
     (held) => held.state === "leased" && isWorkerKind(rowKind(held)) && sameWorkerIssue(held, candidate)
+  );
+}
+
+/** Live same-issue holder: leased by a non-reclaim owner, not
+ * cancel-requested, heartbeated recently. `leasedUntil` is ignored: it
+ * outlives a dead Job by hours. SQL twin: Pg `oldestQueuedAgeSeconds`. */
+function liveWorkerHolderExists(
+  rows: readonly ReviewJobRecord[],
+  candidate: { owner: string; repo: string; issueNumber: number | null },
+  nowMs: number
+): boolean {
+  return rows.some(
+    (held) =>
+      held.state === "leased" &&
+      isWorkerKind(rowKind(held)) &&
+      sameWorkerIssue(held, candidate) &&
+      held.leasedBy != null &&
+      !isReclaimOwner(held.leasedBy) &&
+      !held.cancelRequested &&
+      held.updatedAt >= nowMs - LIVE_WORKER_HOLDER_MAX_AGE_MS
   );
 }
 
@@ -3078,6 +3105,11 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       for (const row of this.rows) {
         if (row.state !== "queued") continue;
         const kind = rowKind(row);
+        // Rows waiting on a live same-issue holder are undispatchable by
+        // design (`peekRunnable`), not a stuck queue; backoff rows still
+        // page, and `createdAt` is untouched so age resumes on settle.
+        if (isWorkerKind(kind) && !isBackoffMarker(row.error) && liveWorkerHolderExists(this.rows, row, nowMs))
+          continue;
         if (oldest[kind] == null || row.createdAt < oldest[kind]!) oldest[kind] = row.createdAt;
       }
       const ages = emptyOldestQueuedAge();
@@ -6462,11 +6494,26 @@ export class PgReviewJobStore implements ReviewJobStore {
   }
 
   async oldestQueuedAgeSeconds(now = new Date()): Promise<Record<JobKind, number>> {
+    // SQL twin of the memory exclusion. `$4`/`$5` mirror `isReclaimOwner`,
+    // `$3` derives from `LIVE_WORKER_HOLDER_MAX_AGE_MS`, and
+    // `NOT_BACKOFF_ERROR_PREDICATE` (`!isBackoffMarker`, NULL included)
+    // keeps quota/infra holds paging (`review` never $2).
+    const workerKinds = pgTextArrayLiteral([...WORKER_JOB_KINDS]);
+    const liveCutoff = new Date(now.getTime() - LIVE_WORKER_HOLDER_MAX_AGE_MS).toISOString();
     const rows = asRows<{ kind: unknown; age: unknown }>(
       await this.sql.unsafe(
         `SELECT kind, EXTRACT(EPOCH FROM ($1::timestamptz - MIN(created_at))) AS age
-         FROM review_jobs WHERE state = 'queued' GROUP BY kind`,
-        [now.toISOString()]
+         FROM review_jobs
+         WHERE state = 'queued' AND NOT (
+           kind = ANY($2::text[]) AND ${NOT_BACKOFF_ERROR_PREDICATE}
+           AND EXISTS (SELECT 1 FROM review_jobs held
+             WHERE held.state = 'leased' AND held.kind = ANY($2::text[])
+               AND held.owner = review_jobs.owner AND held.repo = review_jobs.repo
+               AND held.issue_number IS NOT DISTINCT FROM review_jobs.issue_number
+               AND held.leased_by IS NOT NULL AND held.leased_by <> $4 AND held.leased_by NOT LIKE $5
+               AND held.cancel_requested = FALSE AND held.updated_at >= $3::timestamptz))
+         GROUP BY kind`,
+        [now.toISOString(), workerKinds, liveCutoff, RECLAIM_LEASED_BY, `${RECLAIM_PREFIX}%`]
       )
     );
     const ages = emptyOldestQueuedAge();
@@ -8734,7 +8781,9 @@ export async function renderQueueMetrics(store: ReviewJobStore, now = new Date()
       lines.push(`jumi_review_jobs{state="${state}",kind="${kind}"} ${counts[kind][state]}`);
     }
   }
-  lines.push("# HELP jumi_review_jobs_oldest_queued_age_seconds Age in seconds of the oldest queued job by kind");
+  lines.push(
+    "# HELP jumi_review_jobs_oldest_queued_age_seconds Age in seconds of the oldest queued job by kind; worker rows waiting for a live job on the same issue are excluded"
+  );
   lines.push("# TYPE jumi_review_jobs_oldest_queued_age_seconds gauge");
   for (const kind of JOB_KINDS) {
     lines.push(`jumi_review_jobs_oldest_queued_age_seconds{kind="${kind}"} ${ages[kind]}`);

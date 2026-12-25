@@ -7,6 +7,7 @@ import {
   hasPersistedResult,
   isReclaimOwner,
   isUniqueViolation,
+  LIVE_WORKER_HOLDER_MAX_AGE_MS,
   MarkCancelledRefusedError,
   MarkPublishedRefusedError,
   MemoryReviewJobStore,
@@ -15,6 +16,7 @@ import {
   QueueUnavailableError,
   RECLAIM_LEASED_BY,
   REVIEW_JOBS_SCHEMA_SQL,
+  renderQueueMetrics,
   WORKER_JOB_KINDS,
 } from "../src/review_jobs.ts";
 import { ISSUE_SKIP_LATCHES_SCHEMA_SQL } from "../src/skip_latches.ts";
@@ -764,6 +766,202 @@ describe("MemoryReviewJobStore", () => {
       key: expect.any(String),
       queued: true,
     });
+  });
+});
+
+describe("MemoryReviewJobStore.oldestQueuedAgeSeconds live holder exclusion (#1512)", () => {
+  const nowMs = 1_800_000_000_000;
+  const now = new Date(nowMs);
+  const conflictAgeMs = 1_800_000;
+
+  // A leased follow-up holds kirmanak/demo#12 while a conflict for the same
+  // issue sits queued, created `conflictAgeMs` before `now` with a fresh
+  // holder heartbeat.
+  async function heldConflictStore() {
+    const store = new MemoryReviewJobStore();
+    await store.enqueueIssue(
+      makeIssueJob({ mode: "follow-up", prNumber: 7, headSha: "holder-sha", delivery: "holder-d" })
+    );
+    await store.enqueueIssue(
+      makeIssueJob({ mode: "conflict", prNumber: 7, headSha: "conflict-sha", delivery: "conflict-d" })
+    );
+    const leased = await store.lease("worker-1", 3_600_000, new Date(nowMs - 60_000), WORKER_JOB_KINDS);
+    expect(leased?.kind).toBe("follow-up");
+    const holder = store.rows.find((row) => row.kind === "follow-up")!;
+    const conflict = store.rows.find((row) => row.kind === "conflict")!;
+    expect(holder.state).toBe("leased");
+    expect(conflict.state).toBe("queued");
+    conflict.createdAt = nowMs - conflictAgeMs;
+    conflict.updatedAt = conflict.createdAt;
+    holder.updatedAt = nowMs - 60_000;
+    holder.leasedUntil = nowMs + 3_540_000;
+    return { store, holder, conflict };
+  }
+
+  test("a queued conflict held by a live follow-up reports age 0 and the HELP text says so", async () => {
+    const { store } = await heldConflictStore();
+    const ages = await store.oldestQueuedAgeSeconds(now);
+    expect(ages.conflict).toBe(0);
+    expect(ages.review).toBe(0);
+    const text = await renderQueueMetrics(store, now);
+    expect(text).toContain('jumi_review_jobs_oldest_queued_age_seconds{kind="conflict"} 0');
+    expect(text).toContain(
+      "# HELP jumi_review_jobs_oldest_queued_age_seconds Age in seconds of the oldest queued job by kind; worker rows waiting for a live job on the same issue are excluded"
+    );
+  });
+
+  test("a holder whose heartbeat is older than the live window does not hide the queued conflict, even with leased_until in the future", async () => {
+    const { store, holder } = await heldConflictStore();
+    holder.updatedAt = nowMs - LIVE_WORKER_HOLDER_MAX_AGE_MS - 60_000;
+    expect(holder.leasedUntil).toBeGreaterThan(nowMs);
+    expect((await store.oldestQueuedAgeSeconds(now)).conflict).toBe(1_800);
+  });
+
+  test("a held conflict plus a newer unheld conflict on another issue reports the unheld row's age", async () => {
+    const { store } = await heldConflictStore();
+    await store.enqueueIssue(
+      makeIssueJob({
+        issueNumber: 13,
+        htmlUrl: "https://gitea.kirmanak.stream/kirmanak/demo/issues/13",
+        mode: "conflict",
+        prNumber: 8,
+        headSha: "other-sha",
+        delivery: "other-d",
+      })
+    );
+    const other = store.rows.find((row) => row.kind === "conflict" && row.issueNumber === 13)!;
+    other.createdAt = nowMs - 600_000;
+    other.updatedAt = other.createdAt;
+    expect((await store.oldestQueuedAgeSeconds(now)).conflict).toBe(600);
+  });
+
+  test("a leased row for the same issue number in another repo does not hide the queued conflict", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueueIssue(
+      makeIssueJob({ mode: "follow-up", prNumber: 7, headSha: "holder-sha", delivery: "holder-d" })
+    );
+    await store.enqueueIssue(
+      makeIssueJob({
+        repo: "other",
+        htmlUrl: "https://gitea.kirmanak.stream/kirmanak/other/issues/12",
+        mode: "conflict",
+        prNumber: 7,
+        headSha: "conflict-sha",
+        delivery: "conflict-d",
+      })
+    );
+    const leased = await store.lease("worker-1", 3_600_000, new Date(nowMs - 60_000), WORKER_JOB_KINDS);
+    expect(leased?.kind).toBe("follow-up");
+    const conflict = store.rows.find((row) => row.kind === "conflict")!;
+    conflict.createdAt = nowMs - conflictAgeMs;
+    conflict.updatedAt = conflict.createdAt;
+    expect((await store.oldestQueuedAgeSeconds(now)).conflict).toBe(1_800);
+  });
+
+  test("a leased review row does not hide a queued worker row, and queued review ages are unchanged", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueue(makeJob({ prNumber: 7, headSha: "review-sha-1", delivery: "review-d1" }));
+    await store.enqueue(makeJob({ prNumber: 8, headSha: "review-sha-2", delivery: "review-d2" }));
+    await store.enqueueIssue(
+      makeIssueJob({ mode: "conflict", prNumber: 7, headSha: "conflict-sha", delivery: "conflict-d" })
+    );
+    const leasedReview = await store.lease("engine-1", 3_600_000, new Date(nowMs - 60_000));
+    expect(leasedReview?.kind).toBe("review");
+    const reviewHolder = store.rows.find((row) => row.id === leasedReview!.id)!;
+    // Give the review holder the worker issue number so only its kind can
+    // keep it from hiding the queued conflict.
+    reviewHolder.issueNumber = 12;
+    reviewHolder.updatedAt = nowMs - 60_000;
+    const queuedReview = store.rows.find((row) => row.kind === "review" && row.state === "queued")!;
+    queuedReview.createdAt = nowMs - 900_000;
+    queuedReview.updatedAt = queuedReview.createdAt;
+    const conflict = store.rows.find((row) => row.kind === "conflict")!;
+    conflict.createdAt = nowMs - conflictAgeMs;
+    conflict.updatedAt = conflict.createdAt;
+    const ages = await store.oldestQueuedAgeSeconds(now);
+    expect(ages.conflict).toBe(1_800);
+    expect(ages.review).toBe(900);
+  });
+
+  test("a reclaim-owner holder with a fresh heartbeat does not hide the queued conflict", async () => {
+    const { store, holder } = await heldConflictStore();
+    holder.leasedBy = makeReclaimOwner();
+    expect(isReclaimOwner(holder.leasedBy)).toBe(true);
+    expect((await store.oldestQueuedAgeSeconds(now)).conflict).toBe(1_800);
+  });
+
+  test("a holder left with leased_by NULL by expireLease does not hide the queued conflict", async () => {
+    const { store, holder } = await heldConflictStore();
+    expect(await store.expireLease(holder.id, "worker-1", new Date(nowMs - 60_000))).toBe(true);
+    expect(holder.state).toBe("leased");
+    expect(holder.leasedBy).toBeNull();
+    expect(holder.updatedAt).toBe(nowMs - 60_000);
+    expect((await store.oldestQueuedAgeSeconds(now)).conflict).toBe(1_800);
+  });
+
+  test("a holder left with leased_by NULL by forceExpireLease does not hide the queued conflict", async () => {
+    const { store, holder } = await heldConflictStore();
+    const observed = await store.get(holder.id);
+    const expected = {
+      generation: observed!.payload?.generation ?? 0,
+      attempt: observed!.attempt,
+      leasedBy: observed!.leasedBy,
+    };
+    expect(await store.forceExpireLease(holder.id, expected, new Date(nowMs - 60_000))).toBe(true);
+    expect(holder.state).toBe("leased");
+    expect(holder.leasedBy).toBeNull();
+    expect(holder.updatedAt).toBe(nowMs - 60_000);
+    expect((await store.oldestQueuedAgeSeconds(now)).conflict).toBe(1_800);
+  });
+
+  test("a cancel-requested holder with a fresh heartbeat does not hide the queued conflict", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueueIssue(
+      makeIssueJob({ mode: "follow-up", prNumber: 7, headSha: "holder-sha", delivery: "holder-d" })
+    );
+    const leased = await store.lease("worker-1", 3_600_000, new Date(nowMs - 60_000), WORKER_JOB_KINDS);
+    expect(leased?.kind).toBe("follow-up");
+    // No queued sibling yet: the cancel only flags the leased holder.
+    expect(await store.cancelQueuedForIssue("kirmanak", "demo", 12)).toBe(0);
+    expect(await store.isCancelRequested(leased!.id)).toBe(true);
+    await store.enqueueIssue(
+      makeIssueJob({ mode: "conflict", prNumber: 7, headSha: "conflict-sha", delivery: "conflict-d" })
+    );
+    const holder = store.rows.find((row) => row.kind === "follow-up")!;
+    holder.updatedAt = nowMs - 60_000;
+    const conflict = store.rows.find((row) => row.kind === "conflict")!;
+    conflict.createdAt = nowMs - conflictAgeMs;
+    conflict.updatedAt = conflict.createdAt;
+    expect((await store.oldestQueuedAgeSeconds(now)).conflict).toBe(1_800);
+  });
+
+  test("a queued quota-wait conflict reports its age with no holder", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueueIssue(
+      makeIssueJob({ mode: "conflict", prNumber: 7, headSha: "conflict-sha", delivery: "conflict-d" })
+    );
+    const conflict = store.rows.find((row) => row.kind === "conflict")!;
+    conflict.createdAt = nowMs - conflictAgeMs;
+    conflict.updatedAt = conflict.createdAt;
+    conflict.error = encodeQuotaWaitMarker(1, conflict.createdAt);
+    conflict.leasedUntil = nowMs + 60_000;
+    expect((await store.oldestQueuedAgeSeconds(now)).conflict).toBe(1_800);
+  });
+
+  test("a queued quota-wait conflict reports its age even with a live holder on the same issue", async () => {
+    const { store, conflict } = await heldConflictStore();
+    conflict.error = encodeQuotaWaitMarker(1, conflict.createdAt);
+    conflict.leasedUntil = nowMs + 60_000;
+    expect((await store.oldestQueuedAgeSeconds(now)).conflict).toBe(1_800);
+  });
+
+  test("once the holder settles, the queued conflict's age counts from its original created_at again", async () => {
+    const { store, holder, conflict } = await heldConflictStore();
+    expect((await store.oldestQueuedAgeSeconds(now)).conflict).toBe(0);
+    await store.markPublished(holder.id, "worker-1", { state: "succeeded" });
+    expect(conflict.state).toBe("queued");
+    expect(conflict.createdAt).toBe(nowMs - conflictAgeMs);
+    expect((await store.oldestQueuedAgeSeconds(now)).conflict).toBe(1_800);
   });
 });
 
