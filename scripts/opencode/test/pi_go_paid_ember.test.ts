@@ -567,6 +567,7 @@ describe("paid Ember startup, selection and routing identity", () => {
     expect(model.reasoning).toBe(true);
     expect((model.thinkingLevelMap as Record<string, unknown>).max).toBe("max");
     expect(model.cost).toMatchObject({ input: 0.07, cacheRead: 0.002, output: 0.35, cacheWrite: 0 });
+    expect(model.compat).toMatchObject({ sessionAffinityFormat: "openai-nosession" });
     expect(() => assertPiGoPaidEmberModelRegistration(model)).not.toThrow();
 
     const routed = await createPiSessionDepsForRoute(
@@ -596,6 +597,7 @@ describe("paid Ember startup, selection and routing identity", () => {
       ["reasoning", { ...good, reasoning: false }],
       ["cost", { ...good, cost: { ...(good.cost as object), input: 0.15 } }],
       ["baseUrl", { ...good, baseUrl: "https://api.meta.ai/v1" }],
+      ["compat", { ...good, compat: { sessionAffinityFormat: "openai" } }],
     ] as Array<[string, Record<string, unknown>]>) {
       expect(() => assertPiGoPaidEmberModelRegistration(bad), label).toThrow(PiRouteDeniedError);
     }

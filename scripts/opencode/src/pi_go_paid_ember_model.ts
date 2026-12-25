@@ -11,7 +11,9 @@
  * the paid ID through the same Responses base URL as its other
  * `openai-responses` models (`https://opencode.ai/inference/go/openai/v1`)
  * with the Go provider's `openai-nosession` affinity format, so Jumi's Go
- * session header and client attribution stay authoritative. Registering the
+ * session header and client attribution stay authoritative. The fallback
+ * pins that affinity format over any catalog compat, so it survives a
+ * catalog that omits paid Ember (or free Ember) entirely. Registering the
  * adapted definition under `opencode-go` resolves the exact paid model with
  * reasoning enabled and an explicit `max` level; the candidate transport
  * rejects a payload missing the model or nested `reasoning.effort: "max"`
@@ -31,6 +33,7 @@ import {
 import { PiRouteDeniedError } from "./pi_profiles.ts";
 
 const PAID_EMBER_INVALID = "paid Ember model registration invalid";
+const GO_SESSION_AFFINITY_FORMAT = "openai-nosession" as const;
 
 /** Paid Ember definition adapted for the Go provider, read from the pinned Meta catalog. */
 export function piGoPaidEmberModelDefinition(): Record<string, unknown> {
@@ -60,7 +63,10 @@ export function piGoPaidEmberModelDefinition(): Record<string, unknown> {
       ...((meta["cost"] as Record<string, unknown> | undefined) ?? {}),
       ...PI_GO_PAID_EMBER_COST_PER_MILLION_USD,
     },
-    ...(goEmberCompat ? { compat: { ...goEmberCompat } } : {}),
+    compat: {
+      ...(goEmberCompat ?? {}),
+      sessionAffinityFormat: GO_SESSION_AFFINITY_FORMAT,
+    },
   };
 }
 
@@ -83,6 +89,10 @@ export function assertPiGoPaidEmberModelRegistration(model: unknown): void {
   if (m?.reasoning !== true) bad("reasoning is not enabled");
   const map = m?.thinkingLevelMap as Record<string, unknown> | undefined;
   if (map?.max !== PI_GO_EFFORT_MAX) bad(`thinkingLevelMap.max is ${String(map?.max)}, want ${PI_GO_EFFORT_MAX}`);
+  const compat = m?.compat as Record<string, unknown> | undefined;
+  if (compat?.sessionAffinityFormat !== GO_SESSION_AFFINITY_FORMAT) {
+    bad(`compat.sessionAffinityFormat is ${String(compat?.sessionAffinityFormat)}, want ${GO_SESSION_AFFINITY_FORMAT}`);
+  }
   const cost = m?.cost as Record<string, unknown> | undefined;
   const expected = PI_GO_PAID_EMBER_COST_PER_MILLION_USD;
   if (cost?.input !== expected.input || cost?.cacheRead !== expected.cacheRead || cost?.output !== expected.output) {

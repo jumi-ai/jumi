@@ -22,6 +22,21 @@ describe("wired OpenCode Go model catalog", () => {
       maxTokens: 131072,
       thinkingLevelMap: { max: null },
     });
+    const flash = withWired.getModels().find((m) => m.id === PI_GO_FLASH_MODEL_ID) as unknown as Record<
+      string,
+      unknown
+    >;
+    expect(flash).toMatchObject({
+      provider: PI_GO_PROVIDER_ID,
+      api: "openai-completions",
+      baseUrl: "https://opencode.ai/inference/go/openai/v1",
+      reasoning: true,
+      thinkingLevelMap: { max: "max" },
+      compat: {
+        thinkingFormat: "deepseek",
+        requiresReasoningContentOnAssistantMessages: true,
+      },
+    });
     const freeEmber = withWired.getModels().find((m) => m.id === PI_GO_EMBER_MODEL_ID) as unknown as Record<
       string,
       unknown
@@ -34,6 +49,7 @@ describe("wired OpenCode Go model catalog", () => {
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       maxTokens: 270000,
       thinkingLevelMap: { max: "max" },
+      compat: { sessionAffinityFormat: "openai-nosession" },
     });
   });
 
@@ -57,6 +73,7 @@ describe("wired OpenCode Go model catalog", () => {
       reasoning: true,
       thinkingLevelMap: { max: "max" },
       cost: { input: 0.07, cacheRead: 0.002, output: 0.35, cacheWrite: 0 },
+      compat: { sessionAffinityFormat: "openai-nosession" },
     });
     expect(withWired.getAllModels().filter((m) => m.id === PI_GO_PAID_EMBER_MODEL_ID)).toHaveLength(1);
   });
