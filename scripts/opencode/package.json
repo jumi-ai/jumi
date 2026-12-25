@@ -19,7 +19,7 @@
   },
   "dependencies": {
     "@earendil-works/pi-ai": "1.11.0",
-    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.11.0",
     "@modelcontextprotocol/sdk": "1.32.3",
     "typebox": "1.4.11",
     "zod": "4.6.7"
