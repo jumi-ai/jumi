@@ -1418,7 +1418,17 @@ describe("processWorkerTick", () => {
       };
       await processWorkerTick(
         store,
-        makeWorkerConfig({ home, workdir, fallbackModel: "anthropic/claude-sonnet-4-6" }),
+        makeWorkerConfig({
+          home,
+          workdir,
+          model: "openai/gpt-5.5",
+          fallbackModel: "anthropic/claude-sonnet-4-6",
+          runners: {
+            primary: { type: "opencode", model: "openai/gpt-5.5" },
+            fallback: { type: "opencode", model: "anthropic/claude-sonnet-4-6" },
+          },
+          chain: ["primary", "fallback"],
+        }),
         workerApi(),
         "worker-1",
         {
