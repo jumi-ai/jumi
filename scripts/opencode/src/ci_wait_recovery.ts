@@ -1,28 +1,29 @@
 /**
- * Router-side recovery probe for GitHub and Gitea reviews parked on `ci-wait-pending`.
+ * Router-side recovery probe for GitHub and Gitea `ci-wait-pending` reviews and,
+ * on Gitea, queued `conflict-wait` reviews.
  *
- * A missed CI-completion webhook otherwise leaves the row parked until its
- * 24-hour dispatch fallback. This module scans only queued `review_jobs` rows
- * whose ledger marker is `ci-wait-pending`, probes rows due under the persisted
+ * Scans one bounded ledger batch, probes due rows under the persisted
  * 5m -> 10m -> 20m -> 30m cap schedule (oldest due first, at most one probe
  * start per minute per router), and changes only that still-queued row:
  * - green, settled red or confirmed `wait=none`: clear the wait for ordinary
  *   Job handling;
- * - pending: keep the wait and persist the next probe time;
+ * - pending or missing required CI: keep or enter the pending-CI wait with
+ *   the same schedule and deadline;
  * - complete absence without pending requirements: enter the shorter
  *   `ci-wait-absent` wait, capped by the original fallback;
- * - confirmed `mergeable:false`: keep the existing conflict deferral;
- * - confirmed closure, merge, head change or ineligibility: settle the row
- *   without dispatch or publication.
+ * - confirmed `mergeable:false`: keep or enter the visible conflict deferral
+ *   with another probe (no CI inspection or promotion);
+ * - confirmed closure, merge, head change or ineligibility: settle without
+ *   dispatch or publication.
  *
  * Missing decisive fields, returned failures and thrown reads authorize no
- * promotion or retirement; the next probe is scheduled when due, respecting
- * GitHub rate-limit delays on GitHub only (on Gitea a thrown read just
- * schedules the next probe). Every write is a compare-and-swap on the exact
- * queued marker, so a webhook, cancellation or another tick that advanced the
- * row is never recreated, reparked or settled. Failed or uncertain writes are
- * reread and retried with backoff. At the original fallback the router stops
- * probing and leaves the Job's fresh gate authoritative.
+ * promotion or retirement; the next probe is scheduled respecting GitHub
+ * rate-limit delays on GitHub only. Every write is a compare-and-swap on the
+ * exact queued marker, so a webhook, cancellation or another tick that
+ * advanced the row is never recreated, reparked or settled. Failed or
+ * uncertain writes are reread and retried with backoff. At the original
+ * fallback the router stops probing and leaves the Job's fresh gate
+ * authoritative.
  */
 import {
   CI_LOOKUP_BUDGET_MS,
@@ -37,6 +38,7 @@ import {
   listQueuedCiWaitPendingMemory,
   type QueuedCiWaitChange,
   type QueuedCiWaitPendingRow,
+  type QueuedCiWaitScanOptions,
 } from "./ci_wait_row_store.ts";
 import { isDeniedRepoFullName } from "./gitea_admission.ts";
 import {
@@ -49,7 +51,7 @@ import type { ActionJob, Check, Pull } from "./ports.ts";
 import { deriveRepoPolicy, fallbackPolicyDeployment, type RepoPolicy, resolveRepoPolicy } from "./repo_policy.ts";
 import { isRepoUnreadableMergedLoad, loadRepoSettings, REPO_MODE_OFF_REASON } from "./repo_settings.ts";
 import { skipReasonForDraft, skipReasonForPR } from "./review.ts";
-import { encodeConflictWait } from "./review_conflict.ts";
+import { CONFLICT_WAIT_PREFIX } from "./review_conflict.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import type { SkipLatchStore } from "./skip_latches.ts";
 import { errorMessage } from "./util/error.ts";
@@ -68,14 +70,25 @@ export interface CiPendingWaitTiming {
   nextProbeAtMs: number;
 }
 
+type CiProbeWaitKind = "pending" | "conflict";
+
+interface ParkedWaitMarker {
+  kind: CiProbeWaitKind;
+  timing: CiPendingWaitTiming;
+}
+
 /** Encode persisted probe timing after the first seen timestamp (keeps legacy parsers anchored). */
 export function encodeCiPendingProbeWait(firstSeenMs: number, probesDone: number, nextProbeAtMs: number): string {
   return `${PENDING_PREFIX}${Math.trunc(firstSeenMs)}:${Math.max(0, Math.trunc(probesDone))}:${Math.trunc(nextProbeAtMs)}`;
 }
 
-export function parseCiPendingWaitTiming(marker: string | null | undefined): CiPendingWaitTiming | undefined {
-  if (typeof marker !== "string" || !marker.startsWith(PENDING_PREFIX)) return undefined;
-  const parts = marker.slice(PENDING_PREFIX.length).split(":");
+/** Encode Gitea conflict-wait probe timing in the same legacy-anchored shape. */
+export function encodeConflictProbeWait(firstSeenMs: number, probesDone: number, nextProbeAtMs: number): string {
+  return `${CONFLICT_WAIT_PREFIX}${Math.trunc(firstSeenMs)}:${Math.max(0, Math.trunc(probesDone))}:${Math.trunc(nextProbeAtMs)}`;
+}
+
+function parseProbeTiming(rest: string): CiPendingWaitTiming | undefined {
+  const parts = rest.split(":");
   const firstSeenMs = Number(parts[0]);
   if (!Number.isFinite(firstSeenMs) || firstSeenMs < 0) return undefined;
   if (parts.length === 1) {
@@ -86,6 +99,24 @@ export function parseCiPendingWaitTiming(marker: string | null | undefined): CiP
   const nextProbeAtMs = Number(parts[2]);
   if (!Number.isInteger(probesDone) || probesDone < 0 || !Number.isFinite(nextProbeAtMs)) return undefined;
   return { firstSeenMs, probesDone, nextProbeAtMs };
+}
+
+function parseParkedWaitMarker(marker: string | null | undefined): ParkedWaitMarker | undefined {
+  if (typeof marker !== "string") return undefined;
+  if (marker.startsWith(PENDING_PREFIX)) {
+    const timing = parseProbeTiming(marker.slice(PENDING_PREFIX.length));
+    return timing ? { kind: "pending", timing } : undefined;
+  }
+  if (marker.startsWith(CONFLICT_WAIT_PREFIX)) {
+    const timing = parseProbeTiming(marker.slice(CONFLICT_WAIT_PREFIX.length));
+    return timing ? { kind: "conflict", timing } : undefined;
+  }
+  return undefined;
+}
+
+/** Parse persisted probe timing from a pending or conflict marker (legacy markers included). */
+export function parseCiPendingWaitTiming(marker: string | null | undefined): CiPendingWaitTiming | undefined {
+  return parseParkedWaitMarker(marker)?.timing;
 }
 
 /** Interval after the Nth completed probe: 10m, 20m, then the 30m cap. */
@@ -142,7 +173,7 @@ interface CiWaitRepositoryPolicy {
 
 export interface CiWaitRecoveryDeps {
   store: Pick<ReviewJobStore, "get" | "skipLatches"> & {
-    listQueuedCiWaitPending?: (limit?: number) => Promise<QueuedCiWaitPendingRow[]>;
+    listQueuedCiWaitPending?: (limit?: number, options?: QueuedCiWaitScanOptions) => Promise<QueuedCiWaitPendingRow[]>;
     applyQueuedCiWaitChange?: (id: number, expectedMarker: string, change: QueuedCiWaitChange) => Promise<boolean>;
   };
   api: CiWaitRecoveryApi;
@@ -186,9 +217,11 @@ type ProbeOutcome =
   | { action: "absent"; log: string }
   | { action: "conflict"; log: string }
   | { action: "settle"; state: "cancelled" | "skipped"; reason: string; log: string }
-  | { action: "reschedule"; log: string; delayMs?: number };
+  | { action: "reschedule"; log: string; delayMs?: number; waitKind?: CiProbeWaitKind };
 
 const CHECK_STATES = new Set<string>(["pending", "success", "error", "failure", "warning"]);
+// Gitea v28.5.0 commit statuses may be `skipped`; check runs keep the older set.
+const COMMIT_STATUS_STATES = new Set<string>([...CHECK_STATES, "skipped"]);
 
 class InvalidCiEvidenceError extends Error {
   constructor(message: string) {
@@ -228,13 +261,13 @@ function githubLimitDelayMs(err: unknown, nowMs: number): number | undefined {
   return 60_000;
 }
 
-function validateCheckList(value: unknown, label: string): Check[] {
+function validateCheckList(value: unknown, label: string, allowedStates: Set<string> = CHECK_STATES): Check[] {
   if (!Array.isArray(value)) throw new InvalidCiEvidenceError(`${label} is not a list`);
   for (const item of value) {
     if (!isRecord(item)) throw new InvalidCiEvidenceError(`${label} entry is not an object`);
     if (!trimmedString(item.context)) throw new InvalidCiEvidenceError(`${label} entry missing context`);
     const state = item.state ?? item.status;
-    if (typeof state !== "string" || !CHECK_STATES.has(state)) {
+    if (typeof state !== "string" || !allowedStates.has(state)) {
       throw new InvalidCiEvidenceError(`${label} entry missing decisive state`);
     }
   }
@@ -287,7 +320,7 @@ function createEvidenceApi(
         } catch (err) {
           return record(err);
         }
-        return validate(() => validateCheckList(value, "commit statuses"));
+        return validate(() => validateCheckList(value, "commit statuses", COMMIT_STATUS_STATES));
       },
       listCheckRuns: async (owner, repo, sha) => {
         let value: unknown;
@@ -495,6 +528,9 @@ async function probeWaitingRow(
   if (pr.draft !== undefined && pr.draft !== null && typeof pr.draft !== "boolean") {
     return defer("PR draft field invalid");
   }
+  if (pr.mergeable !== undefined && pr.mergeable !== null && typeof pr.mergeable !== "boolean") {
+    return defer("PR mergeable field invalid");
+  }
   const draft = pr.draft === true;
 
   const configPolicy = deps.repositoryPolicy ?? deps.policy;
@@ -563,6 +599,9 @@ async function probeWaitingRow(
   if (pr.mergeable === false) {
     return { action: "conflict", log: "PR merge conflict deferral" };
   }
+  if (parseParkedWaitMarker(row.error)?.kind === "conflict" && pr.mergeable !== true) {
+    return { action: "reschedule", log: "PR mergeability unknown" };
+  }
 
   let gateFailed = false;
   const gateApi = createGateApi(api, () => {
@@ -605,10 +644,20 @@ async function probeWaitingRow(
   if (evidenceFailure) return defer(`CI evidence failed: ${evidenceFailure}`);
   if (ci.lookupFailed) return defer("CI inspection returned failures");
   if (gate.wait === "none") return { action: "promote", log: "confirmed wait=none" };
-  if (ci.pending) return { action: "reschedule", log: "CI pending" };
+  if (ci.pending) return { action: "reschedule", log: "CI pending", waitKind: "pending" };
   if (ci.failed.length > 0) return { action: "promote", log: "CI settled red" };
   if (ci.empty) return { action: "absent", log: "CI absent" };
   return { action: "promote", log: "CI green" };
+}
+
+function nextProbeMarker(kind: CiProbeWaitKind, timing: CiPendingWaitTiming, nowMs: number, delayMs?: number): string {
+  const probesDone = timing.probesDone + 1;
+  const interval = ciWaitProbeIntervalAfter(probesDone);
+  const delay = delayMs !== undefined && delayMs > 0 ? Math.max(delayMs, CI_WAIT_PROBE_MINUTE_MS) : interval;
+  const nextAt = nowMs + delay;
+  return kind === "conflict"
+    ? encodeConflictProbeWait(timing.firstSeenMs, probesDone, nextAt)
+    : encodeCiPendingProbeWait(timing.firstSeenMs, probesDone, nextAt);
 }
 
 function changeForOutcome(
@@ -617,6 +666,7 @@ function changeForOutcome(
   row: QueuedCiWaitPendingRow,
   nowMs: number
 ): QueuedCiWaitChange {
+  const currentKind = parseParkedWaitMarker(row.error)?.kind ?? "pending";
   switch (outcome.action) {
     case "promote":
       return { action: "promote", nowMs };
@@ -626,25 +676,14 @@ function changeForOutcome(
       return { action: "absent", marker: encodeCiAbsentWait(nowMs), untilMs, nowMs };
     }
     case "conflict": {
-      const fallback = row.leasedUntil ?? nowMs + CONFLICT_WAIT_FALLBACK_MS;
-      const untilMs = Math.min(nowMs + CONFLICT_WAIT_FALLBACK_MS, fallback);
-      return { action: "conflict", marker: encodeConflictWait(nowMs), untilMs, nowMs };
+      const untilMs = row.leasedUntil ?? nowMs + CONFLICT_WAIT_FALLBACK_MS;
+      return { action: "conflict", marker: nextProbeMarker("conflict", timing, nowMs), untilMs, nowMs };
     }
     case "settle":
       return { action: "settle", state: outcome.state, reason: outcome.reason, nowMs };
     case "reschedule": {
-      const probesDone = timing.probesDone + 1;
-      const interval = ciWaitProbeIntervalAfter(probesDone);
-      const delay =
-        outcome.delayMs !== undefined && outcome.delayMs > 0
-          ? Math.max(outcome.delayMs, CI_WAIT_PROBE_MINUTE_MS)
-          : interval;
-      const nextAt = nowMs + delay;
-      return {
-        action: "reschedule",
-        marker: encodeCiPendingProbeWait(timing.firstSeenMs, probesDone, nextAt),
-        nowMs,
-      };
+      const kind = outcome.waitKind ?? currentKind;
+      return { action: "reschedule", marker: nextProbeMarker(kind, timing, nowMs, outcome.delayMs), nowMs };
     }
   }
 }
@@ -789,11 +828,16 @@ async function retryPendingWrites(opts: {
 
 function pendingRowsFor(
   store: CiWaitRecoveryDeps["store"],
-  limit: number | undefined
+  limit: number | undefined,
+  includeConflictWait: boolean
 ): Promise<QueuedCiWaitPendingRow[]> {
-  if (typeof store.listQueuedCiWaitPending === "function") return store.listQueuedCiWaitPending(limit);
+  if (typeof store.listQueuedCiWaitPending === "function") {
+    return store.listQueuedCiWaitPending(limit, { includeConflictWait });
+  }
   const rows = (store as unknown as { rows?: ReviewJobRecord[] }).rows;
-  if (Array.isArray(rows)) return Promise.resolve(listQueuedCiWaitPendingMemory(rows, limit));
+  if (Array.isArray(rows)) {
+    return Promise.resolve(listQueuedCiWaitPendingMemory(rows, limit, { includeConflictWait }));
+  }
   return Promise.resolve([]);
 }
 
@@ -834,13 +878,14 @@ export async function recoverCiWaitPendingReviewsOnTick(deps: CiWaitRecoveryDeps
   };
   const forgeKind = ciWaitForgeKind(deps);
   if (forgeKind && forgeKind !== "github" && forgeKind !== "gitea") return result;
+  const includeConflictWait = forgeKind === "gitea";
   await retryPendingWrites({ store: deps.store, state, nowMs, log, result });
   if (state.lastProbeStartMs !== undefined && nowMs >= state.lastProbeStartMs) {
     if (nowMs - state.lastProbeStartMs < CI_WAIT_PROBE_MINUTE_MS) return result;
   }
   let rows: QueuedCiWaitPendingRow[];
   try {
-    rows = await pendingRowsFor(deps.store, deps.limit);
+    rows = await pendingRowsFor(deps.store, deps.limit, includeConflictWait);
   } catch (err) {
     log(`ci-wait probe scan failed: ${errorMessage(err)}`);
     return result;
@@ -850,8 +895,10 @@ export async function recoverCiWaitPendingReviewsOnTick(deps: CiWaitRecoveryDeps
   for (const row of rows) {
     if (!row || typeof row.id !== "number" || !Number.isFinite(row.id)) continue;
     if (state.pendingWrites.has(row.id)) continue;
-    const timing = parseCiPendingWaitTiming(row.error);
-    if (!timing) continue;
+    const parsed = parseParkedWaitMarker(row.error);
+    if (!parsed) continue;
+    if (parsed.kind === "conflict" && !includeConflictWait) continue;
+    const timing = parsed.timing;
     if (nowMs < timing.nextProbeAtMs) continue;
     if (row.leasedUntil == null || nowMs >= row.leasedUntil) continue;
     due.push({ row, timing });

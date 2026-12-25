@@ -6,6 +6,7 @@ import { CI_LOOKUP_BUDGET_MS, encodeCiAbsentWait, encodeCiPendingWait } from "..
 import {
   ciWaitProbeIntervalAfter,
   encodeCiPendingProbeWait,
+  encodeConflictProbeWait,
   parseCiPendingWaitTiming,
   recoverCiWaitPendingReviewsOnTick,
 } from "../src/ci_wait_recovery.ts";
@@ -136,6 +137,18 @@ describe("ci-wait-pending probe timing", () => {
       nextProbeAtMs: firstSeen + FIVE_MIN,
     });
     expect(parseCiPendingWaitTiming("ci-wait-absent:1")).toBeUndefined();
+    const conflictTimed = encodeConflictProbeWait(firstSeen, 2, next);
+    expect(conflictTimed.startsWith("conflict-wait:")).toBe(true);
+    expect(parseCiPendingWaitTiming(conflictTimed)).toEqual({
+      firstSeenMs: firstSeen,
+      probesDone: 2,
+      nextProbeAtMs: next,
+    });
+    expect(parseCiPendingWaitTiming(encodeConflictWait(firstSeen))).toEqual({
+      firstSeenMs: firstSeen,
+      probesDone: 0,
+      nextProbeAtMs: firstSeen + FIVE_MIN,
+    });
     expect(ROUTER_WAIT_ERROR_SQL).toContain("ci-wait-pending:%");
   });
 });
@@ -794,7 +807,7 @@ describe("ci-wait recovery probe", () => {
     });
     expect(result.conflicts).toBe(1);
     const row = store.rows[0]!;
-    expect(row.error).toBe(encodeConflictWait(now + FIVE_MIN));
+    expect(row.error).toBe(encodeConflictProbeWait(now, 1, now + FIVE_MIN + TEN_MIN));
     expect(row.leasedUntil).toBe(seeded.leasedUntil!);
     expect(readCalls(api)).not.toContain("listCommitStatuses");
   });

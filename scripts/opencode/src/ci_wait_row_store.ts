@@ -1,13 +1,20 @@
 /**
- * Ledger reads and compare-and-swap writes for the router's `ci-wait-pending`
- * probe. Kept out of `review_jobs.ts` so the store file stays under the
- * file-size ratchet; both memory and Postgres implementations share these
- * row filters and the same atomic "still this exact queued row" predicate.
+ * Ledger reads and compare-and-swap writes for the router's wait probe.
+ * Covers `ci-wait-pending` rows on every forge and (on Gitea) queued
+ * `conflict-wait` rows in the same bounded scan. Kept out of `review_jobs.ts`
+ * so the store file stays under the file-size ratchet; both memory and
+ * Postgres implementations share these row filters and the same atomic
+ * "still this exact queued row" predicate.
  */
 import type { ReviewJobRecord } from "./review_jobs.ts";
 import type { SqlClient } from "./sql_client.ts";
 
 const CI_PENDING_PROBE_LIST_LIMIT = 500;
+
+export interface QueuedCiWaitScanOptions {
+  /** False narrows the scan to pending rows only; defaults to including Gitea `conflict-wait` rows too. */
+  includeConflictWait?: boolean;
+}
 
 export interface QueuedCiWaitPendingRow {
   id: number;
@@ -42,10 +49,14 @@ function isPendingWaitError(error: string | null | undefined): error is string {
   return typeof error === "string" && error.startsWith("ci-wait-pending:");
 }
 
-function pendingRowOf(row: ReviewJobRecord): QueuedCiWaitPendingRow | undefined {
+function isConflictWaitError(error: string | null | undefined): error is string {
+  return typeof error === "string" && error.startsWith("conflict-wait:");
+}
+
+function pendingRowOf(row: ReviewJobRecord, includeConflictWait = false): QueuedCiWaitPendingRow | undefined {
   if ((row.kind ?? "review") !== "review") return undefined;
   if (row.state !== "queued") return undefined;
-  if (!isPendingWaitError(row.error)) return undefined;
+  if (!isPendingWaitError(row.error) && !(includeConflictWait && isConflictWaitError(row.error))) return undefined;
   return {
     id: row.id,
     owner: row.owner,
@@ -60,11 +71,13 @@ function pendingRowOf(row: ReviewJobRecord): QueuedCiWaitPendingRow | undefined 
 
 export function listQueuedCiWaitPendingMemory(
   rows: readonly ReviewJobRecord[],
-  limit?: number
+  limit?: number,
+  options?: QueuedCiWaitScanOptions
 ): QueuedCiWaitPendingRow[] {
   const cap = cappedLimit(limit);
+  const includeConflictWait = options?.includeConflictWait !== false;
   return rows
-    .map(pendingRowOf)
+    .map((row) => pendingRowOf(row, includeConflictWait))
     .filter((row): row is QueuedCiWaitPendingRow => row !== undefined)
     .sort((a, b) => a.createdAt - b.createdAt || a.id - b.id)
     .slice(0, cap);
@@ -138,12 +151,20 @@ function epochOf(value: unknown): number | null {
   return null;
 }
 
-export async function listQueuedCiWaitPendingPg(sql: SqlClient, limit?: number): Promise<QueuedCiWaitPendingRow[]> {
+export async function listQueuedCiWaitPendingPg(
+  sql: SqlClient,
+  limit?: number,
+  options?: QueuedCiWaitScanOptions
+): Promise<QueuedCiWaitPendingRow[]> {
   const cap = cappedLimit(limit);
+  const markerFilter =
+    options?.includeConflictWait === false
+      ? `error LIKE 'ci-wait-pending:%'`
+      : `(error LIKE 'ci-wait-pending:%' OR error LIKE 'conflict-wait:%')`;
   const rows = (await sql.unsafe(
     `SELECT id, owner, repo, pr_number, head_sha, error, leased_until, created_at
      FROM review_jobs
-     WHERE kind = 'review' AND state = 'queued' AND error LIKE 'ci-wait-pending:%'
+     WHERE kind = 'review' AND state = 'queued' AND ${markerFilter}
      ORDER BY created_at ASC, id ASC
      LIMIT $1`,
     [cap]
