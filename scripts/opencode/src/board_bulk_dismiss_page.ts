@@ -16,7 +16,6 @@ export const BOARD_DISMISS_SCRIPT = `
 (function () {
   var MAX = 20;
   var DISMISS_PATH = "/api/board/kick/bulk-dismiss";
-  // Server aliases: /api/board/kick/dismiss, /api/board/kick/bulk-dismissal, /api/board/kick/dismiss-snapshot, /api/board/kick/dismiss/bulk, /api/board/kick/clear-dismissal, /api/board/kick/bulk-clear, /api/board/bulk-dismiss, /api/board/dismiss-snapshot, /api/board/dismiss, /api/board/dismissal
   var REASONS = ["foreign-branch", "no-closer", "no-write-access", "not-labeled"];
   var LABELS = {
     "foreign-branch": "foreign branch",
@@ -212,7 +211,7 @@ export const BOARD_DISMISS_SCRIPT = `
         stopped = true;
         var timedOut = (err && err.name === "AbortError") || /abort/i.test(String((err && err.message) || ""));
         errorText = timedOut ? "Request timed out; outcome unknown." : "Dismiss request failed; outcome unknown.";
-        for (var u = c; u < job.items.length; u++) {
+        for (var u = c * MAX; u < job.items.length; u++) {
           unknown.push({ owner: job.items[u].owner, repo: job.items[u].repo, number: job.items[u].number, reason: errorText });
         }
         break;
@@ -228,7 +227,7 @@ export const BOARD_DISMISS_SCRIPT = `
           ? body.error.trim()
           : ("Dismiss did not land (" + (res ? res.status : "error") + ").");
         if (!body || typeof body.removed !== "number") {
-          for (var k = c; k < job.items.length; k++) {
+          for (var k = c * MAX; k < job.items.length; k++) {
             unknown.push({ owner: job.items[k].owner, repo: job.items[k].repo, number: job.items[k].number, reason: errorText });
           }
         }

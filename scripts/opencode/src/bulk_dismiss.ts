@@ -16,32 +16,18 @@ import { errorMessage } from "./util/error.ts";
  */
 
 export const BOARD_DISMISS_PATH = "/api/board/kick/bulk-dismiss";
-export const BOARD_DISMISSAL_PATH = BOARD_DISMISS_PATH;
 
-/** Accepted route spellings. The canonical path is forwarded over the peer hop. */
-export const BOARD_DISMISS_PATHS: ReadonlySet<string> = new Set([
-  BOARD_DISMISS_PATH,
-  "/api/board/kick/dismiss",
-  "/api/board/kick/bulk-dismissal",
-  "/api/board/kick/dismiss-snapshot",
-  "/api/board/kick/dismiss/bulk",
-  "/api/board/kick/clear-dismissal",
-  "/api/board/kick/bulk-clear",
-  "/api/board/bulk-dismiss",
-  "/api/board/dismiss-snapshot",
-  "/api/board/dismiss",
-  "/api/board/dismissal",
-]);
-
+/**
+ * True for the canonical dismissal route, with or without a trailing slash.
+ * The canonical path is also what the peer hop forwards to.
+ */
 export function isBoardDismissPath(pathname: string): boolean {
   const normalized = pathname.length > 1 && pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
-  return BOARD_DISMISS_PATHS.has(normalized);
+  return normalized === BOARD_DISMISS_PATH;
 }
 
 /** Bounded batch size: a dismissal request carries at most this many snapshot rows. */
 export const BOARD_DISMISS_MAX_ITEMS = 20;
-export const BOARD_BULK_DISMISS_MAX_ITEMS = BOARD_DISMISS_MAX_ITEMS;
-export const BOARD_DISMISSAL_MAX_ITEMS = BOARD_DISMISS_MAX_ITEMS;
 
 /** Peer forge name. Mirrors board.ts PEER_FORGE without importing it. */
 const DISMISS_PEER_FORGE = "github";
@@ -54,8 +40,6 @@ const DISMISS_PEER_MAX_BYTES = 1_048_576;
 
 /** Catalog fragment so the board page invalidates when dismissal rules change. */
 export const DISMISS_CATALOG_SUFFIX = `dismiss-v1:${BOARD_DISMISS_MAX_ITEMS}:${DISMISS_PEER_FORGE}`;
-export const BULK_DISMISS_CATALOG_SUFFIX = DISMISS_CATALOG_SUFFIX;
-export const DISMISSAL_CATALOG_SUFFIX = DISMISS_CATALOG_SUFFIX;
 
 export const BOARD_DISMISSAL_REASONS = ["foreign-branch", "no-closer", "no-write-access", "not-labeled"] as const;
 
@@ -67,13 +51,6 @@ const DISMISSAL_REASON_SET = new Set<string>(BOARD_DISMISSAL_REASONS);
 export function isDismissalSitReason(reason: string | null | undefined): reason is BoardDismissalReason {
   return typeof reason === "string" && DISMISSAL_REASON_SET.has(reason);
 }
-
-export const DISMISSAL_REASON_LABELS: Record<BoardDismissalReason, string> = {
-  "foreign-branch": "foreign branch",
-  "no-closer": "no closer",
-  "no-write-access": "no write access",
-  "not-labeled": "not labeled",
-};
 
 interface DismissItem {
   owner: string;
@@ -91,6 +68,8 @@ interface ParsedDismissBody {
   reason: BoardDismissalReason;
   idempotencyKey: string;
   entries: SnapshotEntry[];
+  /** Raw snapshot rows, forwarded verbatim so the peer parses the same split. */
+  rawItems: unknown[];
 }
 
 function strField(value: unknown): string {
@@ -215,7 +194,7 @@ function parseDismissBody(
     strField(rec["idempotency-key"])
   ).trim();
   if (idempotencyKey === "") return { error: "missing idempotencyKey" };
-  return { forge, reason, idempotencyKey, entries };
+  return { forge, reason, idempotencyKey, entries, rawItems };
 }
 
 function snapshotFingerprint(forge: string, reason: string, entries: SnapshotEntry[]): string {
@@ -368,19 +347,6 @@ async function forwardDismissToPeer(
   }
 ): Promise<Response> {
   const { actor, logger } = opts;
-  const forwardItems = parsed.entries.map((entry) =>
-    entry.ok
-      ? {
-          owner: entry.item.owner,
-          repo: entry.item.repo,
-          number: entry.item.number,
-          decidedAt: entry.item.decidedAt,
-        }
-      : undefined
-  );
-  if (forwardItems.some((item) => item === undefined)) {
-    return dismissJson(400, { error: "malformed snapshot entry" });
-  }
   const url = dismissPeerUrlOf(opts.peerUrl, opts.forwardPath);
   const token = opts.peerToken.trim();
   if (!url || token === "") {
@@ -393,7 +359,10 @@ async function forwardDismissToPeer(
     forge: DISMISS_PEER_FORGE,
     reason: parsed.reason,
     idempotencyKey: parsed.idempotencyKey,
-    items: forwardItems,
+    // Forward the confirmed snapshot rows verbatim: the peer re-parses them
+    // with the same rules and refuses the same position the local handler
+    // would, instead of rejecting a mixed batch before the valid prefix runs.
+    items: parsed.rawItems,
   };
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), opts.peerTimeoutMs);
@@ -743,6 +712,3 @@ export async function handleDismissHttpRequest(request: Request, opts: DismissHt
     forwardPath,
   });
 }
-
-export const handleBulkDismissHttpRequest = handleDismissHttpRequest;
-export const handleDismissalHttpRequest = handleDismissHttpRequest;

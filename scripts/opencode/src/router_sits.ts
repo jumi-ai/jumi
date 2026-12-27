@@ -215,8 +215,6 @@ export interface RouterSitStore extends MW.MaintainerWaitMethods {
   clear(owner: string, repo: string, number: number): Promise<void>;
   /** Conditional delete matching case-folded coordinates, exact reason, and epoch-ms decidedAt; true when deleted. */
   clearIfMatch: SitMatchDelete;
-  /** Alias of `clearIfMatch`. */
-  clearIfUnchanged: SitMatchDelete;
   get(owner: string, repo: string, number: number): Promise<RouterSitRecord | undefined>;
   list(): Promise<RouterSitRecord[]>;
   /** Forge-free closed/merged marker for the board requeue filter. Set from the closed/merged webhook path, cleared on reopen. */
@@ -297,8 +295,6 @@ export class MemoryRouterSitStore implements RouterSitStore {
     this.rows.delete(key);
     return true;
   }
-
-  clearIfUnchanged: SitMatchDelete = (o, r, n, reason, at) => this.clearIfMatch(o, r, n, reason, at);
 
   async get(owner: string, repo: string, number: number): Promise<RouterSitRecord | undefined> {
     const row = this.rows.get(this.key(owner, repo, number));
@@ -421,8 +417,6 @@ export class PgRouterSitStore implements RouterSitStore {
     if (!o || !r || !Number.isFinite(n) || !Number.isFinite(at)) return false;
     return MW.pgClearSitIfMatch(this.sql, o, r, n, reason, at);
   }
-
-  clearIfUnchanged: SitMatchDelete = (o, r, n, reason, at) => this.clearIfMatch(o, r, n, reason, at);
 
   async get(owner: string, repo: string, number: number): Promise<RouterSitRecord | undefined> {
     try {

@@ -1,30 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { buildBoardGroups, createBoardFetchHandler, renderBoardPage } from "../src/board.ts";
 import { BOARD_DISMISS_SCRIPT } from "../src/board_bulk_dismiss_page.ts";
-import * as boardDismiss from "../src/board_dismiss.ts";
-import * as boardDismissPage from "../src/board_dismiss_page.ts";
-import * as boardDismissal from "../src/board_dismissal.ts";
-import * as boardDismissalPage from "../src/board_dismissal_page.ts";
 import {
-  BOARD_BULK_DISMISS_MAX_ITEMS,
   BOARD_DISMISS_MAX_ITEMS,
   BOARD_DISMISS_PATH,
-  BOARD_DISMISS_PATHS,
-  BOARD_DISMISSAL_MAX_ITEMS,
-  BOARD_DISMISSAL_PATH,
   BOARD_DISMISSAL_REASONS,
-  BULK_DISMISS_CATALOG_SUFFIX,
   DISMISS_CATALOG_SUFFIX,
-  DISMISSAL_CATALOG_SUFFIX,
-  DISMISSAL_REASON_LABELS,
-  handleBulkDismissHttpRequest,
-  handleDismissalHttpRequest,
-  handleDismissHttpRequest,
   isBoardDismissPath,
   isDismissalSitReason,
 } from "../src/bulk_dismiss.ts";
-import * as bulkDismissal from "../src/bulk_dismissal.ts";
-import * as dismissalBulk from "../src/dismissal_bulk.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { MemoryRouterSitStore, PgRouterSitStore } from "../src/router_sits.ts";
 import type { SqlClient } from "../src/sql_client.ts";
@@ -69,36 +53,22 @@ async function seedFailedReview(store: MemoryReviewJobStore, prNumber: number): 
 describe("bulk dismissal snapshot (#1526)", () => {
   test("constants and routes are the dismissal-only contract", () => {
     expect(BOARD_DISMISS_MAX_ITEMS).toBe(20);
-    expect(BOARD_BULK_DISMISS_MAX_ITEMS).toBe(BOARD_DISMISS_MAX_ITEMS);
-    expect(BOARD_DISMISSAL_MAX_ITEMS).toBe(BOARD_DISMISS_MAX_ITEMS);
-    expect(BULK_DISMISS_CATALOG_SUFFIX).toBe(DISMISS_CATALOG_SUFFIX);
-    expect(DISMISSAL_CATALOG_SUFFIX).toBe(DISMISS_CATALOG_SUFFIX);
-    expect(BOARD_DISMISSAL_PATH).toBe(BOARD_DISMISS_PATH);
-    expect(bulkDismissal.BOARD_DISMISS_PATH).toBe(BOARD_DISMISS_PATH);
-    expect(boardDismissal.BOARD_DISMISS_PATH).toBe(BOARD_DISMISS_PATH);
-    expect(dismissalBulk.BOARD_DISMISS_PATH).toBe(BOARD_DISMISS_PATH);
-    expect(boardDismiss.BOARD_DISMISS_PATH).toBe(BOARD_DISMISS_PATH);
-    expect(boardDismissPage.BOARD_DISMISS_SCRIPT).toBe(BOARD_DISMISS_SCRIPT);
-    expect(boardDismissalPage.BOARD_DISMISS_SCRIPT).toBe(BOARD_DISMISS_SCRIPT);
+    expect(DISMISS_CATALOG_SUFFIX).toContain("dismiss-v1:20:");
     expect(BOARD_DISMISSAL_REASONS).toHaveLength(4);
     for (const reason of ["foreign-branch", "no-closer", "no-write-access", "not-labeled"] as const) {
       expect(BOARD_DISMISSAL_REASONS).toContain(reason);
     }
-    expect(DISMISSAL_REASON_LABELS["not-labeled"]).toBe("not labeled");
     for (const reason of ["foreign-branch", "no-closer", "no-write-access", "not-labeled"]) {
       expect(isDismissalSitReason(reason)).toBe(true);
     }
     for (const reason of ["implement-latch", "push-unregistered", "conflict-ignored", "review failed", "stuck"]) {
       expect(isDismissalSitReason(reason)).toBe(false);
     }
-    expect(BOARD_DISMISS_PATHS.has(BOARD_DISMISS_PATH)).toBe(true);
     expect(isBoardDismissPath(BOARD_DISMISS_PATH)).toBe(true);
-    expect(isBoardDismissPath("/api/board/kick/dismiss")).toBe(true);
-    expect(isBoardDismissPath("/api/board/kick/dismiss-snapshot")).toBe(true);
-    expect(isBoardDismissPath("/api/board/dismiss")).toBe(true);
+    expect(isBoardDismissPath(`${BOARD_DISMISS_PATH}/`)).toBe(true);
+    expect(isBoardDismissPath("/api/board/kick/dismiss")).toBe(false);
+    expect(isBoardDismissPath("/api/board/dismiss")).toBe(false);
     expect(isBoardDismissPath("/api/board/kick")).toBe(false);
-    expect(handleBulkDismissHttpRequest).toBe(handleDismissHttpRequest);
-    expect(handleDismissalHttpRequest).toBe(handleDismissHttpRequest);
   });
 
   test("HTTP snapshot removes several unlabeled sits, shows counts, and leaves mixed rows untouched", async () => {
@@ -497,6 +467,204 @@ describe("bulk dismissal snapshot (#1526)", () => {
     for (const line of logs) expect(line).not.toContain("peer-secret");
   });
 
+  test("peer hop forwards a mixed batch verbatim and refuses at the same position as local", async () => {
+    const peerStore = new MemoryReviewJobStore();
+    const first = await rememberSit(peerStore, "kirmanak", "demo", 71, "not-labeled");
+    const second = await rememberSit(peerStore, "kirmanak", "demo", 72, "not-labeled");
+    const third = await rememberSit(peerStore, "kirmanak", "demo", 73, "not-labeled");
+    const peerHandler = createBoardFetchHandler({
+      store: peerStore,
+      forge: "github",
+      peerToken: "peer-secret",
+      getGrantNotice: () => undefined,
+      logger: () => {},
+    });
+    const localStore = new MemoryReviewJobStore();
+    await rememberSit(localStore, "kirmanak", "demo", 71, "not-labeled");
+    const forwarded: Array<Record<string, unknown>> = [];
+    const delegating = (async (_input: string, init?: RequestInit) => {
+      forwarded.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      const headers = new Headers((init?.headers as Record<string, string> | undefined) ?? {});
+      return peerHandler(
+        new Request("https://peer.test/api/board/kick/bulk-dismiss", {
+          method: "POST",
+          headers,
+          body: init?.body as string,
+        })
+      );
+    }) as unknown as typeof fetch;
+    const homelab = createBoardFetchHandler({
+      store: localStore,
+      forge: "gitea",
+      peerUrl: "https://peer.internal/api/board",
+      peerToken: "peer-secret",
+      fetchFn: delegating,
+      getGrantNotice: () => undefined,
+      logger: () => {},
+    });
+    const mixedItems = [first, { ...third, reason: "no-closer" }, second];
+    const res = await homelab(
+      dismissRequest({
+        forge: "github",
+        reason: "not-labeled",
+        idempotencyKey: "peer-mixed",
+        items: mixedItems,
+      })
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.removed).toBe(1);
+    expect(body.remaining).toBe(2);
+    const refused = body.refused as Array<Record<string, unknown>>;
+    expect(refused).toHaveLength(1);
+    expect(refused[0]).toMatchObject({ owner: "kirmanak", repo: "demo", number: 73, code: "malformed" });
+    expect(await peerStore.sits.get("kirmanak", "demo", 71)).toBeUndefined();
+    expect(await peerStore.sits.get("kirmanak", "demo", 72)).toBeDefined();
+    expect(await peerStore.sits.get("kirmanak", "demo", 73)).toBeDefined();
+    expect(await localStore.sits.get("kirmanak", "demo", 71)).toBeDefined();
+    // The malformed row keeps the field that made it malformed through the hop.
+    expect(forwarded).toHaveLength(1);
+    const items = forwarded[0]?.items as Array<Record<string, unknown>>;
+    expect(items).toHaveLength(3);
+    expect(items[1]).toMatchObject({ number: 73, reason: "no-closer" });
+  });
+
+  test("page batch failure marks only the unapplied batch onward as outcome unknown", async () => {
+    class El {
+      children: El[] = [];
+      parentNode: El | null = null;
+      className = "";
+      type = "";
+      disabled = false;
+      dataset: Record<string, string> = {};
+      private text = "";
+      private listeners: Record<string, Array<() => void>> = {};
+      constructor(readonly tag: string) {}
+      get textContent(): string {
+        return this.children.length === 0 ? this.text : this.children.map((child) => child.textContent).join("");
+      }
+      set textContent(value: string) {
+        this.children = [];
+        this.text = value == null ? "" : String(value);
+      }
+      appendChild(child: El): El {
+        child.parentNode = this;
+        this.children.push(child);
+        return child;
+      }
+      removeChild(child: El): El {
+        this.children = this.children.filter((entry) => entry !== child);
+        child.parentNode = null;
+        return child;
+      }
+      addEventListener(type: string, fn: () => void): void {
+        const list = this.listeners[type] ?? [];
+        list.push(fn);
+        this.listeners[type] = list;
+      }
+      emit(type: string): void {
+        for (const fn of [...(this.listeners[type] ?? [])]) fn();
+      }
+      querySelector(selector: string): El | null {
+        const match = /^\[data-([a-z-]+)="([^"]+)"\]$/.exec(selector);
+        if (!match) return null;
+        const attr = match[1] ?? "";
+        const want = match[2] ?? "";
+        for (const child of this.children) {
+          if (child.dataset[attr] === want) return child;
+          const found = child.querySelector(selector);
+          if (found) return found;
+        }
+        return null;
+      }
+    }
+    function matches(root: El, predicate: (el: El) => boolean): El[] {
+      const out: El[] = [];
+      const walk = (el: El) => {
+        if (predicate(el)) out.push(el);
+        for (const child of el.children) walk(child);
+      };
+      walk(root);
+      return out;
+    }
+    async function runBatchFailure(mode: "throw" | "status") {
+      const box = new El("div");
+      const det = new El("div");
+      det.dataset.group = "waiting-not-labeled";
+      box.appendChild(det);
+      const rows = Array.from({ length: 22 }, (_, i) => ({
+        kind: "sit",
+        reason: "not-labeled",
+        forge: "gitea",
+        owner: "acme",
+        repo: "demo",
+        number: i + 1,
+        decidedAt: 1000 + i,
+      }));
+      const state = { forge: "gitea", stale: false, catalogOk: true, data: { forge: "gitea" } };
+      const payloads: Array<{ items: Array<{ number: number }> }> = [];
+      const documentStub = {
+        readyState: "complete",
+        getElementById: (id: string) => (id === "waiting-groups" ? box : null),
+        createElement: (tag: string) => new El(tag),
+        createTextNode: (text: string) => {
+          const node = new El("#text");
+          node.textContent = text;
+          return node;
+        },
+        addEventListener: () => {},
+      };
+      const fetchStub = async (_url: string, init?: RequestInit) => {
+        payloads.push(JSON.parse(String(init?.body ?? "{}")) as { items: Array<{ number: number }> });
+        if (payloads.length === 1) {
+          return { ok: true, status: 200, json: async () => ({ removed: 20, remaining: 0, refused: [], unknown: [] }) };
+        }
+        if (mode === "throw") throw new Error("network");
+        return { ok: false, status: 503, json: async () => ({ error: "peer unavailable" }) };
+      };
+      const sandbox: Record<string, unknown> & { render: () => void } = {
+        state,
+        groupsOf: () => ({ needsKick: rows, sitting: [] }),
+        load: async () => {},
+        render: () => {
+          box.children = [];
+          box.appendChild(det);
+        },
+        document: documentStub,
+        window: {},
+        fetch: fetchStub,
+        setTimeout: () => 0,
+        clearTimeout: () => {},
+        AbortController,
+      };
+      new Function("sandbox", `with (sandbox) {\n${BOARD_DISMISS_SCRIPT}\n}`)(sandbox);
+      sandbox.render();
+      const action = matches(det, (el) => el.tag === "button" && el.textContent.startsWith("Clear all 22"))[0];
+      expect(action).toBeDefined();
+      action?.emit("click");
+      const confirm = matches(det, (el) => el.tag === "button" && el.textContent === "Confirm remove 22")[0];
+      expect(confirm).toBeDefined();
+      confirm?.emit("click");
+      let result: El | null = null;
+      for (let attempt = 0; attempt < 100; attempt++) {
+        result = box.querySelector('[data-dismiss="result"]');
+        if (result && payloads.length >= 2) break;
+        await Bun.sleep(5);
+      }
+      expect(result).not.toBeNull();
+      expect(payloads).toHaveLength(2);
+      expect(payloads[0]?.items.map((item) => item.number)).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
+      expect(payloads[1]?.items.map((item) => item.number)).toEqual([21, 22]);
+      const text = result?.textContent ?? "";
+      expect(text).toContain("removed 20");
+      expect(text).toContain("remaining 2");
+      const markedUnknown = [...text.matchAll(/acme\/demo#(\d+)/g)].map((match) => Number(match[1]));
+      expect(markedUnknown).toEqual([21, 22]);
+    }
+    await runBatchFailure("status");
+    await runBatchFailure("throw");
+  });
+
   test("page offers one group action per dismissal reason with the bound in the confirmation", () => {
     const html = renderBoardPage("catalog123");
     expect(html).toContain("/api/board/kick/bulk-dismiss");
@@ -532,11 +700,6 @@ describe("conditional sit delete in memory and Postgres", () => {
     expect(await store.clearIfMatch("ACME", "DEMO", 7, "not-labeled", sit!.decidedAt)).toBe(true);
     expect(await store.get("acme", "demo", 7)).toBeUndefined();
     expect(await store.clearIfMatch("acme", "demo", 7, "not-labeled", sit!.decidedAt)).toBe(false);
-
-    await store.remember("acme", "demo", 8, "not-labeled");
-    const sit8 = await store.get("acme", "demo", 8);
-    expect(await store.clearIfUnchanged("acme", "demo", 8, "not-labeled", sit8!.decidedAt)).toBe(true);
-    expect(await store.get("acme", "demo", 8)).toBeUndefined();
   });
 
   test("Postgres conditional delete sends exact fence and returns whether a row was deleted", async () => {
