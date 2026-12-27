@@ -2,7 +2,7 @@
  * Shared fake-DOM boot for the served operator board page.
  *
  * One element-id list and one `FakeEl` for every board page suite
- * (first-screen, device-login, Sol sign-in), so page code touching a new
+ * (first-screen, device-login, Sol sign-in, rows, runner state, needs-person), so page code touching a new
  * element works in all of them instead of silently no-oping where the id
  * was never created. Suites supply mutable route specs through
  * `fetchHandler`; returning `undefined` falls back to the harness defaults
@@ -19,6 +19,9 @@ export class FakeEl {
   type = "";
   value = "";
   href = "";
+  rel = "";
+  target = "";
+  tabIndex = 0;
   title = "";
   hidden = false;
   disabled = false;
@@ -89,6 +92,10 @@ export class FakeEl {
       if (found) return found;
     }
     return null;
+  }
+
+  querySelectorAll(_sel: string): FakeEl[] {
+    return [];
   }
 
   focus(): void {}
@@ -191,6 +198,7 @@ export interface BootBoardPageOptions {
   wide?: boolean;
   hash?: string;
   forge?: string;
+  catalog?: string;
   boardBody?: Record<string, unknown>;
   boardHttp?: number;
   fetchHandler?: (url: string, init?: RequestInit) => Endpoint | undefined;
@@ -209,6 +217,7 @@ export function bootBoardPage(options: BootBoardPageOptions = {}) {
   const documentStub = {
     getElementById: (id: string) => byId.get(id) ?? null,
     querySelector: (_sel: string) => null,
+    querySelectorAll: (_sel: string) => [],
     activeElement: null,
     createElement: (tag: string) => new FakeEl(tag),
     createTextNode: (text: string) => {
@@ -230,9 +239,10 @@ export function bootBoardPage(options: BootBoardPageOptions = {}) {
     crypto: { randomUUID: () => "00000000-0000-4000-8000-000000000000" },
   };
   const calls: FetchCall[] = [];
+  const catalog = options.catalog ?? "catalog123";
   const boardBody: Record<string, unknown> = options.boardBody ?? {
     forge: options.forge ?? "gitea",
-    catalog: "catalog123",
+    catalog,
     in_progress: [],
     sitting: [],
     needs_kick: [],
@@ -288,7 +298,7 @@ export function bootBoardPage(options: BootBoardPageOptions = {}) {
     "clearInterval",
     "setTimeout",
     "clearTimeout",
-    pageScript(renderBoardPage("catalog123"))
+    pageScript(renderBoardPage(catalog))
   );
   run(
     documentStub,

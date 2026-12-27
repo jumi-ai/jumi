@@ -1937,7 +1937,7 @@ document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") closeCon
 window.addEventListener("resize", () => { if (!narrow()) closeConfirm(); });
 const DEVICE_LOGIN_STOP = ["signed-in", "expired", "denied", "error", "cancelled"];
 function mountDeviceLogin(cfg) {
-  const client = { status: null, pollTimer: 0, starting: false };
+  const client = { status: null, pollTimer: 0, starting: false, alertText: "" };
   function els() {
     return {
       section: $(cfg.id),
@@ -1966,12 +1966,25 @@ function mountDeviceLogin(cfg) {
     if (!box.note) return;
     box.note.textContent = text;
   }
+  function reportAlert(text) {
+    client.alertText = text ? String(text) : "";
+    if (typeof setBoardSigninAlert === "function") setBoardSigninAlert(cfg.id, client.alertText !== "" ? client.alertText : null);
+  }
   function renderStatus(status) {
     const box = els();
     client.status = status || null;
     if (!box.result) return;
     if (!status || status.available === false) {
-      if (typeof setBoardSigninAlert === "function") setBoardSigninAlert(cfg.id, null);
+      // A failed lookup is not health: keep the last known alert (a dead
+      // login and its reason) instead of clearing it. Only a successful
+      // status below clears or replaces it. With nothing known yet (for
+      // example the Codex check on page load while the control hop is
+      // down, where the card note stays suppressed), say the status is
+      // unavailable rather than showing a healthy first screen.
+      if (!client.alertText) {
+        const label = cfg.id === "codex" ? "Codex" : "Grok";
+        reportAlert(label + " status unavailable \u2014 open " + label + " sign-in to check again.");
+      }
       box.result.hidden = true;
       return;
     }
@@ -1984,7 +1997,7 @@ function mountDeviceLogin(cfg) {
       // it), and the Grok card can query control by its typed ordinal,
       // where hasXaiRunner is false — that Codex flag must never surface
       // as a Grok alert the Grok card cannot act on.
-      if (typeof setBoardSigninAlert === "function") setBoardSigninAlert(cfg.id, null);
+      reportAlert(null);
       note(cfg.unavailableNote);
       box.result.hidden = true;
       return;
@@ -1999,7 +2012,7 @@ function mountDeviceLogin(cfg) {
       cfg.id === "codex" && status.loginDead === true && status.state !== "waiting"
         ? "Codex login dead" + (deadReason ? " (" + deadReason + ")" : "") + " — run sign-in again."
         : "";
-    if (typeof setBoardSigninAlert === "function") setBoardSigninAlert(cfg.id, deadText !== "" ? deadText : null);
+    reportAlert(deadText !== "" ? deadText : null);
     if (deadText !== "") {
       note(deadText);
     } else if (status.leased === true) {

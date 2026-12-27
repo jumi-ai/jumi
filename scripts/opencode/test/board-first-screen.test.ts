@@ -375,21 +375,55 @@ describe("board first screen", () => {
     expect(page.el("codex-note").textContent).not.toContain("login dead");
   });
 
-  test("failed Codex status lookup clears a previously shown dead-login alert", async () => {
-    const page = bootBoard({
-      codex: {
-        http: 200,
-        body: { ...healthyCodex(), state: "error", loginDead: true, loginDeadReason: "invalid_grant" },
-      },
-    });
+  test("failed Codex status lookup keeps the dead-login alert; only a successful status clears it", async () => {
+    const dead = {
+      http: 200,
+      body: { ...healthyCodex(), state: "error", loginDead: true, loginDeadReason: "invalid_grant" },
+    };
+    const page = bootBoard({ codex: dead });
     await page.settle();
     expect(page.el("signin-alerts").textContent).toContain("Codex login dead");
+    expect(page.el("signin-alerts").textContent).toContain("invalid_grant");
+    // A 502 from the control hop is a failed lookup, not health: the last
+    // known dead-login alert and its reason stay on the first screen.
     page.setCodex({ http: 502, body: {} });
     page.press(page.el("codex-check"));
     await page.settle();
-    expect(page.el("signin-alerts").hidden).toBe(true);
-    expect(page.el("signin-alerts").textContent).not.toContain("invalid_grant");
+    const alerts = page.el("signin-alerts");
+    expect(alerts.hidden).toBe(false);
+    expect(alerts.textContent).toContain("Codex login dead");
+    expect(alerts.textContent).toContain("invalid_grant");
     expect(page.el("codex-note").textContent).toContain("Ordinal unavailable (502)");
+    // A thrown fetch takes the same unavailable path and also keeps it.
+    page.setCodex({ http: 200, body: healthyCodex(), throw: true });
+    page.press(page.el("codex-check"));
+    await page.settle();
+    expect(page.el("signin-alerts").hidden).toBe(false);
+    expect(page.el("signin-alerts").textContent).toContain("invalid_grant");
+    expect(page.el("codex-note").textContent).toContain("Ordinal unavailable.");
+    // Only a successful status reporting no dead login clears the alert.
+    page.setCodex({ http: 200, body: { ...healthyCodex(), state: "signed-in" } });
+    page.press(page.el("codex-check"));
+    await page.settle();
+    expect(page.el("signin-alerts").hidden).toBe(true);
+    expect(page.el("signin-alerts").textContent).not.toContain("login dead");
+  });
+
+  test("Codex status lookup failure on page load shows status unavailable instead of reading healthy", async () => {
+    for (const codex of [
+      { http: 502, body: {} },
+      { http: 200, body: healthyCodex(), throw: true },
+    ] as Endpoint[]) {
+      const page = bootBoard({ codex });
+      await page.settle();
+      const alerts = page.el("signin-alerts");
+      expect(alerts.hidden).toBe(false);
+      expect(alerts.textContent).toContain("Codex status unavailable");
+      expect(alerts.textContent).not.toContain("login dead");
+      page.press(buttonByText(alerts, "Show Codex sign-in"));
+      expect(page.el("signin-panel").open).toBe(true);
+      expect(page.el("codex").scrolled).toBe(true);
+    }
   });
 
   test("Sol grant requiring reauthorization shows in the first screen and reveals the Sol card", async () => {
