@@ -304,9 +304,15 @@ function bootBoard(opts: { wide: boolean; bakedCatalog?: string; data: Record<st
     roots.set(el.id, el);
   }
 
+  let wide = opts.wide;
+  const windowListeners: Record<string, Listener[]> = {};
   const windowStub = {
-    matchMedia: () => ({ matches: opts.wide }),
-    addEventListener: () => {},
+    matchMedia: () => ({ matches: wide }),
+    addEventListener: (type: string, fn: Listener) => {
+      const list = windowListeners[type] ?? [];
+      list.push(fn);
+      windowListeners[type] = list;
+    },
     crypto: { randomUUID: () => `key-${++keyCounter}` },
     confirm: () => true,
     location: {
@@ -320,6 +326,8 @@ function bootBoard(opts: { wide: boolean; bakedCatalog?: string; data: Record<st
   let data = opts.data;
   let boardFails = false;
   let kickSpec = { status: 422, body: { error: "Refused: stale head" } as unknown };
+  let kickDeferred = false;
+  let resolveDeferredKick: ((response: ReturnType<typeof jsonResponse>) => void) | null = null;
   let bulkSpec = { status: 422, body: { error: "Bulk refused: stale" } as unknown };
   const calls: FetchCall[] = [];
   const intervals: { id: number; ms: number; fn: () => void }[] = [];
@@ -331,7 +339,14 @@ function bootBoard(opts: { wide: boolean; bakedCatalog?: string; data: Record<st
       if (boardFails) throw new Error("board down");
       return jsonResponse(200, data);
     }
-    if (url === "/api/board/kick") return jsonResponse(kickSpec.status, kickSpec.body);
+    if (url === "/api/board/kick") {
+      if (kickDeferred) {
+        return new Promise<ReturnType<typeof jsonResponse>>((resolve) => {
+          resolveDeferredKick = resolve;
+        });
+      }
+      return jsonResponse(kickSpec.status, kickSpec.body);
+    }
     if (url === "/api/board/kick/bulk") return jsonResponse(bulkSpec.status, bulkSpec.body);
     if (url.startsWith("/api/board/device-login/status")) {
       return jsonResponse(200, {
@@ -431,6 +446,16 @@ function bootBoard(opts: { wide: boolean; bakedCatalog?: string; data: Record<st
     setKick(status: number, body: unknown) {
       kickSpec = { status, body };
     },
+    deferKick() {
+      kickDeferred = true;
+    },
+    resolveKick(status: number, body: unknown) {
+      kickDeferred = false;
+      const resolve = resolveDeferredKick;
+      resolveDeferredKick = null;
+      if (!resolve) throw new Error("no deferred kick in flight");
+      resolve(jsonResponse(status, body));
+    },
     setBulk(status: number, body: unknown) {
       bulkSpec = { status, body };
     },
@@ -439,6 +464,38 @@ function bootBoard(opts: { wide: boolean; bakedCatalog?: string; data: Record<st
       if (!timer) throw new Error("board refresh interval not registered");
       timer.fn();
       await this.settle();
+    },
+    resize(toWide: boolean) {
+      wide = toWide;
+      const ev: FakeEvent = {
+        target: el("sheet-wrap"),
+        currentTarget: null,
+        defaultPrevented: false,
+        propagationStopped: false,
+        preventDefault() {
+          ev.defaultPrevented = true;
+        },
+        stopPropagation() {
+          ev.propagationStopped = true;
+        },
+      };
+      for (const fn of [...(windowListeners["resize"] ?? [])]) fn(ev);
+    },
+    pressEscape() {
+      const ev: FakeEvent = {
+        target: documentStub.activeElement ?? el("sheet-wrap"),
+        currentTarget: null,
+        key: "Escape",
+        defaultPrevented: false,
+        propagationStopped: false,
+        preventDefault() {
+          ev.defaultPrevented = true;
+        },
+        stopPropagation() {
+          ev.propagationStopped = true;
+        },
+      };
+      for (const fn of [...(docListeners["keydown"] ?? [])]) fn(ev);
     },
     kickCalls() {
       return calls.filter((c) => c.url === "/api/board/kick");
@@ -652,6 +709,93 @@ describe("board confirmation tied to its action (#1528)", () => {
     await page.settle();
     expect(page.kickCalls()).toHaveLength(3);
     expect(page.kickKey(page.kickCalls()[2] as FetchCall)).not.toBe(firstKey);
+  });
+
+  test("desktop: a refusal that lands after a refresh during the kick replaces Working… immediately", async () => {
+    const page = bootBoard({ wide: true, data: boardData([reviewItem()]) });
+    await page.settle();
+    page.click(page.buttonIn(page.rowFor(7), "Requeue review"));
+    await page.settle();
+    page.deferKick();
+    page.click(page.byIdOrNull("insp-confirm") as FakeEl);
+    expect(page.kickCalls()).toHaveLength(1);
+    expect(page.el("insp-msg").textContent).toBe("Working…");
+    const firstKey = page.kickKey(page.kickCalls()[0] as FetchCall);
+
+    await page.refresh();
+    expect(page.el("insp-msg").textContent).toBe("Working…");
+
+    page.resolveKick(422, { error: "Refused: stale head" });
+    await page.settle();
+    expect(page.el("insp-msg").textContent).toBe("Refused: stale head");
+
+    page.click(page.byIdOrNull("insp-confirm") as FakeEl);
+    await page.settle();
+    expect(page.kickCalls()).toHaveLength(2);
+    expect(page.kickKey(page.kickCalls()[1] as FetchCall)).toBe(firstKey);
+  });
+
+  test("phone: a refusal that lands after a refresh during the kick replaces Working… in the sheet immediately", async () => {
+    const page = bootBoard({ wide: false, data: boardData([reviewItem()]) });
+    await page.settle();
+    page.click(page.buttonIn(page.rowFor(7), "Requeue review"));
+    await page.settle();
+    expect(page.el("sheet-wrap").hidden).toBe(false);
+    page.deferKick();
+    page.click(page.byIdOrNull("sheet-confirm") as FakeEl);
+    expect(page.kickCalls()).toHaveLength(1);
+    expect(page.el("sheet-msg").textContent).toBe("Working…");
+    const firstKey = page.kickKey(page.kickCalls()[0] as FetchCall);
+
+    await page.refresh();
+    expect(page.el("sheet-wrap").hidden).toBe(false);
+    expect(page.el("sheet-msg").textContent).toBe("Working…");
+
+    page.resolveKick(422, { error: "Latch moved" });
+    await page.settle();
+    expect(page.el("sheet-msg").textContent).toBe("Latch moved");
+
+    page.click(page.byIdOrNull("sheet-confirm") as FakeEl);
+    await page.settle();
+    expect(page.kickCalls()).toHaveLength(2);
+    expect(page.kickKey(page.kickCalls()[1] as FetchCall)).toBe(firstKey);
+  });
+
+  test("Escape dismisses a visible phone sheet but leaves a hidden sheet's confirmation and key alone", async () => {
+    const page = bootBoard({ wide: false, data: boardData([reviewItem()]) });
+    await page.settle();
+    page.click(page.buttonIn(page.rowFor(7), "Requeue review"));
+    await page.settle();
+    expect(page.el("sheet-wrap").hidden).toBe(false);
+
+    page.pressEscape();
+    await page.settle();
+    expect(page.el("sheet-wrap").hidden).toBe(true);
+    expect(page.el("insp-msg").textContent).toBe("");
+    expect(page.kickCalls()).toHaveLength(0);
+
+    page.click(page.buttonIn(page.rowFor(7), "Requeue review"));
+    await page.settle();
+    expect(page.el("sheet-wrap").hidden).toBe(false);
+    page.click(page.byIdOrNull("sheet-confirm") as FakeEl);
+    await page.settle();
+    expect(page.kickCalls()).toHaveLength(1);
+    const firstKey = page.kickKey(page.kickCalls()[0] as FetchCall);
+    expect(page.el("sheet-msg").textContent).toBe("Refused: stale head");
+
+    await page.refresh();
+    expect(page.el("insp-msg").textContent).toBe("Refused: stale head");
+
+    page.resize(true);
+    expect(page.el("sheet-wrap").hidden).toBe(true);
+    page.pressEscape();
+    await page.settle();
+    expect(page.el("insp-msg").textContent).toBe("Refused: stale head");
+
+    page.click(page.byIdOrNull("insp-confirm") as FakeEl);
+    await page.settle();
+    expect(page.kickCalls()).toHaveLength(2);
+    expect(page.kickKey(page.kickCalls()[1] as FetchCall)).toBe(firstKey);
   });
 
   test("bulk: refusal stays visible after redraws with the same batch key; a changed snapshot is not submitted", async () => {

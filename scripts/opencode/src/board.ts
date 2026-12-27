@@ -2063,7 +2063,8 @@ function confirmBlock(item, data, confirmIdPrefix) {
     msg.className = "sub";
     msg.id = confirmIdPrefix + "-msg"; msg.textContent = confirm.error || "";
     primary.addEventListener("click", async () => {
-      const setErr = (text) => { confirm.error = text; msg.textContent = text; };
+      const setErr = (text) => { confirm.error = text; if (state.confirm !== confirm) return; msg.textContent = text;
+        const live = document.getElementById(msg.id); if (live) live.textContent = text; const other = document.getElementById(msg.id === "sheet-msg" ? "insp-msg" : "sheet-msg"); if (other) other.textContent = text; };
       if (state.stale) { setErr("Data is stale — refresh before confirming."); return; }
       if (!state.catalogOk) { setErr("Board updated — refresh to get the latest kick list before confirming."); return; }
       const liveItem = selectedItem();
@@ -2188,7 +2189,8 @@ function openConfirm(item) {
   buildSheet(item);
   $("sheet-wrap").hidden = false;
 }
-function closeConfirm() { $("sheet-wrap").hidden = true; }
+function closeConfirm() { const wrap = $("sheet-wrap"); if (wrap) wrap.hidden = true; const sheet = $("sheet");
+  if (sheet && sheetIsBoardConfirm()) { sheet.textContent = ""; if (sheet.dataset) delete sheet.dataset.boardConfirm; } }
 $("forge-switch").addEventListener("change", (ev) => {
   state.forge = ev.target.value;
   ev.target.dataset.touched = "1";
@@ -2200,8 +2202,8 @@ $("forge-switch").addEventListener("change", (ev) => {
 $("refresh").addEventListener("click", load);
 const catalogReload = $("catalog-reload");
 if (catalogReload) catalogReload.addEventListener("click", () => window.location.reload());
-$("sheet-backdrop").addEventListener("click", () => { if (sheetIsBoardConfirm()) { dismissConfirm(); render(); } else closeConfirm(); });
-document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") { if (sheetIsBoardConfirm()) { dismissConfirm(); render(); } else closeConfirm(); } });
+$("sheet-backdrop").addEventListener("click", () => { const wrap = $("sheet-wrap"); if (wrap && !wrap.hidden && sheetIsBoardConfirm()) { dismissConfirm(); render(); } else closeConfirm(); });
+document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") { const wrap = $("sheet-wrap"); if (wrap && !wrap.hidden && sheetIsBoardConfirm()) { dismissConfirm(); render(); } else closeConfirm(); } });
 window.addEventListener("resize", () => { if (!narrow()) closeConfirm(); });
 const DEVICE_LOGIN_STOP = ["signed-in", "expired", "denied", "error", "cancelled"];
 function mountDeviceLogin(cfg) {
