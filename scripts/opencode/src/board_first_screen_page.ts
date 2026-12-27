@@ -34,6 +34,7 @@ function boardSigninIsGithubForge() {
   }
 }
 function revealBoardSigninCard(sectionId) {
+  if (boardSigninIsGithubForge()) return;
   const panel = $("signin-panel");
   if (panel) {
     if (panel.style) panel.style.display = "";
@@ -51,6 +52,9 @@ function renderBoardSigninAlerts() {
   const panel = $("signin-panel");
   const isGithub = boardSigninIsGithubForge();
   if (panel && panel.style) panel.style.display = isGithub ? "none" : "";
+  if (isGithub && panel) panel.open = false;
+  const link = $("signin-link");
+  if (link && link.style) link.style.display = isGithub ? "none" : "";
   if (!box) return;
   const defs = [
     { key: "grant", section: "grok", show: "Show Grok sign-in" },
@@ -92,6 +96,15 @@ function renderBoardSigninAlerts() {
 function updateBoardAttentionSummary() {
   const box = $("attention-summary");
   if (!box) return;
+  const data = state.data;
+  const localForge = (data && data.forge) || "gitea";
+  if (data && state.forge && state.forge !== localForge) {
+    const peer = data.peers && data.peers[state.forge];
+    if (peer && peer.available === false) {
+      box.textContent = "Attention count unavailable: the " + state.forge + " peer is unreachable.";
+      return;
+    }
+  }
   const count = state.attentionCount;
   if (typeof count !== "number") {
     if (state.stale) box.textContent = "Attention count unavailable until fresh board data loads.";

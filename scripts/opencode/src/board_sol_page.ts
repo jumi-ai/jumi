@@ -351,10 +351,7 @@ function mountSolSignIn() {
   if (box.cancel) box.cancel.addEventListener("click", cancel);
   const switchEl = $("forge-switch");
   function updateVisibility() {
-    const data = state.data;
-    const forge = (data && data.forge) || state.forge || "gitea";
-    const isGithub = forge === "github" || state.forge === "github";
-    if (box.section) box.section.style.display = isGithub ? "none" : "";
+    if (box.section) box.section.style.display = boardSigninIsGithubForge() ? "none" : "";
   }
   if (switchEl) switchEl.addEventListener("change", updateVisibility);
   const previousRender = render;

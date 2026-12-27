@@ -1,109 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { renderBoardPage } from "../src/board.ts";
+import { bootBoardPage, type Endpoint, FakeEl } from "./harness/board_page.ts";
 
 const HEAD_SHA = "0123456789abcdef0123456789abcdef01234567";
 const GRANT_TEXT = "xAI refresh grant refused; run /connect to restore Grok";
-
-type Listener = (ev: { target?: FakeEl; key?: string; stopPropagation: () => void }) => void;
-
-class FakeEl {
-  children: FakeEl[] = [];
-  className = "";
-  id = "";
-  type = "";
-  value = "";
-  href = "";
-  title = "";
-  hidden = false;
-  disabled = false;
-  open = false;
-  checked = false;
-  scrolled = false;
-  dataset: Record<string, string> = {};
-  style: { display: string } = { display: "" };
-  private text = "";
-  private listeners: Record<string, Listener[]> = {};
-
-  constructor(readonly tag: string) {}
-
-  get textContent(): string {
-    if (this.children.length === 0) return this.text;
-    return this.children.map((child) => child.textContent).join("");
-  }
-
-  set textContent(value: string) {
-    this.children = [];
-    this.text = value == null ? "" : String(value);
-  }
-
-  appendChild(node: FakeEl): FakeEl {
-    node.parentNode = this;
-    this.children.push(node);
-    return node;
-  }
-
-  insertBefore(node: FakeEl, _before: FakeEl | null): FakeEl {
-    node.parentNode = this;
-    this.children.push(node);
-    return node;
-  }
-
-  removeChild(node: FakeEl): FakeEl {
-    this.children = this.children.filter((child) => child !== node);
-    return node;
-  }
-
-  parentNode: FakeEl | null = null;
-  firstChild: FakeEl | null = null;
-
-  setAttribute(_name: string, _value: string): void {}
-
-  addEventListener(type: string, fn: Listener): void {
-    const list = this.listeners[type] ?? [];
-    list.push(fn);
-    this.listeners[type] = list;
-  }
-
-  emit(type: string, ev: Partial<Parameters<Listener>[0]> = {}): void {
-    const event = { stopPropagation: () => {}, ...ev };
-    for (const fn of [...(this.listeners[type] ?? [])]) fn(event);
-  }
-
-  querySelector(sel: string): FakeEl | null {
-    for (const child of this.children) {
-      const classes = child.className.split(/\s+/);
-      if (
-        child.tag === "button" &&
-        sel.includes("button") &&
-        (sel.includes("primary") ? classes.includes("primary") : true)
-      ) {
-        if (!sel.includes("primary") || classes.includes("primary")) return child;
-      }
-      const found = child.querySelector(sel);
-      if (found) return found;
-    }
-    return null;
-  }
-
-  focus(): void {}
-  scrollIntoView(): void {
-    this.scrolled = true;
-  }
-}
-
-type FetchCall = { url: string; init?: RequestInit };
-type Endpoint = { http: number; body: Record<string, unknown>; throw?: boolean };
-
-function jsonResponse(status: number, body: unknown) {
-  return { ok: status >= 200 && status < 300, status, json: async () => body };
-}
-
-function pageScript(html: string): string {
-  const start = html.indexOf("<script>");
-  const end = html.lastIndexOf("</script>");
-  if (start < 0 || end < 0) throw new Error("board page is missing its script");
-  return html.slice(start + "<script>".length, end);
-}
 
 const attentionRow = {
   owner: "o",
@@ -168,196 +68,41 @@ function bootBoard(
     sol?: Endpoint;
   } = {}
 ) {
-  const byId = new Map<string, FakeEl>();
-  const hiddenIds = new Set([
-    "load-error",
-    "catalog-mismatch",
-    "stale",
-    "peer-note",
-    "signin-alerts",
-    "grok-result",
-    "codex-result",
-    "sheet-wrap",
-  ]);
-  const ids = [
-    "forge-switch",
-    "refresh",
-    "repair-recovery",
-    "repair-note",
-    "sheet-backdrop",
-    "sheet-wrap",
-    "sheet",
-    "load-error",
-    "catalog-mismatch",
-    "stale",
-    "peer-note",
-    "signin-alerts",
-    "signin-link",
-    "signin-panel",
-    "attention-summary",
-    "inspector",
-    "inprogress",
-    "sitting",
-    "needs-groups",
-    "run-counts",
-    "run-lists",
-    "waiting-groups",
-    "grok",
-    "grok-role",
-    "grok-ordinal",
-    "grok-check",
-    "grok-start",
-    "grok-cancel",
-    "grok-note",
-    "grok-result",
-    "grok-link",
-    "grok-code",
-    "grok-expiry",
-    "grok-state",
-    "codex",
-    "codex-role",
-    "codex-ordinal",
-    "codex-check",
-    "codex-start",
-    "codex-cancel",
-    "codex-note",
-    "codex-result",
-    "codex-link",
-    "codex-code",
-    "codex-expiry",
-    "codex-state",
-    "sol",
-    "sol-start",
-    "sol-cancel",
-    "sol-note",
-    "sol-grant-state",
-    "sol-publish-state",
-    "sol-state",
-    "sol-result",
-    "sol-link",
-    "sol-redirect",
-    "sol-expiry",
-    "sol-callback",
-    "sol-submit",
-  ];
-  for (const id of ids) {
-    const el = new FakeEl("div");
-    el.id = id;
-    el.hidden = hiddenIds.has(id);
-    if (id === "forge-switch") el.value = "gitea";
-    if (id.endsWith("-role")) el.value = "worker";
-    byId.set(id, el);
-  }
-  const documentStub = {
-    getElementById: (id: string) => byId.get(id) ?? null,
-    querySelector: (_sel: string) => null,
-    activeElement: null,
-    createElement: (tag: string) => new FakeEl(tag),
-    createTextNode: (text: string) => {
-      const node = new FakeEl("#text");
-      node.textContent = text;
-      return node;
-    },
-    addEventListener: (_type: string, _fn: Listener) => {},
-  };
-  const windowStub = {
-    matchMedia: (_query: string) => ({ matches: options.wide === true }),
-    addEventListener: () => {},
-    crypto: { randomUUID: () => "00000000-0000-4000-8000-000000000000" },
-  };
-  const calls: FetchCall[] = [];
-  let boardBody: Record<string, unknown> = options.boardBody ?? {
-    forge: "gitea",
-    catalog: "catalog123",
-    in_progress: [],
-    sitting: [],
-    needs_kick: [attentionRow, dismissalRow],
-    grant: "",
-  };
   let codexSpec: Endpoint = options.codex ?? { http: 200, body: healthyCodex() };
   const solSpec: Endpoint = options.sol ?? { http: 200, body: healthySol() };
-  const fetchImpl = async (url: string, init?: RequestInit) => {
-    calls.push({ url, init });
-    if (url === "/api/board") return jsonResponse(options.boardHttp ?? 200, boardBody);
-    if (url.startsWith("/api/board/device-login/status")) {
-      const spec = url.includes("provider=codex") ? codexSpec : { http: 200, body: healthyCodex() };
-      if (spec.throw) throw new Error("network");
-      return jsonResponse(spec.http, spec.body);
-    }
-    if (url === "/api/board/sol-signin/status") {
-      if (solSpec.throw) throw new Error("network");
-      return jsonResponse(solSpec.http, solSpec.body);
-    }
-    throw new Error(`unexpected fetch ${url}`);
-  };
-  const timers: Array<{ id: number; ms: number; fn: () => void }> = [];
-  let nextTimer = 1;
-  const run = new Function(
-    "document",
-    "window",
-    "fetch",
-    "setInterval",
-    "clearInterval",
-    "setTimeout",
-    "clearTimeout",
-    pageScript(renderBoardPage("catalog123"))
-  );
-  run(
-    documentStub,
-    windowStub,
-    fetchImpl,
-    (fn: () => void, ms: number) => {
-      const id = nextTimer++;
-      timers.push({ id, ms, fn });
-      return id;
+  const page = bootBoardPage({
+    wide: options.wide,
+    boardHttp: options.boardHttp,
+    boardBody: options.boardBody ?? {
+      forge: "gitea",
+      catalog: "catalog123",
+      in_progress: [],
+      sitting: [],
+      needs_kick: [attentionRow, dismissalRow],
+      grant: "",
     },
-    (id: number) => {
-      const index = timers.findIndex((timer) => timer.id === id);
-      if (index >= 0) timers.splice(index, 1);
+    fetchHandler(url) {
+      if (url.startsWith("/api/board/device-login/status")) {
+        return url.includes("provider=codex") ? codexSpec : { http: 200, body: healthyCodex() };
+      }
+      if (url === "/api/board/sol-signin/status") return solSpec;
+      return undefined;
     },
-    (fn: () => void, ms: number) => {
-      const id = nextTimer++;
-      // Record only; bulk/Sol timers must not fire during these boots.
-      void fn;
-      void ms;
-      return id;
-    },
-    (_id: number) => {}
-  );
-  const el = (id: string) => {
-    const found = byId.get(id);
-    if (!found) throw new Error(`missing #${id}`);
-    return found;
-  };
+  });
   return {
-    calls,
-    el,
-    async settle() {
-      for (let i = 0; i < 30; i++) await Promise.resolve();
-    },
-    press(target: FakeEl) {
-      target.emit("click");
-    },
-    chooseForge(next: string) {
-      const forgeSwitch = el("forge-switch");
-      forgeSwitch.value = next;
-      forgeSwitch.emit("change", { target: forgeSwitch });
-    },
+    ...page,
     setCodex(spec: Endpoint) {
       codexSpec = spec;
     },
-    setBoardBody(body: Record<string, unknown>) {
-      boardBody = body;
-    },
     statusCalls(provider: "grok" | "codex") {
-      return calls.filter((call) => {
+      return page.calls.filter((call) => {
         if (!call.url.startsWith("/api/board/device-login/status")) return false;
         const codex = call.url.includes("provider=codex");
         return provider === "codex" ? codex : !codex;
       });
     },
     execGroup() {
-      const group = findAll(el("needs-groups"), (node) => node.dataset.group === "needs-exec-failure")[0];
+      const group = findAll(page.el("needs-groups"), (node) => node.dataset.group === "needs-exec-failure")[0];
       if (!group) throw new Error("missing exec-failure group");
       return group;
     },
@@ -409,6 +154,50 @@ describe("board first screen", () => {
     await page.settle();
     expect(page.el("attention-summary").textContent).toBe("No items need attention on this forge.");
     expect(page.el("signin-panel").open).toBe(false);
+  });
+
+  test("selected peer forge with a failed lookup shows the attention count as unavailable, not zero", async () => {
+    const page = bootBoard({
+      boardBody: {
+        forge: "gitea",
+        catalog: "catalog123",
+        in_progress: [],
+        sitting: [],
+        needs_kick: [attentionRow],
+        grant: "",
+        peers: { github: { forge: "github", available: false } },
+      },
+    });
+    await page.settle();
+    expect(page.el("attention-summary").textContent).toBe("1 item needs attention on this forge.");
+    page.chooseForge("github");
+    await page.settle();
+    expect(page.el("attention-summary").textContent).toBe(
+      "Attention count unavailable: the github peer is unreachable."
+    );
+    page.chooseForge("gitea");
+    await page.settle();
+    expect(page.el("attention-summary").textContent).toBe("1 item needs attention on this forge.");
+  });
+
+  test("selected peer forge that answered empty still says no items need attention", async () => {
+    const page = bootBoard({
+      boardBody: {
+        forge: "gitea",
+        catalog: "catalog123",
+        in_progress: [],
+        sitting: [],
+        needs_kick: [],
+        grant: "",
+        peers: {
+          github: { forge: "github", available: true, in_progress: [], needs_kick: [], sitting: [] },
+        },
+      },
+    });
+    await page.settle();
+    page.chooseForge("github");
+    await page.settle();
+    expect(page.el("attention-summary").textContent).toBe("No items need attention on this forge.");
   });
 
   test("refused xAI grant appears above the lists with a control that reveals Grok sign-in and invents no ordinal", async () => {
@@ -470,6 +259,57 @@ describe("board first screen", () => {
     expect(page.el("signin-alerts").textContent).toContain("refresh_token_reused");
   });
 
+  test("dead Codex flag is not reported while a sign-in is waiting or signed-in", async () => {
+    for (const firstState of ["waiting", "signed-in"] as const) {
+      const page = bootBoard({
+        codex: {
+          http: 200,
+          body: { ...healthyCodex(), state: firstState, loginDead: true, loginDeadReason: "invalid_grant" },
+        },
+      });
+      await page.settle();
+      expect(page.el("signin-alerts").hidden).toBe(true);
+      expect(page.el("signin-alerts").textContent).not.toContain("login dead");
+      expect(page.el("codex-note").textContent).not.toContain("login dead");
+    }
+
+    // A stale dead flag also clears once the fresh login completes.
+    const page = bootBoard({
+      codex: {
+        http: 200,
+        body: { ...healthyCodex(), state: "error", loginDead: true, loginDeadReason: "invalid_grant" },
+      },
+    });
+    await page.settle();
+    expect(page.el("signin-alerts").textContent).toContain("Codex login dead");
+    page.setCodex({
+      http: 200,
+      body: { ...healthyCodex(), state: "signed-in", loginDead: true, loginDeadReason: "invalid_grant" },
+    });
+    page.press(page.el("codex-check"));
+    await page.settle();
+    expect(page.el("signin-alerts").hidden).toBe(true);
+    expect(page.el("signin-alerts").textContent).not.toContain("login dead");
+    expect(page.el("codex-note").textContent).not.toContain("login dead");
+  });
+
+  test("failed Codex status lookup clears a previously shown dead-login alert", async () => {
+    const page = bootBoard({
+      codex: {
+        http: 200,
+        body: { ...healthyCodex(), state: "error", loginDead: true, loginDeadReason: "invalid_grant" },
+      },
+    });
+    await page.settle();
+    expect(page.el("signin-alerts").textContent).toContain("Codex login dead");
+    page.setCodex({ http: 502, body: {} });
+    page.press(page.el("codex-check"));
+    await page.settle();
+    expect(page.el("signin-alerts").hidden).toBe(true);
+    expect(page.el("signin-alerts").textContent).not.toContain("invalid_grant");
+    expect(page.el("codex-note").textContent).toContain("Ordinal unavailable (502)");
+  });
+
   test("Sol grant requiring reauthorization shows in the first screen and reveals the Sol card", async () => {
     const page = bootBoard({
       sol: {
@@ -527,9 +367,14 @@ describe("board first screen", () => {
     expect(page.el("signin-alerts").hidden).toBe(true);
     expect(page.el("signin-alerts").textContent).toBe("");
     expect(page.el("signin-panel").style.display).toBe("none");
+    expect(page.el("signin-link").style.display).toBe("none");
     expect(page.el("grok").style.display).toBe("none");
     expect(page.el("codex").style.display).toBe("none");
     expect(page.el("sol").style.display).toBe("none");
+    // The hidden header link must not open the panel on the GitHub view.
+    page.press(page.el("signin-link"));
+    expect(page.el("signin-panel").open).toBe(false);
+    expect(page.el("signin-panel").style.display).toBe("none");
   });
 
   test("failed first load does not leave the attention summary on its loading text", async () => {

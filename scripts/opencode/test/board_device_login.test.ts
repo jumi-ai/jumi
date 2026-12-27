@@ -9,6 +9,7 @@ import {
   sanitizeDeviceLoginStatus,
 } from "../src/board_device_login.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
+import { bootBoardPage, type Endpoint, FakeEl, type FetchCall, pageScript } from "./harness/board_page.ts";
 
 describe("board device login proxy", () => {
   test("paths are not the kick route", () => {
@@ -326,76 +327,6 @@ const PROVIDERS: readonly ProviderCase[] = [
   },
 ];
 
-type Listener = (ev: { target?: FakeEl; key?: string; stopPropagation: () => void }) => void;
-
-class FakeEl {
-  children: FakeEl[] = [];
-  className = "";
-  id = "";
-  type = "";
-  value = "";
-  href = "";
-  title = "";
-  hidden = false;
-  disabled = false;
-  dataset: Record<string, string> = {};
-  style: { display: string } = { display: "" };
-  private text = "";
-  private listeners: Record<string, Listener[]> = {};
-
-  constructor(readonly tag: string) {}
-
-  get textContent(): string {
-    if (this.children.length === 0) return this.text;
-    return this.children.map((child) => child.textContent).join("");
-  }
-
-  set textContent(value: string) {
-    this.children = [];
-    this.text = value == null ? "" : String(value);
-  }
-
-  appendChild(node: FakeEl): FakeEl {
-    this.children.push(node);
-    return node;
-  }
-
-  addEventListener(type: string, fn: Listener): void {
-    const list = this.listeners[type] ?? [];
-    list.push(fn);
-    this.listeners[type] = list;
-  }
-
-  emit(type: string, ev: Partial<Parameters<Listener>[0]> = {}): void {
-    const event = { stopPropagation: () => {}, ...ev };
-    for (const fn of [...(this.listeners[type] ?? [])]) fn(event);
-  }
-
-  querySelector(sel: string): FakeEl | null {
-    for (const child of this.children) {
-      const classes = child.className.split(/\s+/);
-      if (sel === "button.primary" && child.tag === "button" && classes.includes("primary")) return child;
-      const found = child.querySelector(sel);
-      if (found) return found;
-    }
-    return null;
-  }
-
-  focus(): void {}
-}
-
-type FetchCall = { url: string; init?: RequestInit };
-
-type Endpoint = { http: number; body: Record<string, unknown>; throw: boolean };
-
-function jsonResponse(status: number, body: unknown) {
-  return {
-    ok: status >= 200 && status < 300,
-    status,
-    json: async () => body,
-  };
-}
-
 function baseStatus(): Record<string, unknown> {
   return {
     available: true,
@@ -416,94 +347,7 @@ function providerFromBody(body: BodyInit | null | undefined): ProviderName {
   return typeof body === "string" && body.includes('"provider":"codex"') ? "codex" : "grok";
 }
 
-function pageScript(html: string): string {
-  const start = html.indexOf("<script>");
-  const end = html.lastIndexOf("</script>");
-  if (start < 0 || end < 0) throw new Error("board page is missing its script");
-  return html.slice(start + "<script>".length, end);
-}
-
 function bootBoard(forge: string) {
-  const byId = new Map<string, FakeEl>();
-  const hidden = new Set([
-    "load-error",
-    "catalog-mismatch",
-    "stale",
-    "peer-note",
-    "grant",
-    "grok-result",
-    "codex-result",
-    "sheet-wrap",
-  ]);
-  const ids = [
-    "forge-switch",
-    "refresh",
-    "sheet-backdrop",
-    "sheet-wrap",
-    "sheet",
-    "load-error",
-    "catalog-mismatch",
-    "stale",
-    "peer-note",
-    "grant",
-    "inspector",
-    "inprogress",
-    "sitting",
-    "needs-groups",
-    "run-counts",
-    "run-lists",
-    "waiting-groups",
-    "grok",
-    "grok-role",
-    "grok-ordinal",
-    "grok-check",
-    "grok-start",
-    "grok-cancel",
-    "grok-note",
-    "grok-result",
-    "grok-link",
-    "grok-code",
-    "grok-expiry",
-    "grok-state",
-    "codex",
-    "codex-role",
-    "codex-ordinal",
-    "codex-check",
-    "codex-start",
-    "codex-cancel",
-    "codex-note",
-    "codex-result",
-    "codex-link",
-    "codex-code",
-    "codex-expiry",
-    "codex-state",
-  ];
-  for (const id of ids) {
-    const el = new FakeEl("div");
-    el.id = id;
-    el.hidden = hidden.has(id);
-    if (id === "forge-switch") el.value = "gitea";
-    if (id.endsWith("-role")) el.value = "worker";
-    byId.set(id, el);
-  }
-  const documentStub = {
-    getElementById: (id: string) => byId.get(id) ?? null,
-    querySelector: (_sel: string) => null,
-    activeElement: null,
-    createElement: (tag: string) => new FakeEl(tag),
-    createTextNode: (text: string) => {
-      const node = new FakeEl("#text");
-      node.textContent = text;
-      return node;
-    },
-    addEventListener: (_type: string, _fn: Listener) => {},
-  };
-  const windowStub = {
-    matchMedia: () => ({ matches: true }),
-    addEventListener: () => {},
-    crypto: { randomUUID: () => "00000000-0000-4000-8000-000000000000" },
-  };
-  const calls: FetchCall[] = [];
   const statusSpec: Record<ProviderName, Endpoint> = {
     grok: { http: 200, body: baseStatus(), throw: false },
     codex: { http: 200, body: baseStatus(), throw: false },
@@ -516,77 +360,24 @@ function bootBoard(forge: string) {
     grok: { http: 200, body: { ok: true }, throw: false },
     codex: { http: 200, body: { ok: true }, throw: false },
   };
-  const timers: { id: number; ms: number; fn: () => void }[] = [];
   const owners = new Map<number, ProviderName>();
-  let nextTimer = 1;
-  const fetchImpl = async (url: string, init?: RequestInit) => {
-    calls.push({ url, init });
-    if (url === "/api/board") {
-      return jsonResponse(200, {
-        forge,
-        catalog: "catalog123",
-        in_progress: [],
-        sitting: [],
-        needs_kick: [],
-        grant: "",
-      });
-    }
-    if (url.startsWith("/api/board/device-login/status")) {
-      const id: ProviderName = url.includes("provider=codex") ? "codex" : "grok";
-      const spec = statusSpec[id];
-      if (spec.throw) throw new Error("network");
-      return jsonResponse(spec.http, spec.body);
-    }
-    if (url === "/api/board/device-login/start" || url === "/api/board/device-login/cancel") {
-      const id = providerFromBody(init?.body);
-      const spec = url.endsWith("/start") ? startSpec[id] : cancelSpec[id];
-      if (spec.throw) throw new Error("network");
-      return jsonResponse(spec.http, spec.body);
-    }
-    throw new Error(`unexpected fetch ${url}`);
-  };
-  const run = new Function(
-    "document",
-    "window",
-    "fetch",
-    "setInterval",
-    "clearInterval",
-    pageScript(renderBoardPage("catalog123"))
-  );
-  run(
-    documentStub,
-    windowStub,
-    fetchImpl,
-    (fn: () => void, ms: number) => {
-      const id = nextTimer++;
-      timers.push({ id, ms, fn });
-      return id;
+  const page = bootBoardPage({
+    wide: true,
+    forge,
+    fetchHandler(url, init) {
+      if (url.startsWith("/api/board/device-login/status")) {
+        const id: ProviderName = url.includes("provider=codex") ? "codex" : "grok";
+        return statusSpec[id];
+      }
+      if (url === "/api/board/device-login/start" || url === "/api/board/device-login/cancel") {
+        const id = providerFromBody(init?.body);
+        return url.endsWith("/start") ? startSpec[id] : cancelSpec[id];
+      }
+      return undefined;
     },
-    (id: number) => {
-      const index = timers.findIndex((timer) => timer.id === id);
-      if (index >= 0) timers.splice(index, 1);
-    }
-  );
-  const el = (id: string) => {
-    const found = byId.get(id);
-    if (!found) throw new Error(`missing #${id}`);
-    return found;
-  };
-  const sheet = () => el("sheet");
+  });
   return {
-    calls,
-    el,
-    async settle() {
-      for (let i = 0; i < 20; i++) await Promise.resolve();
-    },
-    press(target: FakeEl) {
-      target.emit("click");
-    },
-    chooseForge(next: string) {
-      const forgeSwitch = el("forge-switch");
-      forgeSwitch.value = next;
-      forgeSwitch.emit("change", { target: forgeSwitch });
-    },
+    ...page,
     setStatus(id: ProviderName, body: Record<string, unknown>, http = 200) {
       statusSpec[id] = { http, body, throw: false };
     },
@@ -606,7 +397,7 @@ function bootBoard(forge: string) {
       cancelSpec[id] = { http: 200, body: { ok: true }, throw: true };
     },
     pollIds() {
-      return timers.filter((timer) => timer.ms === 5000).map((timer) => timer.id);
+      return page.intervals.filter((timer) => timer.ms === 5000).map((timer) => timer.id);
     },
     notePoll(id: ProviderName, before: ReadonlySet<number>) {
       const added = this.pollIds().filter((timerId) => !before.has(timerId));
@@ -616,23 +407,12 @@ function bootBoard(forge: string) {
       owners.set(timerId, id);
     },
     pollsFor(id: ProviderName) {
-      return timers.filter((timer) => timer.ms === 5000 && owners.get(timer.id) === id).length;
+      return page.intervals.filter((timer) => timer.ms === 5000 && owners.get(timer.id) === id).length;
     },
     async firePolls() {
-      const fns = timers.filter((timer) => timer.ms === 5000).map((timer) => timer.fn);
+      const fns = page.intervals.filter((timer) => timer.ms === 5000).map((timer) => timer.fn);
       for (const fn of fns) fn();
-      await this.settle();
-    },
-    primary() {
-      const button = sheet().querySelector("button.primary");
-      if (!button) throw new Error("confirm sheet has no primary button");
-      return button;
-    },
-    message() {
-      const subs = sheet().children.filter((child) => child.className === "sub");
-      const msg = subs[subs.length - 1];
-      if (!msg) throw new Error("confirm sheet has no message");
-      return msg;
+      await page.settle();
     },
   };
 }
@@ -654,7 +434,8 @@ describe("board device login page client", () => {
     const script = pageScript(renderBoardPage("catalog123"));
     expect(script.match(/setInterval\(/g)).toHaveLength(2);
     expect(script.match(/\["signed-in", "expired", "denied", "error", "cancelled"\]/g)).toHaveLength(1);
-    expect(script.match(/signed-in/g)).toHaveLength(1);
+    // One in the shared stop list, one in the dead-login gate that must not fire while signed in.
+    expect(script.match(/signed-in/g)).toHaveLength(2);
     expect(script.match(/mountDeviceLogin\(/g)).toHaveLength(3);
     expect(script.match(/\/api\/board\/device-login\/start/g)).toHaveLength(1);
     expect(script.match(/\/api\/board\/device-login\/cancel/g)).toHaveLength(1);

@@ -2202,13 +2202,16 @@ function mountDeviceLogin(cfg) {
     client.status = status || null;
     if (!box.result) return;
     if (!status || status.available === false) {
+      if (typeof setBoardSigninAlert === "function") setBoardSigninAlert(cfg.id, null);
       box.result.hidden = true;
       return;
     }
     const deadReason = typeof status.loginDeadReason === "string" ? status.loginDeadReason.trim() : "";
     const deadLabel = cfg.id === "codex" ? "Codex" : "Grok";
+    // loginDead can stay set in control while a fresh sign-in is waiting or
+    // has just completed; never report a dead login in those states.
     const deadText =
-      status.loginDead === true
+      status.loginDead === true && status.state !== "waiting" && status.state !== "signed-in"
         ? deadLabel + " login dead" + (deadReason ? " (" + deadReason + ")" : "") + " — run sign-in again."
         : "";
     if (typeof setBoardSigninAlert === "function") setBoardSigninAlert(cfg.id, deadText !== "" ? deadText : null);
@@ -2389,10 +2392,7 @@ function mountDeviceLogin(cfg) {
   function updateVisibility() {
     const box = els();
     if (!box.section) return;
-    const data = state.data;
-    const forge = (data && data.forge) || state.forge || "gitea";
-    const isGithub = forge === "github" || state.forge === "github";
-    box.section.style.display = isGithub ? "none" : "";
+    box.section.style.display = boardSigninIsGithubForge() ? "none" : "";
   }
   const box = els();
   if (!box.start) return;
