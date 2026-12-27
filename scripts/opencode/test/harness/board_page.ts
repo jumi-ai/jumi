@@ -189,6 +189,7 @@ const BOARD_PAGE_HIDDEN_IDS = new Set([
 
 export interface BootBoardPageOptions {
   wide?: boolean;
+  hash?: string;
   forge?: string;
   boardBody?: Record<string, unknown>;
   boardHttp?: number;
@@ -217,9 +218,15 @@ export function bootBoardPage(options: BootBoardPageOptions = {}) {
     },
     addEventListener: (_type: string, _fn: Listener) => {},
   };
+  const windowListeners: Record<string, Array<() => void>> = {};
   const windowStub = {
     matchMedia: (_query: string) => ({ matches: options.wide === true }),
-    addEventListener: () => {},
+    addEventListener: (type: string, fn: () => void) => {
+      const list = windowListeners[type] ?? [];
+      list.push(fn);
+      windowListeners[type] = list;
+    },
+    location: { hash: options.hash ?? "" },
     crypto: { randomUUID: () => "00000000-0000-4000-8000-000000000000" },
   };
   const calls: FetchCall[] = [];
@@ -325,6 +332,10 @@ export function bootBoardPage(options: BootBoardPageOptions = {}) {
     },
     press(target: FakeEl) {
       target.emit("click");
+    },
+    setHash(hash: string) {
+      windowStub.location.hash = hash;
+      for (const fn of [...(windowListeners.hashchange ?? [])]) fn();
     },
     chooseForge(next: string) {
       const forgeSwitch = el("forge-switch");

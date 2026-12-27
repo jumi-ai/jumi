@@ -62,6 +62,7 @@ function buttonByText(root: FakeEl, text: string): FakeEl {
 function bootBoard(
   options: {
     wide?: boolean;
+    hash?: string;
     boardBody?: Record<string, unknown>;
     boardHttp?: number;
     codex?: Endpoint;
@@ -72,6 +73,7 @@ function bootBoard(
   const solSpec: Endpoint = options.sol ?? { http: 200, body: healthySol() };
   const page = bootBoardPage({
     wide: options.wide,
+    hash: options.hash,
     boardHttp: options.boardHttp,
     boardBody: options.boardBody ?? {
       forge: "gitea",
@@ -373,6 +375,93 @@ describe("board first screen", () => {
     expect(page.el("sol").style.display).toBe("none");
     // The hidden header link must not open the panel on the GitHub view.
     page.press(page.el("signin-link"));
+    expect(page.el("signin-panel").open).toBe(false);
+    expect(page.el("signin-panel").style.display).toBe("none");
+  });
+
+  test("runner-state sign-in links open the collapsed panel at the matching card", async () => {
+    const now = Date.now();
+    const knownState = (cooldowns: unknown[]) => ({
+      known: true,
+      available: true,
+      status: "known",
+      cooldowns,
+      quotaResets: [],
+      githubRateLimitWaits: { count: 0 },
+      githubAppWarnings: [],
+      githubAppSubscriptions: { status: "clean", warnings: [] },
+    });
+    const page = bootBoard({
+      boardBody: {
+        forge: "gitea",
+        catalog: "catalog123",
+        in_progress: [],
+        sitting: [],
+        needs_kick: [],
+        grant: "",
+        runnerState: knownState([
+          { role: "engine", runner: "opencode", reason: "credit", source: "default", untilMs: now + 3_600_000 },
+          { role: "worker", runner: "codex", reason: "auth", source: "credential", untilMs: now + 600_000 },
+        ]),
+        signInAnchors: { opencode: "#grok", codex: "#codex" },
+        peers: {
+          github: {
+            available: true,
+            forge: "github",
+            in_progress: [],
+            needs_kick: [],
+            sitting: [],
+            runnerState: knownState([
+              { role: "worker", runner: "codex", reason: "auth", source: "credential", untilMs: now + 600_000 },
+            ]),
+          },
+        },
+      },
+    });
+    await page.settle();
+    expect(page.el("signin-panel").open).toBe(false);
+    // Peer cooldowns offer no local sign-in link; the two local ones do.
+    const links = findAll(page.el("run-lists"), (node) => node.tag === "a" && node.textContent === "Runner sign-in");
+    expect(links.map((link) => link.href)).toEqual(["#grok", "#codex"]);
+    page.press(links[0]!);
+    expect(page.el("signin-panel").open).toBe(true);
+    expect(page.el("grok").scrolled).toBe(true);
+    page.el("signin-panel").open = false;
+    page.press(links[1]!);
+    expect(page.el("signin-panel").open).toBe(true);
+    expect(page.el("codex").scrolled).toBe(true);
+  });
+
+  test("sign-in hash targets open the panel on load and on hashchange, other hashes do not", async () => {
+    const page = bootBoard({ hash: "#codex" });
+    await page.settle();
+    expect(page.el("signin-panel").open).toBe(true);
+    expect(page.el("codex").scrolled).toBe(true);
+    page.el("signin-panel").open = false;
+    page.setHash("#grok");
+    expect(page.el("signin-panel").open).toBe(true);
+    expect(page.el("grok").scrolled).toBe(true);
+    page.el("signin-panel").open = false;
+    page.setHash("#needs-groups");
+    expect(page.el("signin-panel").open).toBe(false);
+  });
+
+  test("sign-in hash does not open local sign-in on the GitHub forge view", async () => {
+    const page = bootBoard({
+      hash: "#grok",
+      boardBody: {
+        forge: "github",
+        catalog: "catalog123",
+        in_progress: [],
+        sitting: [],
+        needs_kick: [],
+        grant: GRANT_TEXT,
+      },
+    });
+    await page.settle();
+    expect(page.el("signin-panel").open).toBe(false);
+    expect(page.el("signin-panel").style.display).toBe("none");
+    page.setHash("#codex");
     expect(page.el("signin-panel").open).toBe(false);
     expect(page.el("signin-panel").style.display).toBe("none");
   });

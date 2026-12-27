@@ -122,6 +122,19 @@ function updateBoardFirstScreen() {
 (function () {
   const link = $("signin-link");
   if (link) link.addEventListener("click", () => revealBoardSigninCard(null));
+  // Anchors into the collapsed panel (runner-state sign-in links, a
+  // bookmarked #grok/#codex/#sol, back/forward) only change the hash;
+  // route those hashes through the same opener as the header link.
+  function revealBoardSigninFromHash() {
+    try {
+      const loc = window.location;
+      const id = loc && typeof loc.hash === "string" ? loc.hash.replace(/^#/, "") : "";
+      if (id === "grok" || id === "codex" || id === "sol") revealBoardSigninCard(id);
+      else if (id === "signin-panel") revealBoardSigninCard(null);
+    } catch (e) {}
+  }
+  window.addEventListener("hashchange", revealBoardSigninFromHash);
+  revealBoardSigninFromHash();
   const previousRender = render;
   render = function () {
     previousRender();
