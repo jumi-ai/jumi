@@ -38,7 +38,7 @@ export const SOL_SIGNIN_CARD_HTML = `
 
 export const BOARD_SOL_SIGNIN_SCRIPT = `
 function mountSolSignIn() {
-  const client = { status: null, pollTimer: 0, starting: false, submitting: false };
+  const client = { status: null, pollTimer: 0, starting: false, submitting: false, savedRechecked: false };
   function els() {
     return {
       section: $("sol"),
@@ -108,7 +108,9 @@ function mountSolSignIn() {
     return "Callback was not accepted (" + status + ").";
   }
   function renderUnavailable(message) {
-    stopPoll();
+    // Keep rechecking: a transient control restart must clear this alert
+    // (and restore Start/Cancel) once control answers again.
+    schedulePoll();
     reportAlert(message);
     note(message);
     if (box.start) { box.start.style.display = "none"; box.start.disabled = true; }
@@ -188,8 +190,16 @@ function mountSolSignIn() {
       box.start.style.display = s.canStart === true ? "" : "none";
       box.start.disabled = !(s.canStart === true);
     }
-    if (waiting || attempt.state === "finishing") schedulePoll();
-    else stopPoll();
+    if (waiting || attempt.state === "finishing") {
+      client.savedRechecked = false;
+      schedulePoll();
+    } else if (attempt.state === "saved" && grant.state === "reauthorization_required" && !client.savedRechecked) {
+      // A just-saved sign-in can be reported before control reconsiders the
+      // old grant's death. One confirming recheck lets the alert and card
+      // clear together with "Sign-in: saved" instead of stranding both.
+      client.savedRechecked = true;
+      schedulePoll();
+    } else stopPoll();
   }
   async function fetchStatus(showErrors) {
     try {

@@ -36,6 +36,7 @@ import {
   durableSolGrantPath,
   readSolGrantFile,
   type SolControlRuntimeState,
+  setSolControlSnapshot,
   solRefreshTokenUrl,
   withSolControlLock,
   writeSolGrantDurably,
@@ -581,6 +582,25 @@ export function createSolSigninHandler(options: SolSigninOptions): (request: Req
     }
     const nowMs = now();
     pruneExpired(nowMs);
+    // Clear a recorded login death on read once the saved grant carries a
+    // different refresh token (a completed reauthorization): the same
+    // rotation check the Sol tick runs, applied here so a status reported
+    // after a fresh sign-in does not keep raising reauthorization_required
+    // until the next tick. A missing or unchanged refresh token keeps the
+    // death, so credential presence alone never reads as healthy.
+    if (
+      grant !== undefined &&
+      options.state.loginDead &&
+      options.state.deadRefreshHash &&
+      grant.refreshToken &&
+      refreshHash(grant.refreshToken) !== options.state.deadRefreshHash
+    ) {
+      options.state.loginDead = false;
+      options.state.loginDeadReason = undefined;
+      options.state.deadRefreshHash = undefined;
+      setSolControlSnapshot({ loginDead: false, loginDeadReason: undefined });
+      logger("sol sign-in: new Sol login detected; clearing login death");
+    }
     const saved = grant !== undefined;
     const bearerPublished =
       saved &&

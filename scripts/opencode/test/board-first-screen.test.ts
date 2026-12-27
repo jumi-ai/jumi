@@ -72,7 +72,7 @@ function bootBoard(
 ) {
   let codexSpec: Endpoint = options.codex ?? { http: 200, body: healthyCodex() };
   let grokSpec: Endpoint = options.grok ?? { http: 200, body: healthyCodex() };
-  const solSpec: Endpoint = options.sol ?? { http: 200, body: healthySol() };
+  let solSpec: Endpoint = options.sol ?? { http: 200, body: healthySol() };
   const page = bootBoardPage({
     wide: options.wide,
     hash: options.hash,
@@ -90,6 +90,20 @@ function bootBoard(
         return url.includes("provider=codex") ? codexSpec : grokSpec;
       }
       if (url === "/api/board/sol-signin/status") return solSpec;
+      if (url === "/api/board/sol-signin/start") {
+        return {
+          http: 200,
+          body: {
+            ok: true,
+            target: "control",
+            state: "waiting",
+            url: "https://auth.openai.com/api/accounts/authorize?state=s1",
+            redirectUri: "http://127.0.0.1:51000/auth/callback",
+            expiresAt: Date.now() + 600_000,
+          },
+        };
+      }
+      if (url === "/api/board/sol-signin/finish") return { http: 202, body: { ok: true, state: "finishing" } };
       return undefined;
     },
   });
@@ -100,6 +114,18 @@ function bootBoard(
     },
     setGrok(spec: Endpoint) {
       grokSpec = spec;
+    },
+    setSol(spec: Endpoint) {
+      solSpec = spec;
+    },
+    solPollPending() {
+      return page.timeouts.some((timer) => timer.ms === 4000);
+    },
+    async fireSolPoll() {
+      const timer = page.timeouts.find((candidate) => candidate.ms === 4000);
+      if (!timer) throw new Error("missing Sol poll timer");
+      timer.fn();
+      await page.settle();
     },
     statusCalls(provider: "grok" | "codex") {
       return page.calls.filter((call) => {
@@ -483,6 +509,85 @@ describe("board first screen", () => {
     page.press(buttonByText(alerts, "Show Sol sign-in"));
     expect(page.el("signin-panel").open).toBe(true);
     expect(page.el("sol").scrolled).toBe(true);
+  });
+
+  test("completing the Sol reauthorization clears the first-screen alert on the confirming recheck", async () => {
+    const reauthGrant = {
+      state: "reauthorization_required",
+      saved: true,
+      pending: false,
+      bearerPublished: false,
+      reason: "invalid_grant",
+    };
+    const page = bootBoard({
+      sol: { http: 200, body: { ...healthySol(), grant: reauthGrant, canStart: true } },
+    });
+    await page.settle();
+    const alerts = page.el("signin-alerts");
+    expect(alerts.hidden).toBe(false);
+    expect(alerts.textContent).toContain("Sol grant: reauthorization required");
+    expect(page.el("sol-grant-state").textContent).toContain("reauthorization required");
+
+    page.press(buttonByText(alerts, "Show Sol sign-in"));
+    expect(page.el("signin-panel").open).toBe(true);
+    page.press(page.el("sol-start"));
+    page.press(page.primary());
+    await page.settle();
+    expect(page.el("sol-result").hidden).toBe(false);
+
+    page.setSol({
+      http: 200,
+      body: { ...healthySol(), grant: reauthGrant, attempt: { state: "finishing" }, canStart: false },
+    });
+    const callback = "http://127.0.0.1:51000/auth/callback?code=secret&state=s1";
+    page.el("sol-callback").value = callback;
+    page.press(page.el("sol-submit"));
+    await page.settle();
+    const finishCall = page.calls.find((call) => call.url === "/api/board/sol-signin/finish");
+    expect(finishCall?.init?.method).toBe("POST");
+    expect(JSON.parse(String(finishCall?.init?.body))).toEqual({ url: callback });
+
+    // The first saved report still carries the stale reauthorization (control
+    // has not reconsidered the old grant yet): the alert stays next to
+    // "Sign-in: saved", and one confirming recheck is queued instead of
+    // stranding both until a full reload.
+    page.setSol({
+      http: 200,
+      body: { ...healthySol(), grant: reauthGrant, attempt: { state: "saved" }, canStart: true },
+    });
+    await page.fireSolPoll();
+    expect(page.el("sol-state").textContent).toBe("Sign-in: saved");
+    expect(page.el("sol-grant-state").textContent).toContain("reauthorization required");
+    expect(alerts.hidden).toBe(false);
+    expect(page.solPollPending()).toBe(true);
+
+    // The confirming recheck reads the healthy grant: alert and card clear
+    // together and polling stops.
+    page.setSol({ http: 200, body: { ...healthySol(), attempt: { state: "saved" } } });
+    await page.fireSolPoll();
+    expect(page.el("sol-state").textContent).toBe("Sign-in: saved");
+    expect(page.el("sol-grant-state").textContent).toBe("Sol grant: saved");
+    expect(alerts.hidden).toBe(true);
+    expect(alerts.textContent).not.toContain("reauthorization required");
+    expect(page.solPollPending()).toBe(false);
+  });
+
+  test("Sol control unavailable alert clears when the queued recheck finds control back", async () => {
+    const page = bootBoard({ sol: { http: 502, body: {} } });
+    await page.settle();
+    const alerts = page.el("signin-alerts");
+    expect(alerts.hidden).toBe(false);
+    expect(alerts.textContent).toContain("Control unavailable (502)");
+    expect(page.el("sol-start").style.display).toBe("none");
+    expect(page.solPollPending()).toBe(true);
+
+    page.setSol({ http: 200, body: healthySol() });
+    await page.fireSolPoll();
+    expect(alerts.hidden).toBe(true);
+    expect(alerts.textContent).not.toContain("Control unavailable");
+    expect(page.el("sol-grant-state").textContent).toBe("Sol grant: saved");
+    expect(page.el("sol-start").style.display).toBe("");
+    expect(page.solPollPending()).toBe(false);
   });
 
   test("GitHub forge view offers no local sign-in alerts or panel", async () => {
