@@ -396,7 +396,7 @@ describe("board rows needing a person (#1527)", () => {
     expect(JSON.stringify(payload)).not.toContain(EXPECTED);
   });
 
-  test("row prose stays in the inspector for rows that do not need a person", async () => {
+  test("row prose shows on the row and stays in the inspector for rows that do not need a person", async () => {
     const prose = "Review failed: long terminal ledger failure prose that stays in detail.";
     const page = bootPage({
       forge: "gitea",
@@ -420,7 +420,7 @@ describe("board rows needing a person (#1527)", () => {
     await page.settle();
     const row = page.rows().find((li) => li.dataset.key === "gitea/o/r/review#7");
     expect(row).toBeDefined();
-    expect(page.text(row!)).not.toContain(prose);
+    expect(page.text(row!)).toContain(prose);
     row!.emit("click");
     await page.settle();
     expect(page.text(page.el("inspector"))).toContain(prose);
