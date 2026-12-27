@@ -1026,7 +1026,7 @@ async function fetchPeerBoard(
       typeof body.forgeUrl === "string" && /^https?:\/\/[^/\s]/i.test(body.forgeUrl.trim())
         ? body.forgeUrl.trim()
         : undefined;
-    const runnerState = sanitizeBoardRunnerState(body.runnerState ?? body.runner_state ?? body.runners);
+    const runnerState = sanitizeBoardRunnerState(body.runnerState ?? body.runner_state);
     return {
       available: true,
       forge: PEER_FORGE,

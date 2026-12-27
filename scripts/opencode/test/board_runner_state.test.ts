@@ -33,6 +33,38 @@ async function seedQueuedWithError(store: MemoryReviewJobStore, prNumber: number
   row.error = error;
 }
 
+function emittedSummary(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    count: 0,
+    bounded: true,
+    exhaustive: false,
+    snapshotLimit: 500,
+    snapshotRows: 0,
+    resetAtMs: null,
+    resetAt: null,
+    latestResetAtMs: null,
+    latestResetAt: null,
+    resetUnknown: true,
+    unknownReset: true,
+    unknownResetCount: 0,
+    ...overrides,
+  };
+}
+
+function emittedRunnerState(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    known: true,
+    available: true,
+    status: "known",
+    cooldowns: [],
+    quotaResets: [],
+    githubRateLimitWaits: emittedSummary(),
+    githubAppWarnings: [],
+    githubAppSubscriptions: { status: "clean", warnings: [] },
+    ...overrides,
+  };
+}
+
 function pageScript(html: string): string {
   const start = html.indexOf("<script>");
   const end = html.lastIndexOf("</script>");
@@ -371,8 +403,7 @@ describe("board runner state (#1524)", () => {
       in_progress: [],
       needs_kick: [],
       sitting: [],
-      runnerState: {
-        known: true,
+      runnerState: emittedRunnerState({
         cooldowns: [
           {
             role: "engine",
@@ -380,13 +411,38 @@ describe("board runner state (#1524)", () => {
             reason: "credit",
             source: "parsed",
             untilMs: now + 600_000,
+            until: new Date(now + 600_000).toISOString(),
+            remainingMs: 600_000,
+            attention: true,
             fingerprint: "must-not-pass",
           },
         ],
-        quotaResets: [{ runner: "opencode", resetAtSeconds: Math.floor((now + 3_600_000) / 1000) }],
-        githubRateLimitWaits: { count: 2, resetAtMs: now + 1_200_000 },
+        quotaResets: [
+          {
+            runner: "opencode",
+            resetAtSeconds: Math.floor((now + 3_600_000) / 1000),
+            resetAtMs: now + 3_600_000,
+            resetAt: new Date(now + 3_600_000).toISOString(),
+            remainingMs: 3_600_000,
+          },
+        ],
+        githubRateLimitWaits: emittedSummary({
+          count: 2,
+          snapshotRows: 2,
+          resetAtMs: now + 1_200_000,
+          resetAt: new Date(now + 1_200_000).toISOString(),
+          latestResetAtMs: now + 1_200_000,
+          latestResetAt: new Date(now + 1_200_000).toISOString(),
+          resetUnknown: false,
+          unknownReset: false,
+          unknownResetCount: 0,
+        }),
         githubAppWarnings: ['github app not subscribed to "status": wake will not fire'],
-      },
+        githubAppSubscriptions: {
+          status: "warning",
+          warnings: ['github app not subscribed to "status": wake will not fire'],
+        },
+      }),
     };
     const fetchFn = (async () =>
       new Response(JSON.stringify(peerBody), {
@@ -439,6 +495,39 @@ describe("board runner state (#1524)", () => {
     expect(missingState.known).toBe(false);
     expect(missingState.cooldowns).toBeUndefined();
 
+    const partialPeer = (async () =>
+      new Response(
+        JSON.stringify({
+          forge: "github",
+          in_progress: [],
+          needs_kick: [],
+          sitting: [],
+          runnerState: {
+            known: true,
+            status: "known",
+            cooldowns: [],
+            quotaResets: [],
+            githubRateLimitWaits: emittedSummary(),
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )) as unknown as typeof fetch;
+    const partialHandler = createBoardFetchHandler({
+      store: new MemoryReviewJobStore(),
+      getGrantNotice: () => undefined,
+      logger: () => {},
+      peerUrl: "https://peer.internal/board",
+      peerToken: PEER_TOKEN,
+      fetchFn: partialPeer,
+    });
+    const partial = await jsonBody(await partialHandler(boardRequest("/api/board", EDGE_HEADERS)));
+    const partialState = (partial.peers as Record<string, Record<string, unknown>>)[PEER_FORGE]?.runnerState as {
+      known: boolean;
+      cooldowns?: unknown[];
+    };
+    expect(partialState.known).toBe(false);
+    expect(partialState.cooldowns).toBeUndefined();
+
     const unavailable = createBoardFetchHandler({
       store: new MemoryReviewJobStore(),
       getGrantNotice: () => undefined,
@@ -453,8 +542,7 @@ describe("board runner state (#1524)", () => {
 
   test("page renders cooldown, timed quota wait, bounded rate-limit summary, warnings, and unknown peer", async () => {
     const now = Date.now();
-    const localState = {
-      known: true,
+    const localState = emittedRunnerState({
       cooldowns: [
         {
           role: "engine",
@@ -490,15 +578,20 @@ describe("board runner state (#1524)", () => {
         },
       ],
       quotaResets: [{ runner: "opencode", resetAtMs: now + 7_200_000, resetAtSeconds: 0, remainingMs: 7_200_000 }],
-      githubRateLimitWaits: {
+      githubRateLimitWaits: emittedSummary({
         count: 3,
-        bounded: true,
+        snapshotRows: 3,
         resetAtMs: now + 1_800_000,
+        resetAt: new Date(now + 1_800_000).toISOString(),
+        latestResetAtMs: now + 1_800_000,
+        latestResetAt: new Date(now + 1_800_000).toISOString(),
         resetUnknown: false,
-      },
+        unknownReset: false,
+        unknownResetCount: 0,
+      }),
       githubAppWarnings: ["github app subscriptions unreadable"],
       githubAppSubscriptions: { status: "unreadable", warnings: ["github app subscriptions unreadable"] },
-    };
+    });
     const payload = {
       forge: "gitea",
       catalog: BOARD_KICK_CATALOG_VERSION,
@@ -514,8 +607,7 @@ describe("board runner state (#1524)", () => {
           in_progress: [],
           needs_kick: [],
           sitting: [],
-          runnerState: {
-            known: true,
+          runnerState: emittedRunnerState({
             cooldowns: [
               {
                 role: "worker",
@@ -525,10 +617,14 @@ describe("board runner state (#1524)", () => {
                 untilMs: now + 600_000,
               },
             ],
-            quotaResets: [],
-            githubRateLimitWaits: { count: 2, resetUnknown: true, resetAtMs: null },
-            githubAppWarnings: [],
-          },
+            githubRateLimitWaits: emittedSummary({
+              count: 2,
+              snapshotRows: 2,
+              resetUnknown: true,
+              unknownReset: true,
+              unknownResetCount: 2,
+            }),
+          }),
         },
       },
     };
@@ -564,8 +660,7 @@ describe("board runner state (#1524)", () => {
       in_progress: [],
       needs_kick: [],
       sitting: [],
-      runnerState: {
-        known: true,
+      runnerState: emittedRunnerState({
         cooldowns: [
           {
             role: "engine",
@@ -575,14 +670,12 @@ describe("board runner state (#1524)", () => {
             untilMs: now + 3_600_000,
           },
         ],
-        quotaResets: [],
-        githubRateLimitWaits: { count: 0 },
-        githubAppWarnings: [],
-      },
+      }),
       peers: { github: { available: true, forge: "github", in_progress: [], needs_kick: [], sitting: [] } },
     });
     expect(emptyWithCredit.lists.textContent).toContain("cooldowns are active");
     expect(emptyWithCredit.lists.textContent).not.toContain("None — nothing running or queued");
+    expect(emptyWithCredit.lists.textContent).not.toContain("Runner sign-in");
 
     const unknownPeer = await renderPage({
       forge: "gitea",
@@ -590,13 +683,7 @@ describe("board runner state (#1524)", () => {
       in_progress: [],
       needs_kick: [],
       sitting: [],
-      runnerState: {
-        known: true,
-        cooldowns: [],
-        quotaResets: [],
-        githubRateLimitWaits: { count: 0 },
-        githubAppWarnings: [],
-      },
+      runnerState: emittedRunnerState(),
       peers: { github: { available: false, forge: "github" } },
     });
     expect(unknownPeer.lists.textContent).toContain("runner state unknown");
@@ -609,13 +696,7 @@ describe("board runner state (#1524)", () => {
       in_progress: [],
       needs_kick: [],
       sitting: [],
-      runnerState: {
-        known: true,
-        cooldowns: [],
-        quotaResets: [],
-        githubRateLimitWaits: { count: 0 },
-        githubAppWarnings: [],
-      },
+      runnerState: emittedRunnerState(),
       peers: {
         github: {
           available: true,
@@ -623,13 +704,7 @@ describe("board runner state (#1524)", () => {
           in_progress: [],
           needs_kick: [],
           sitting: [],
-          runnerState: {
-            known: true,
-            cooldowns: [],
-            quotaResets: [],
-            githubRateLimitWaits: { count: 0 },
-            githubAppWarnings: [],
-          },
+          runnerState: emittedRunnerState(),
         },
       },
     });

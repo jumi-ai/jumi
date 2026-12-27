@@ -12,13 +12,16 @@ export const BOARD_RUNNER_STATE_SCRIPT = `
 // rate-limit summary, and standing subscription warnings; unknown stays unknown.
 function runnerStateIsKnown(state) {
   if (!state || typeof state !== "object") return false;
-  if (state.known === false || state.available === false || state.status === "unknown") return false;
-  return true;
+  if (state.known !== true || state.available !== true || state.status !== "known") return false;
+  if (!Array.isArray(state.cooldowns) || !Array.isArray(state.quotaResets)) return false;
+  if (!state.githubRateLimitWaits || typeof state.githubRateLimitWaits !== "object") return false;
+  if (!Array.isArray(state.githubAppWarnings)) return false;
+  return Boolean(state.githubAppSubscriptions) && typeof state.githubAppSubscriptions === "object";
 }
 function runnerStateFactories(data) {
   const out = [];
   const localForge = data.forge || "gitea";
-  const localState = data.runnerState || data.runner_state || data.runners || null;
+  const localState = data.runnerState || data.runner_state || null;
   out.push({ forge: localForge, local: true, available: true, state: localState });
   const peers = data.peers && typeof data.peers === "object" ? data.peers : {};
   for (const key of Object.keys(peers)) {
@@ -26,7 +29,7 @@ function runnerStateFactories(data) {
     if (!peer || typeof peer !== "object") continue;
     const forge = typeof peer.forge === "string" && peer.forge.trim() !== "" ? peer.forge : key;
     const available = peer.available !== false;
-    const state = available ? (peer.runnerState || peer.runner_state || peer.runners || null) : null;
+    const state = available ? (peer.runnerState || peer.runner_state || null) : null;
     out.push({ forge, local: false, available, state });
   }
   return out;
@@ -39,14 +42,11 @@ function runnerStateForFactory(data, forge) {
   return { forge, local: false, available: false, state: null };
 }
 function cooldownRemainingMs(cooldown) {
-  if (typeof cooldown.untilMs === "number" && isFinite(cooldown.untilMs)) return cooldown.untilMs - Date.now();
-  if (typeof cooldown.remainingMs === "number" && isFinite(cooldown.remainingMs)) return cooldown.remainingMs;
-  return 0;
+  return typeof cooldown.untilMs === "number" && isFinite(cooldown.untilMs) ? cooldown.untilMs - Date.now() : 0;
 }
 function quotaResetRemainingMs(row) {
   if (typeof row.resetAtMs === "number" && isFinite(row.resetAtMs)) return row.resetAtMs - Date.now();
   if (typeof row.resetAtSeconds === "number" && isFinite(row.resetAtSeconds)) return row.resetAtSeconds * 1000 - Date.now();
-  if (typeof row.remainingMs === "number" && isFinite(row.remainingMs)) return row.remainingMs;
   return 0;
 }
 function runnerCooldownList(state) {
@@ -68,11 +68,7 @@ function runnerQuotaResetList(state) {
   return list;
 }
 function runnerSubscriptionWarnings(state) {
-  if (!state || typeof state !== "object") return [];
-  if (Array.isArray(state.githubAppWarnings) && state.githubAppWarnings.length > 0) return state.githubAppWarnings;
-  const subs = state.githubAppSubscriptions;
-  if (subs && typeof subs === "object" && Array.isArray(subs.warnings)) return subs.warnings;
-  return [];
+  return state && typeof state === "object" && Array.isArray(state.githubAppWarnings) ? state.githubAppWarnings : [];
 }
 function runnerStateActiveCount(state) {
   if (!runnerStateIsKnown(state)) return 0;
@@ -119,17 +115,11 @@ function runnerSignInHref(data, info, cooldown) {
   const dataForge = String(data.forge || "gitea").toLowerCase();
   if (String(info.forge || "").toLowerCase() !== dataForge) return "";
   if (dataForge === "github") return "";
-  if (typeof state !== "undefined" && state && String(state.forge || "").toLowerCase() === "github") return "";
+  const anchors = data.signInAnchors;
+  if (!anchors || typeof anchors !== "object") return "";
   const runner = typeof cooldown.runner === "string" ? cooldown.runner : "";
-  const anchors = data.signInAnchors || data.sign_in_anchors;
-  if (anchors && typeof anchors === "object") {
-    const mapped = anchors[runner];
-    return typeof mapped === "string" && mapped.charAt(0) === "#" ? mapped : "";
-  }
-  const name = runner.toLowerCase();
-  if (name.indexOf("codex") !== -1) return "#codex";
-  if (name.indexOf("xai") !== -1 || name.indexOf("grok") !== -1 || name.indexOf("opencode") !== -1) return "#grok";
-  return "";
+  const mapped = anchors[runner];
+  return typeof mapped === "string" && mapped.charAt(0) === "#" ? mapped : "";
 }
 function formatRunnerCooldown(cooldown) {
   const ms = cooldownRemainingMs(cooldown);
@@ -155,12 +145,8 @@ function formatGithubRateLimitSummary(summary) {
   if (!summary || typeof summary !== "object") return "";
   const count = typeof summary.count === "number" && isFinite(summary.count) ? summary.count : 0;
   if (!(count > 0)) return "";
-  let resetAt = null;
-  if (typeof summary.resetAtMs === "number" && isFinite(summary.resetAtMs)) resetAt = summary.resetAtMs;
-  else if (typeof summary.latestResetAtMs === "number" && isFinite(summary.latestResetAtMs)) resetAt = summary.latestResetAtMs;
-  else if (typeof summary.resetAt === "string" && !isNaN(Date.parse(summary.resetAt))) resetAt = Date.parse(summary.resetAt);
-  else if (typeof summary.latestResetAt === "string" && !isNaN(Date.parse(summary.latestResetAt))) resetAt = Date.parse(summary.latestResetAt);
-  const unknown = summary.resetUnknown === true || summary.unknownReset === true || resetAt == null;
+  const resetAt = typeof summary.resetAtMs === "number" && isFinite(summary.resetAtMs) ? summary.resetAtMs : null;
+  const unknown = summary.resetUnknown === true || resetAt == null;
   let text = "GitHub rate-limit waits: " + count + " affected in the bounded in-flight snapshot (not exhaustive)";
   if (unknown) text += " · reset unknown";
   else text += " · latest known reset " + new Date(resetAt).toISOString();
@@ -192,8 +178,8 @@ function renderRunnerState(lists, data) {
     const resets = runnerQuotaResetList(state);
     const summaryText = formatGithubRateLimitSummary(state.githubRateLimitWaits);
     const warnings = runnerSubscriptionWarnings(state);
-    const subs = state.githubAppSubscriptions && typeof state.githubAppSubscriptions === "object" ? state.githubAppSubscriptions : null;
-    const unreadable = (subs && subs.status === "unreadable") || warnings.some((line) => /unreadable/i.test(String(line)));
+    const subs = state.githubAppSubscriptions;
+    const unreadable = subs.status === "unreadable" || warnings.some((line) => /unreadable/i.test(String(line)));
     if (cooldowns.length === 0 && resets.length === 0 && summaryText === "" && warnings.length === 0) continue;
     const title = document.createElement("div");
     title.className = "sub";

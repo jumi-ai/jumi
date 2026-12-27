@@ -114,8 +114,54 @@ function safeRunnerName(raw: unknown): string | undefined {
   return trimmed.slice(0, 200);
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
 function isoFromMs(ms: number | null): string | null {
   return ms != null && Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+function buildCooldown(
+  role: "engine" | "worker",
+  raw: { runner?: unknown; untilMs?: unknown; reason?: unknown; source?: unknown },
+  nowMs: number
+): BoardRunnerCooldown | undefined {
+  const runner = safeRunnerName(raw.runner);
+  const untilMs = typeof raw.untilMs === "number" ? raw.untilMs : Number(raw.untilMs);
+  if (!runner || !Number.isFinite(untilMs) || untilMs <= nowMs) return undefined;
+  const reason = normalizeReason(raw.reason);
+  return {
+    role,
+    runner,
+    reason,
+    source: normalizeSource(raw.source),
+    untilMs,
+    until: new Date(untilMs).toISOString(),
+    remainingMs: untilMs - nowMs,
+    attention: reason === "credit" || reason === "auth",
+  };
+}
+
+function buildQuotaReset(
+  raw: { runner?: unknown; resetAtSeconds?: unknown; resetAtMs?: unknown },
+  nowMs: number
+): BoardRunnerQuotaReset | undefined {
+  const runner = safeRunnerName(raw.runner);
+  let resetAtMs: number | undefined;
+  if (typeof raw.resetAtMs === "number" && Number.isFinite(raw.resetAtMs) && raw.resetAtMs > 0) {
+    resetAtMs = Math.trunc(raw.resetAtMs);
+  } else if (typeof raw.resetAtSeconds === "number" && Number.isFinite(raw.resetAtSeconds) && raw.resetAtSeconds > 0) {
+    resetAtMs = Math.trunc(raw.resetAtSeconds * 1000);
+  }
+  if (!runner || resetAtMs == null || resetAtMs <= nowMs) return undefined;
+  return {
+    runner,
+    resetAtSeconds: Math.floor(resetAtMs / 1000),
+    resetAtMs,
+    resetAt: new Date(resetAtMs).toISOString(),
+    remainingMs: resetAtMs - nowMs,
+  };
 }
 
 /** Stable unknown marker: never carries zero counts that look healthy. */
@@ -255,27 +301,9 @@ export async function collectBoardRunnerState(input: CollectBoardRunnerStateInpu
       for (const role of ["engine", "worker"] as const) {
         const rows = await store.listRunnerCooldowns(role);
         for (const row of Array.isArray(rows) ? rows : []) {
-          if (!row || typeof row !== "object") continue;
-          const rec = row as {
-            runner?: unknown;
-            untilMs?: unknown;
-            reason?: unknown;
-            source?: unknown;
-          };
-          const runner = safeRunnerName(rec.runner);
-          const untilMs = typeof rec.untilMs === "number" ? rec.untilMs : Number(rec.untilMs);
-          if (!runner || !Number.isFinite(untilMs) || untilMs <= nowMs) continue;
-          const reason = normalizeReason(rec.reason);
-          cooldowns.push({
-            role,
-            runner,
-            reason,
-            source: normalizeSource(rec.source),
-            untilMs,
-            until: new Date(untilMs).toISOString(),
-            remainingMs: untilMs - nowMs,
-            attention: reason === "credit" || reason === "auth",
-          });
+          if (!isRecord(row)) continue;
+          const cooldown = buildCooldown(role, row, nowMs);
+          if (cooldown) cooldowns.push(cooldown);
         }
       }
     }
@@ -285,20 +313,9 @@ export async function collectBoardRunnerState(input: CollectBoardRunnerStateInpu
     if (typeof store.getRunnerQuotaResets === "function") {
       const rows = await store.getRunnerQuotaResets();
       for (const row of Array.isArray(rows) ? rows : []) {
-        if (!row || typeof row !== "object") continue;
-        const rec = row as { runner?: unknown; resetAtSeconds?: unknown };
-        const runner = safeRunnerName(rec.runner);
-        const seconds = typeof rec.resetAtSeconds === "number" ? rec.resetAtSeconds : Number(rec.resetAtSeconds);
-        if (!runner || !Number.isFinite(seconds) || seconds <= 0) continue;
-        const resetAtMs = Math.trunc(seconds * 1000);
-        if (resetAtMs <= nowMs) continue;
-        quotaResets.push({
-          runner,
-          resetAtSeconds: Math.trunc(seconds),
-          resetAtMs,
-          resetAt: new Date(resetAtMs).toISOString(),
-          remainingMs: resetAtMs - nowMs,
-        });
+        if (!isRecord(row)) continue;
+        const reset = buildQuotaReset(row, nowMs);
+        if (reset) quotaResets.push(reset);
       }
     }
     quotaResets.sort((a, b) => a.runner.localeCompare(b.runner));
@@ -322,175 +339,89 @@ export async function collectBoardRunnerState(input: CollectBoardRunnerStateInpu
 
 /**
  * Validate a peer's runner state before preserving it on the combined board.
- * Untrusted fields (fingerprints, raw errors, arbitrary links, expired rows)
- * are dropped; a missing or malformed state becomes explicit unknown.
+ * Accepts only the shape `collectBoardRunnerState` emits (plus the explicit
+ * unknown marker); anything else becomes explicit unknown instead of an
+ * empty clean list. Untrusted extras such as fingerprints and raw errors are
+ * dropped and expired rows are discarded.
  */
 export function sanitizeBoardRunnerState(value: unknown, nowMs = Date.now()): BoardRunnerState {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return unknownBoardRunnerState("runner state omitted");
-  }
-  const rec = value as Record<string, unknown>;
-  if (rec.known === false || rec.available === false || rec.status === "unknown") {
+  if (!isRecord(value)) return unknownBoardRunnerState("runner state omitted");
+  if (value.known === false || value.available === false || value.status === "unknown") {
     return unknownBoardRunnerState("runner state unknown");
   }
-  const hasRecognized =
-    rec.known === true ||
-    rec.available === true ||
-    rec.status === "known" ||
-    Array.isArray(rec.cooldowns) ||
-    Array.isArray(rec.quotaResets) ||
-    rec.githubRateLimitWaits != null ||
-    Array.isArray(rec.githubAppWarnings) ||
-    rec.githubAppSubscriptions != null;
-  if (!hasRecognized) return unknownBoardRunnerState("runner state omitted");
+  const summary = value.githubRateLimitWaits;
+  const subs = value.githubAppSubscriptions;
+  if (
+    value.known !== true ||
+    value.available !== true ||
+    value.status !== "known" ||
+    !Array.isArray(value.cooldowns) ||
+    !Array.isArray(value.quotaResets) ||
+    !isRecord(summary) ||
+    typeof summary.count !== "number" ||
+    !Number.isFinite(summary.count) ||
+    summary.count < 0 ||
+    typeof summary.snapshotRows !== "number" ||
+    !Number.isFinite(summary.snapshotRows) ||
+    summary.snapshotRows < 0 ||
+    !(summary.resetAtMs === null || (typeof summary.resetAtMs === "number" && Number.isFinite(summary.resetAtMs))) ||
+    typeof summary.unknownResetCount !== "number" ||
+    !Number.isFinite(summary.unknownResetCount) ||
+    summary.unknownResetCount < 0 ||
+    !Array.isArray(value.githubAppWarnings) ||
+    !isRecord(subs) ||
+    (subs.status !== "clean" && subs.status !== "warning" && subs.status !== "unreadable" && subs.status !== "unknown")
+  ) {
+    return unknownBoardRunnerState("runner state omitted");
+  }
 
   const cooldowns: BoardRunnerCooldown[] = [];
-  for (const entry of Array.isArray(rec.cooldowns) ? rec.cooldowns : []) {
-    if (!entry || typeof entry !== "object") continue;
-    const row = entry as Record<string, unknown>;
-    const role = row.role === "engine" || row.role === "worker" ? row.role : undefined;
-    const runner = safeRunnerName(row.runner);
-    const untilMs = typeof row.untilMs === "number" ? row.untilMs : Number(row.untilMs);
-    if (!role || !runner || !Number.isFinite(untilMs) || untilMs <= nowMs) continue;
-    const reason = normalizeReason(row.reason);
-    cooldowns.push({
-      role,
-      runner,
-      reason,
-      source: normalizeSource(row.source),
-      untilMs,
-      until: new Date(untilMs).toISOString(),
-      remainingMs: untilMs - nowMs,
-      attention: reason === "credit" || reason === "auth",
-    });
+  for (const entry of value.cooldowns) {
+    if (!isRecord(entry)) continue;
+    const role = entry.role === "engine" || entry.role === "worker" ? entry.role : undefined;
+    if (!role) continue;
+    const cooldown = buildCooldown(role, entry, nowMs);
+    if (cooldown) cooldowns.push(cooldown);
   }
   cooldowns.sort((a, b) => `${a.role}\0${a.runner}`.localeCompare(`${b.role}\0${b.runner}`));
 
   const quotaResets: BoardRunnerQuotaReset[] = [];
-  for (const entry of Array.isArray(rec.quotaResets) ? rec.quotaResets : []) {
-    if (!entry || typeof entry !== "object") continue;
-    const row = entry as Record<string, unknown>;
-    const runner = safeRunnerName(row.runner);
-    const secondsRaw = row.resetAtSeconds;
-    const msRaw = row.resetAtMs ?? row.reset_at_ms;
-    let resetAtMs: number | undefined;
-    if (typeof secondsRaw === "number" && Number.isFinite(secondsRaw) && secondsRaw > 0) {
-      resetAtMs = Math.trunc(secondsRaw * 1000);
-    } else if (typeof msRaw === "number" && Number.isFinite(msRaw) && msRaw > 0) {
-      resetAtMs = Math.trunc(msRaw);
-    } else if (typeof msRaw === "string" || typeof row.resetAt === "string") {
-      const parsed = Date.parse(typeof msRaw === "string" ? msRaw : (row.resetAt as string));
-      if (Number.isFinite(parsed)) resetAtMs = parsed;
-    }
-    if (!runner || resetAtMs == null || resetAtMs <= nowMs) continue;
-    quotaResets.push({
-      runner,
-      resetAtSeconds: Math.floor(resetAtMs / 1000),
-      resetAtMs,
-      resetAt: new Date(resetAtMs).toISOString(),
-      remainingMs: resetAtMs - nowMs,
-    });
+  for (const entry of value.quotaResets) {
+    if (!isRecord(entry)) continue;
+    const reset = buildQuotaReset(entry, nowMs);
+    if (reset) quotaResets.push(reset);
   }
   quotaResets.sort((a, b) => a.runner.localeCompare(b.runner));
 
-  const rawSummary = rec.githubRateLimitWaits ?? rec.githubRateLimitSummary ?? rec.githubRateLimit;
-  let githubRateLimitWaits: BoardGithubRateLimitSummary = summarizeGithubRateLimits({
-    waits: [],
-    snapshotRows: 0,
-    limit: BOARD_RUNNER_INFLIGHT_LIMIT,
-  });
-  if (Array.isArray(rawSummary)) {
-    const entries = rawSummary.filter(
-      (entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === "object"
-    );
-    const spacing = entries
-      .map((entry) => entry.resetAtMs ?? entry.reset_at_ms ?? entry.resetAt)
-      .map((value) => (typeof value === "number" ? value : typeof value === "string" ? Date.parse(value) : Number.NaN))
-      .filter((value) => Number.isFinite(value) && value > 0) as number[];
-    const latest = spacing.length > 0 ? Math.max(...spacing) : null;
-    githubRateLimitWaits = {
-      count: entries.length,
-      bounded: true,
-      exhaustive: false,
-      snapshotLimit: BOARD_RUNNER_INFLIGHT_LIMIT,
-      snapshotRows: entries.length,
-      resetAtMs: latest,
-      resetAt: isoFromMs(latest),
-      latestResetAtMs: latest,
-      latestResetAt: isoFromMs(latest),
-      resetUnknown: latest == null,
-      unknownReset: latest == null,
-      unknownResetCount: entries.filter(
-        (entry) => entry.resetAtMs == null && entry.reset_at_ms == null && entry.resetAt == null
-      ).length,
-    };
-  } else if (rawSummary && typeof rawSummary === "object") {
-    const summary = rawSummary as Record<string, unknown>;
-    const countRaw = summary.count;
-    const count = typeof countRaw === "number" && Number.isFinite(countRaw) && countRaw >= 0 ? Math.trunc(countRaw) : 0;
-    let resetAtMs: number | null = null;
-    const candidates = [summary.resetAtMs, summary.latestResetAtMs, summary.reset_at_ms, summary.latest_reset_at_ms];
-    for (const candidate of candidates) {
-      if (typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0) {
-        resetAtMs = candidate;
-        break;
-      }
-    }
-    if (resetAtMs == null) {
-      for (const candidate of [summary.resetAt, summary.latestResetAt, summary.reset_at]) {
-        if (typeof candidate === "string") {
-          const parsed = Date.parse(candidate);
-          if (Number.isFinite(parsed)) {
-            resetAtMs = parsed;
-            break;
-          }
-        }
-      }
-    }
-    const unknownResetCountRaw = summary.unknownResetCount;
-    const unknownResetCount =
-      typeof unknownResetCountRaw === "number" && Number.isFinite(unknownResetCountRaw) && unknownResetCountRaw >= 0
-        ? Math.trunc(unknownResetCountRaw)
-        : resetAtMs == null
-          ? count
-          : 0;
-    githubRateLimitWaits = {
-      count,
-      bounded: true,
-      exhaustive: false,
-      snapshotLimit: BOARD_RUNNER_INFLIGHT_LIMIT,
-      snapshotRows:
-        typeof summary.snapshotRows === "number" && Number.isFinite(summary.snapshotRows)
-          ? Math.max(0, Math.trunc(summary.snapshotRows))
-          : 0,
-      resetAtMs,
-      resetAt: isoFromMs(resetAtMs),
-      latestResetAtMs: resetAtMs,
-      latestResetAt: isoFromMs(resetAtMs),
-      resetUnknown: resetAtMs == null,
-      unknownReset: resetAtMs == null,
-      unknownResetCount,
-    };
-  }
+  const resetAtMs =
+    typeof summary.resetAtMs === "number" && summary.resetAtMs > 0 ? Math.trunc(summary.resetAtMs) : null;
+  const githubRateLimitWaits: BoardGithubRateLimitSummary = {
+    count: Math.trunc(summary.count),
+    bounded: true,
+    exhaustive: false,
+    snapshotLimit: BOARD_RUNNER_INFLIGHT_LIMIT,
+    snapshotRows: Math.trunc(summary.snapshotRows),
+    resetAtMs,
+    resetAt: isoFromMs(resetAtMs),
+    latestResetAtMs: resetAtMs,
+    latestResetAt: isoFromMs(resetAtMs),
+    resetUnknown: resetAtMs == null,
+    unknownReset: resetAtMs == null,
+    unknownResetCount: Math.trunc(summary.unknownResetCount),
+  };
 
   const warnings = sanitizeGithubAppWarnings(
-    Array.isArray(rec.githubAppWarnings)
-      ? rec.githubAppWarnings.filter((line): line is string => typeof line === "string")
-      : Array.isArray((rec.githubAppSubscriptions as { warnings?: unknown } | undefined)?.warnings)
-        ? (rec.githubAppSubscriptions as { warnings: string[] }).warnings
-        : []
+    value.githubAppWarnings.filter((line): line is string => typeof line === "string")
   );
-  const subRaw = rec.githubAppSubscriptions as { status?: unknown } | undefined;
+  const subStatus = subs.status;
   const status =
-    subRaw?.status === "unreadable" || warnings.some((line) => /unreadable/i.test(line))
+    subStatus === "unreadable" || warnings.some((line) => /unreadable/i.test(line))
       ? "unreadable"
-      : subRaw?.status === "warning" || warnings.length > 0
+      : subStatus === "warning" || warnings.length > 0
         ? "warning"
-        : subRaw?.status === "clean"
+        : subStatus === "clean"
           ? "clean"
-          : subRaw?.status === "unknown"
-            ? "unknown"
-            : "clean";
+          : "unknown";
   return {
     known: true,
     available: true,
