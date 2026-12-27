@@ -66,10 +66,12 @@ function bootBoard(
     boardBody?: Record<string, unknown>;
     boardHttp?: number;
     codex?: Endpoint;
+    grok?: Endpoint;
     sol?: Endpoint;
   } = {}
 ) {
   let codexSpec: Endpoint = options.codex ?? { http: 200, body: healthyCodex() };
+  let grokSpec: Endpoint = options.grok ?? { http: 200, body: healthyCodex() };
   const solSpec: Endpoint = options.sol ?? { http: 200, body: healthySol() };
   const page = bootBoardPage({
     wide: options.wide,
@@ -85,7 +87,7 @@ function bootBoard(
     },
     fetchHandler(url) {
       if (url.startsWith("/api/board/device-login/status")) {
-        return url.includes("provider=codex") ? codexSpec : { http: 200, body: healthyCodex() };
+        return url.includes("provider=codex") ? codexSpec : grokSpec;
       }
       if (url === "/api/board/sol-signin/status") return solSpec;
       return undefined;
@@ -95,6 +97,9 @@ function bootBoard(
     ...page,
     setCodex(spec: Endpoint) {
       codexSpec = spec;
+    },
+    setGrok(spec: Endpoint) {
+      grokSpec = spec;
     },
     statusCalls(provider: "grok" | "codex") {
       return page.calls.filter((call) => {
@@ -259,6 +264,57 @@ describe("board first screen", () => {
     expect(page.el("codex-note").textContent).toContain("Codex login dead");
     expect(page.el("codex-note").textContent).toContain("refresh_token_reused");
     expect(page.el("signin-alerts").textContent).toContain("refresh_token_reused");
+  });
+
+  test("Grok Check on control does not report control's Codex loginDead as a Grok alert", async () => {
+    // Control's status carries loginDead (its Codex flag) with no provider
+    // tag and hasXaiRunner false. Typing control into the Grok card must
+    // show only the Grok unavailable note, never a Grok dead-login alert.
+    const page = bootBoard({
+      grok: {
+        http: 200,
+        body: {
+          available: true,
+          state: "signed-in",
+          hasXaiRunner: false,
+          hasCodexRunner: true,
+          authPresent: true,
+          codexAuthPresent: true,
+          leased: false,
+          loginDead: true,
+          loginDeadReason: "refresh_token_reused",
+        },
+      },
+    });
+    await page.settle();
+    expect(page.el("signin-alerts").hidden).toBe(true);
+    page.el("grok-role").value = "control";
+    page.el("grok-ordinal").value = "control";
+    page.press(page.el("grok-check"));
+    await page.settle();
+    const grokCalls = page.statusCalls("grok");
+    expect(grokCalls).toHaveLength(1);
+    expect(grokCalls[0]?.url).toBe("/api/board/device-login/status?ordinal=control&role=control");
+    const alerts = page.el("signin-alerts");
+    expect(alerts.hidden).toBe(true);
+    expect(alerts.textContent).not.toContain("login dead");
+    expect(alerts.textContent).not.toContain("refresh_token_reused");
+    expect(page.el("grok-note").textContent).toContain("Grok sign-in is unavailable on this ordinal");
+    expect(page.el("grok-note").textContent).not.toContain("login dead");
+    expect(page.el("grok-start").style.display).toBe("none");
+
+    // The same flag on the Codex mount still surfaces: suppression here is
+    // the Grok/no-runner case, not the dead-login alert itself.
+    page.setCodex({
+      http: 200,
+      body: { ...healthyCodex(), state: "error", loginDead: true, loginDeadReason: "refresh_token_reused" },
+    });
+    page.press(page.el("codex-check"));
+    await page.settle();
+    expect(page.el("signin-alerts").hidden).toBe(false);
+    expect(page.el("signin-alerts").textContent).toContain("Codex login dead");
+    expect(page.el("signin-alerts").textContent).toContain("refresh_token_reused");
+    expect(page.el("signin-alerts").textContent).not.toContain("Grok login dead");
   });
 
   test("dead Codex flag is suppressed only while waiting; signed-in still reporting it shows the alert", async () => {

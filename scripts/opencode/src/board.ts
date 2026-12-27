@@ -2210,24 +2210,31 @@ function mountDeviceLogin(cfg) {
       box.result.hidden = true;
       return;
     }
-    const deadReason = typeof status.loginDeadReason === "string" ? status.loginDeadReason.trim() : "";
-    const deadLabel = cfg.id === "codex" ? "Codex" : "Grok";
-    // loginDead can stay set in control while a fresh sign-in is waiting;
-    // suppress only then. A completed sign-in does not suppress it: control
-    // clears a stale flag when the refresh token rotates, so a dead flag
-    // reported as signed-in is the current grant, not credential presence.
-    const deadText =
-      status.loginDead === true && status.state !== "waiting"
-        ? deadLabel + " login dead" + (deadReason ? " (" + deadReason + ")" : "") + " — run sign-in again."
-        : "";
-    if (typeof setBoardSigninAlert === "function") setBoardSigninAlert(cfg.id, deadText !== "" ? deadText : null);
     const hasRunner = status[cfg.runnerField] === true;
     if (box.start) box.start.style.display = hasRunner ? "" : "none";
     if (!hasRunner) {
+      // No runner for this provider on that ordinal, so no sign-in can run
+      // there: clear any first-screen alert. The status shape carries
+      // loginDead with no provider tag (only control's Codex wiring sets
+      // it), and the Grok card can query control by its typed ordinal,
+      // where hasXaiRunner is false — that Codex flag must never surface
+      // as a Grok alert the Grok card cannot act on.
+      if (typeof setBoardSigninAlert === "function") setBoardSigninAlert(cfg.id, null);
       note(cfg.unavailableNote);
       box.result.hidden = true;
       return;
     }
+    const deadReason = typeof status.loginDeadReason === "string" ? status.loginDeadReason.trim() : "";
+    // loginDead can stay set in control while a fresh sign-in is waiting;
+    // suppress only then. A completed sign-in does not suppress it: control
+    // clears a stale flag when the refresh token rotates, so a dead flag
+    // reported as signed-in is the current grant, not credential presence.
+    // Only the Codex mount reports it: loginDead is control's Codex flag.
+    const deadText =
+      cfg.id === "codex" && status.loginDead === true && status.state !== "waiting"
+        ? "Codex login dead" + (deadReason ? " (" + deadReason + ")" : "") + " — run sign-in again."
+        : "";
+    if (typeof setBoardSigninAlert === "function") setBoardSigninAlert(cfg.id, deadText !== "" ? deadText : null);
     if (deadText !== "") {
       note(deadText);
     } else if (status.leased === true) {
