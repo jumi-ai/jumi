@@ -23,7 +23,7 @@ export function strictNeedsKickMessage(opts: {
   const where = `${opts.owner}/${opts.repo}#${opts.baseBranch}`;
   const holder = `#${opts.prNumber}`;
   const err = (opts.lastError ?? "refresh retries exhausted").trim().slice(0, 300);
-  return `Strict refresh needs attention on ${where} (holder ${holder}): ${err}`;
+  return `Strict refresh needs attention on ${where} (holder ${holder}): ${err} (retries are exhausted; the fix is outside the board).`;
 }
 
 /** Best-effort transfer of the refresh obligation to a replacing job. Never throws. */
