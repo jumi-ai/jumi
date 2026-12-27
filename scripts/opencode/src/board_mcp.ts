@@ -146,6 +146,10 @@ function redactBoardItem(item: BoardItem, secrets: Array<string | undefined>): B
     repo: redact(item.repo, secrets),
     ...(item.commit !== undefined ? { commit: redact(item.commit, secrets) } : {}),
     ...(item.headSha !== undefined ? { headSha: redact(item.headSha, secrets) } : {}),
+    ...(item.expectedCommit !== undefined ? { expectedCommit: redact(item.expectedCommit, secrets) } : {}),
+    ...(item.expectedSha !== undefined ? { expectedSha: redact(item.expectedSha, secrets) } : {}),
+    ...(item.branch !== undefined ? { branch: redact(item.branch, secrets) } : {}),
+    ...(item.lastError !== undefined ? { lastError: redact(item.lastError, secrets) } : {}),
     ...(item.kick !== undefined
       ? {
           kick: {
@@ -250,6 +254,7 @@ function createBoardMcpServer(deps: BoardMcpDeps): McpServer {
         const groups = await buildBoardGroups(store, forge, deps.scope, {
           feedbackCeilingFor: deps.feedbackCeilingFor,
           roundCapEffectFor: deps.roundCapEffectFor,
+          secrets,
           ...(deps.capIssueFor ? { capIssueFor: deps.capIssueFor } : {}),
         });
         const keep = (item: BoardItem): boolean =>
