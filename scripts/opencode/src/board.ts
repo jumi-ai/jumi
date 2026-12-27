@@ -19,6 +19,14 @@ import { isBoardCandidateClosed } from "./board_recovery_closure.ts";
 import { handleBoardRecoveryRepair, runLocalRepair } from "./board_repair.ts";
 import { BOARD_REPAIR_SCRIPT } from "./board_repair_page.ts";
 import * as roundCap from "./board_round_cap.ts";
+import { BOARD_RUNNER_STATE_SCRIPT } from "./board_runner_page.ts";
+import {
+  type BoardRunnerState,
+  boardInflightMessage,
+  collectBoardRunnerState,
+  sanitizeBoardRunnerState,
+  unknownBoardRunnerState,
+} from "./board_runner_state.ts";
 import { BOARD_SOL_SIGNIN_SCRIPT, SOL_SIGNIN_CARD_HTML } from "./board_sol_page.ts";
 import {
   handleSolSigninCancel,
@@ -37,7 +45,6 @@ import {
   bulkEligibleForRequeueItem,
   handleBulkHttpRequest,
 } from "./bulk_requeue.ts";
-import { describeGithubRateLimitWait, isGithubRateLimitWaitMarker } from "./github_rate_limit.ts";
 import {
   disabledKickWhy,
   isFailingVerdictRow,
@@ -53,7 +60,6 @@ import {
   parseStuckKickBody,
   rawKickIdOf,
 } from "./kick.ts";
-import { describePiCreditDeferWait, isPiCreditWaitMarker } from "./pi_pool_hold.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import { fetchRequeueForgeSnapshot } from "./requeue_gate.ts";
 import type { KickLogRecord, ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
@@ -284,6 +290,9 @@ export interface BoardPeerStatus {
   inProgressOverflow?: number;
   sitting?: BoardItem[];
   sitting_on_purpose?: BoardItem[];
+  /** Peer factory runner state, validated and preserved for the combined page. */
+  runnerState?: BoardRunnerState;
+  runner_state?: BoardRunnerState;
   /** Stable unavailable marker. Never a token, URL, or forge secret. */
   error?: string;
 }
@@ -470,29 +479,9 @@ export function boardAttentionKindOf(item: BoardItem): BoardAttentionKind {
   return "waiting";
 }
 
-function inflightMessage(kind: string, state: string): string {
-  const key = `${kind} ${state}`;
-  const messages: Record<string, string> = {
-    "review queued": "Review is queued and waiting for a worker.",
-    "review leased": "Review is running.",
-    "implement queued": "Implement is queued and waiting for a worker.",
-    "implement leased": "Implement is running.",
-    "follow-up queued": "Follow-up is queued and waiting for a worker.",
-    "follow-up leased": "Follow-up is running.",
-    "conflict queued": "Conflict merge is queued and waiting for a worker.",
-    "conflict leased": "Conflict merge is running.",
-  };
-  return messages[key] ?? `${kind} is ${state}.`;
-}
-
 function inflightItem(row: ReviewJobRecord, forge?: string): BoardItem {
   const reason = `${row.kind} ${row.state}`;
-  let message = inflightMessage(row.kind, row.state);
-  if (isGithubRateLimitWaitMarker(row.error)) {
-    message = `${capitalizeKind(row.kind)} is ${describeGithubRateLimitWait(row.error)}.`;
-  } else if (isPiCreditWaitMarker(row.error)) {
-    message = `${capitalizeKind(row.kind)} is ${describePiCreditDeferWait(row.error)}.`;
-  }
+  const message = boardInflightMessage(row.kind, row.state, row.error);
   const item: BoardItem = {
     reason,
     message,
@@ -509,11 +498,6 @@ function inflightItem(row: ReviewJobRecord, forge?: string): BoardItem {
   }
   if (Number.isFinite(row.createdAt)) item.createdAt = row.createdAt;
   return item;
-}
-
-function capitalizeKind(kind: string): string {
-  if (!kind) return kind;
-  return kind.charAt(0).toUpperCase() + kind.slice(1);
 }
 
 function sitItem(
@@ -695,7 +679,7 @@ export async function buildBoardGroups(
   }
   const all_in_progress = kept_in_progress.map((row) => inflightItem(row, forge));
   // Running rows sort before queued rows so the operator sees what Jumi is
-  // doing before what is waiting for a worker. Queued age comes from the
+  // doing before what is queued. Queued age comes from the
   // oldest queued createdAt the ledger reported.
   all_in_progress.sort((a, b) => {
     const aRun = a.reason.endsWith(" leased") ? 0 : 1;
@@ -957,7 +941,8 @@ function sanitizeBoardList(value: unknown, fallbackForge: string): BoardItem[] {
 }
 
 function peerUnavailable(forge: string = PEER_FORGE): BoardPeerStatus {
-  return { available: false, forge, error: "peer unavailable" };
+  const runnerState = unknownBoardRunnerState("peer unavailable");
+  return { available: false, forge, error: "peer unavailable", runnerState, runner_state: runnerState };
 }
 
 type BoardFetchFn = (input: string, init?: RequestInit) => Promise<Response>;
@@ -1041,6 +1026,7 @@ async function fetchPeerBoard(
       typeof body.forgeUrl === "string" && /^https?:\/\/[^/\s]/i.test(body.forgeUrl.trim())
         ? body.forgeUrl.trim()
         : undefined;
+    const runnerState = sanitizeBoardRunnerState(body.runnerState ?? body.runner_state);
     return {
       available: true,
       forge: PEER_FORGE,
@@ -1055,6 +1041,8 @@ async function fetchPeerBoard(
         : {}),
       sitting,
       sitting_on_purpose: [...sitting],
+      runnerState,
+      runner_state: runnerState,
     };
   } finally {
     clearTimeout(timer);
@@ -1335,6 +1323,8 @@ export interface BoardHandlerDeps {
    * is subscribed or when the forge is not GitHub.
    */
   githubAppWarnings?: readonly string[];
+  /** Runner names mapped to the local factory's matching sign-in control anchor (#grok/#codex). */
+  signInAnchors?: Record<string, string>;
   /** Serving-factory scope for the read-only board filter (unset keeps the view; queued/leased never filtered). */
   scope?: BoardRepoScope;
   maxFollowupRounds?: number;
@@ -1404,7 +1394,9 @@ function withForgeGroups(groups: BoardGroups, forge: string): BoardGroups {
  *   of the execution-failure group.
  * - Running & queued puts running jobs before queued jobs, shows
  *   running/queued counts and the oldest queued age, collapses a long queue
- *   behind a labeled disclosure, and marks capped views as capped.
+ *   behind a labeled disclosure, and marks capped views as capped. Runner
+ *   state shows each factory's cooldowns, quota resets, bounded rate-limit
+ *   summary, and subscription notices; unknown peer state is called unknown.
  * - Waiting / ignored is collapsed by reason. A dismissal-only action says
  *   Remove from board, lives in secondary controls, and keeps the same
  *   effect and confirmation.
@@ -1599,6 +1591,7 @@ const BLOCKED_EFFECT = ${JSON.stringify(BLOCKED_IMPLEMENT_KICK_EFFECT)};
 const QUEUE_COLLAPSE_AT = 10;
 const DISMISSAL_REASONS = { "foreign-branch": 1, "no-closer": 1, "no-write-access": 1, "not-labeled": 1 };
 const state = { data: null, selected: null, forge: "gitea", catalogOk: true, stale: false, openGroups: {} };
+${BOARD_RUNNER_STATE_SCRIPT}
 const $ = (id) => document.getElementById(id);
 const narrow = () => !window.matchMedia("(min-width: 700px)").matches;
 function keyOf(item) { const forge = item.forge || (state.data && state.data.forge) || "gitea"; return forge + "/" + item.owner + "/" + item.repo + "/" + item.kind + "#" + item.number; }
@@ -1666,7 +1659,7 @@ function attentionKind(item) {
 function shortStatus(item) {
   const kind = attentionKind(item);
   if (kind === "running") return "Running " + item.kind;
-  if (kind === "queued") return "Queued " + item.kind;
+  if (kind === "queued") return (typeof item.message === "string" && item.message.trim() !== "" ? item.message : "Queued");
   if (kind === "exec-failure") return "Review failed";
   if (kind === "followup-failure") return "Follow-up failed";
   if (kind === "verdict") return "Findings published";
@@ -1875,15 +1868,18 @@ function renderRunning(groups, data, forge) {
   let text = "Running (" + running.length + ") · Queued (" + queued.length + ")";
   if (queued.length > 0) text += oldest > 0 ? " · Oldest queued " + ageText(oldest) : " · Oldest queued unknown";
   if (groups.inProgressOverflow > 0) text += " · Showing " + all.length + " of " + (all.length + groups.inProgressOverflow) + " — capped, not exhaustive";
+  const stateSummary = runnerStateSummaryText(data, forge);
+  if (stateSummary !== "") text += " · " + stateSummary;
   counts.textContent = text;
   const peerNote = $("peer-note");
   if (!groups.peerAvailable) { peerNote.hidden = false; peerNote.textContent = groups.peerNote; }
   else if (groups.peerNote) { peerNote.hidden = false; peerNote.textContent = groups.peerNote; }
   else { peerNote.hidden = true; peerNote.textContent = ""; }
+  renderRunnerState(lists, data);
   if (all.length === 0) {
     const li = document.createElement("div");
     li.className = "sub";
-    li.textContent = groups.peerAvailable ? "None — nothing running or queued on this forge." : "None locally — peer unavailable, showing local rows only.";
+    li.textContent = emptyRunSentence(groups, data, forge);
     lists.appendChild(li);
     return;
   }
@@ -2467,6 +2463,19 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
   const peerToken = (deps.peerToken ?? "").trim();
   const fetchFn = deps.fetchFn ?? fetch;
   const peerTimeoutMs = deps.peerTimeoutMs ?? PEER_BOARD_TIMEOUT_MS;
+  const githubAppWarnings = deps.githubAppWarnings === undefined ? undefined : [...deps.githubAppWarnings];
+  const signInAnchors = deps.signInAnchors;
+  const runnerStateBody = async (): Promise<Record<string, unknown>> => {
+    const runnerState = await collectBoardRunnerState({
+      store: deps.store,
+      ...(githubAppWarnings !== undefined ? { githubAppWarnings } : {}),
+    });
+    return {
+      runnerState,
+      runner_state: runnerState,
+      ...(signInAnchors ? { signInAnchors } : {}),
+    };
+  };
   // One-way hop: only the homelab board fans out. The peer (github factory)
   // never calls back, so the other factory still cannot reach the homelab forge.
   const shouldFetchPeer = isHomelabForge(localForge) && peerUrl !== "" && peerToken !== "";
@@ -2536,7 +2545,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
         feedbackCeilingFor,
         roundCapEffectFor,
         ...(capIssueFor ? { capIssueFor } : {}),
-        ...(deps.githubAppWarnings !== undefined ? { githubAppWarnings: [...deps.githubAppWarnings] } : {}),
+        ...(githubAppWarnings !== undefined ? { githubAppWarnings: [...githubAppWarnings] } : {}),
         runKick: async (body: unknown, idempotencyKey: string) => {
           // Inner kick logs echo the refusal `why`, which can carry a
           // planted secret from the ledger: redact them with the same MCP
@@ -2727,6 +2736,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
           forgeUrl,
           catalog: BOARD_KICK_CATALOG_VERSION,
           peers: {},
+          ...(await runnerStateBody()),
         };
         if (grantLine) body.grant = grantLine;
         return json(200, body);
@@ -2764,6 +2774,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
         forgeUrl,
         catalog: BOARD_KICK_CATALOG_VERSION,
         peers: {} as Record<string, BoardPeerStatus>,
+        ...(await runnerStateBody()),
       };
       if (grantLine) body.grant = grantLine;
       if (!shouldFetchPeer) {
@@ -2815,6 +2826,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
           sitting: groups.sitting,
           sitting_on_purpose: [...groups.sitting],
           peers: {},
+          ...(await runnerStateBody()),
         });
       }
       if (!hasEdgeIdentity(request)) return json(401, { error: "missing edge identity" });
