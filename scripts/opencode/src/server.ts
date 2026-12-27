@@ -1,6 +1,7 @@
 import { hostname } from "node:os";
 import { drainAutomergeReconcile } from "./automerge_reconcile_drain.ts";
 import { BOARD_PORT, type BoardPullForge, createBoardFetchHandler } from "./board.ts";
+import { boardSignInAnchors } from "./board_runner_state.ts";
 import {
   CI_ABSENT_NOTE,
   CI_ABSENT_REASON,
@@ -2452,6 +2453,11 @@ export async function startReviewer(config: ServiceConfig, deps: StartReviewerDe
             blockingQuestionAuthors: config.blockingQuestionAuthors,
             home: config.home,
             githubAppWarnings,
+            signInAnchors: boardSignInAnchors({
+              ...(config.forge !== undefined ? { forge: config.forge } : {}),
+              runners: config.runners,
+              chain: config.chain,
+            }),
             scope: { allowedOrgs: config.allowedOrgs, allowedRepos: config.allowedRepos },
           }),
         });
