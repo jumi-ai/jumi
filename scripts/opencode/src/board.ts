@@ -1,6 +1,7 @@
 import { BOARD_ROW_ATTENTION_SCRIPT } from "./board_attention_page.ts";
 import { BOARD_DISMISS_SCRIPT } from "./board_bulk_dismiss_page.ts";
 import { BOARD_BULK_SCRIPT } from "./board_bulk_page.ts";
+import { BOARD_CONFIRM_SCRIPT } from "./board_confirm_page.ts";
 import {
   DEVICE_LOGIN_BOARD_CANCEL_PATH,
   DEVICE_LOGIN_BOARD_START_PATH,
@@ -1375,11 +1376,12 @@ function withForgeGroups(groups: BoardGroups, forge: string): BoardGroups {
  *   or the phone detail sheet. `owner/repo#number` is a new-tab link only when
  *   a usable forge base URL and a known object type exist; unknown types
  *   explain the uncertainty in the detail. Forge filtering, keyboard access,
- *   selection, focus, and disclosures survive refresh where possible. A failed
- *   refresh marks data stale and blocks actions until a fresh response; peer
- *   availability is tracked independently. An unavailable selected forge
- *   reads unknown, not empty, and each cap note counts only the selected
- *   forge's own rows and overflow.
+ *   selection, focus, disclosures, and an unchanged confirmation's key and
+ *   error survive refresh; a changed target invalidates the confirmation.
+ *   A failed refresh marks data stale and blocks actions until a fresh
+ *   response; peer availability is tracked independently. An unavailable
+ *   selected forge reads unknown, not empty, and each cap note counts only
+ *   the selected forge's own rows and overflow.
  * - Confirm names the server-provided side effect (`kick.effect`) before it
  *   commits. Narrow viewports open row detail and confirm in a bottom sheet;
  *   wide viewports confirm in the inspector. Actionable confirms keep one
@@ -1387,8 +1389,8 @@ function withForgeGroups(groups: BoardGroups, forge: string): BoardGroups {
  * - Tablet widths and up are list plus detail, not a centered phone column.
  * - The grant notice is a single line.
  * - The embedded catalog version must match the API `catalog`; on mismatch
- *   the page hides kick buttons until refreshed, so an old page cannot
- *   outlive a new kick catalog.
+ *   the page hides kick buttons until the banner's Reload page control
+ *   reloads the full page, so an old page cannot outlive a new kick catalog.
  */
 export function renderBoardPage(catalog: string): string {
   return `<!doctype html>
@@ -1485,7 +1487,7 @@ button:disabled { opacity: 0.45; }
 <span id="catalog" class="catalog-note" title="Kick catalog baked into this page">catalog ${catalog.slice(0, 8)}</span>
 <div id="grant" class="grant" hidden></div>
 </header>
-<div id="catalog-mismatch" hidden>Board updated — refresh to get the latest kick list.</div>
+<div id="catalog-mismatch" hidden>Board updated — <button id="catalog-reload" type="button">Reload page</button> to get the latest kick list.</div>
 <div id="stale" hidden>Data is stale — actions are disabled until a fresh response loads. Use Refresh to load again.</div>
 <div id="load-error" hidden></div>
 <div id="peer-note" hidden></div>
@@ -1564,10 +1566,11 @@ const FOLLOWUP_REQUEUE_EFFECT = ${JSON.stringify(FOLLOWUP_REQUEUE_KICK_EFFECT)};
 const BLOCKED_EFFECT = ${JSON.stringify(BLOCKED_IMPLEMENT_KICK_EFFECT)};
 const QUEUE_COLLAPSE_AT = 10;
 const DISMISSAL_REASONS = { "foreign-branch": 1, "no-closer": 1, "no-write-access": 1, "not-labeled": 1, "push-unregistered": 1 };
-const state = { data: null, selected: null, forge: "gitea", catalogOk: true, stale: false, openGroups: {} };
+const state = { data: null, selected: null, forge: "gitea", catalogOk: true, stale: false, openGroups: {}, confirm: null };
 ${BOARD_RUNNER_STATE_SCRIPT}
 const $ = (id) => document.getElementById(id);
 ${BOARD_ROW_ATTENTION_SCRIPT}
+${BOARD_CONFIRM_SCRIPT}
 const narrow = () => !window.matchMedia("(min-width: 700px)").matches;
 function keyOf(item) { const forge = item.forge || (state.data && state.data.forge) || "gitea"; return forge + "/" + item.owner + "/" + item.repo + "/" + item.kind + "#" + item.number; }
 ${BOARD_FORGE_SCRIPT}
@@ -1679,7 +1682,7 @@ async function load() {
   $("forge-switch").value = state.forge;
   state.catalogOk = data.catalog === PAGE_CATALOG;
   $("catalog-mismatch").hidden = state.catalogOk;
-  if (!state.catalogOk) closeConfirm();
+  if (!state.catalogOk) { state.confirm = null; closeConfirm(); }
   const grant = $("grant");
   if (typeof data.grant === "string" && data.grant.trim() !== "") {
     grant.hidden = false;
@@ -1794,6 +1797,15 @@ function renderRunning(groups, data, forge) {
 function render() {
   const data = state.data;
   if (!data) { $("inspector").textContent = "Select a row to see detail."; return; }
+  const focusedId = document.activeElement && document.activeElement.id ? document.activeElement.id : null;
+  // A *-confirm button is tied to the confirmation that built it: only
+  // restore focus to it when that same fingerprint survives this render.
+  // validateConfirm() drops the confirmation on a changed target (and a
+  // successful kick clears it before load()), and renderInspector() then
+  // builds a fresh confirmation under the same id — refocusing that would
+  // let the next Enter submit a kick never confirmed for the new target.
+  const focusedConfirmFp = (focusedId === "insp-confirm" || focusedId === "sheet-confirm") && state.confirm ? state.confirm.fingerprint : null;
+  validateConfirm();
   const groups = groupsOf(data);
   const inList = $("inprogress");
   const sitList = $("sitting");
@@ -1804,7 +1816,11 @@ function render() {
   renderRunning(groups, data, state.forge);
   renderWaiting(groups, data, state.forge);
   renderInspector();
-  if (focusedKey) {
+  syncSheet();
+  const confirmFocusStale = (focusedId === "insp-confirm" || focusedId === "sheet-confirm") && !(focusedConfirmFp !== null && state.confirm && state.confirm.fingerprint === focusedConfirmFp);
+  const focusedEl = focusedId && !confirmFocusStale ? document.getElementById(focusedId) : null;
+  if (focusedEl && focusedEl.focus) { try { focusedEl.focus({ preventScroll: true }); } catch (e) { try { focusedEl.focus(); } catch (e2) {} } }
+  else if (focusedKey) {
     const next = document.querySelector('[data-key="' + focusedKey + '"]');
     if (next && document.activeElement !== next) { try { next.focus({ preventScroll: true }); } catch (e) {} }
   }
@@ -1819,8 +1835,6 @@ function selectedItem() {
 function confirmBlock(item, data, confirmIdPrefix) {
   const wrap = document.createElement("div");
   const hasKick = Boolean(item.kick && typeof item.kick.effect === "string");
-  const kickId = item.kick && typeof item.kick.kick === "string" && item.kick.kick.trim() !== "" ? item.kick.kick.trim() : "";
-  const idempotencyKey = (window.crypto && window.crypto.randomUUID ? window.crypto.randomUUID() : String(Date.now()) + "-" + Math.floor(Math.random() * 1e9));
   if (state.stale) {
     const note = document.createElement("p");
     note.className = "consequence";
@@ -1835,7 +1849,7 @@ function confirmBlock(item, data, confirmIdPrefix) {
     wrap.appendChild(note);
     return wrap;
   }
-  if (hasKick && state.catalogOk && isActionable(item)) {
+  if (hasKick && state.catalogOk && isActionable(item)) { const confirm = confirmFor(item, data);
     const note = document.createElement("p");
     note.className = "consequence";
     note.textContent = "This will: " + item.kick.effect;
@@ -1847,64 +1861,69 @@ function confirmBlock(item, data, confirmIdPrefix) {
     primary.textContent = kickLabelOf(item);
     const msg = document.createElement("div");
     msg.className = "sub";
-    msg.id = confirmIdPrefix + "-msg";
+    msg.id = confirmIdPrefix + "-msg"; msg.textContent = confirm.error || "";
     primary.addEventListener("click", async () => {
-      if (state.stale) { msg.textContent = "Data is stale — refresh before confirming."; return; }
-      if (!state.catalogOk) {
-        msg.textContent = "Board updated — refresh to get the latest kick list before confirming.";
-        return;
-      }
-      msg.textContent = "Working…";
+      const setErr = (text) => { confirm.error = text; if (state.confirm !== confirm) return; msg.textContent = text;
+        const live = document.getElementById(msg.id); if (live) live.textContent = text; const other = document.getElementById(msg.id === "sheet-msg" ? "insp-msg" : "sheet-msg"); if (other) other.textContent = text; };
+      if (state.stale) { setErr("Data is stale — refresh before confirming."); return; }
+      if (!state.catalogOk) { setErr("Board updated — refresh to get the latest kick list before confirming."); return; }
+      const liveItem = selectedItem();
+      if (!liveItem || !state.data || state.confirm !== confirm || confirmFingerprint(liveItem, state.data) !== confirm.fingerprint) { state.confirm = null; closeConfirm(); render(); return; }
+      setErr("Working…");
       try {
-        const payload = { owner: item.owner, repo: item.repo, number: item.number, forge: forgeOf(item, data) };
-        if (typeof item.commit === "string" && item.commit.trim() !== "") payload.commit = item.commit;
-        else if (typeof item.headSha === "string" && item.headSha.trim() !== "") payload.commit = item.headSha;
-        if (kickId) payload.kick = kickId;
-        if (item.kick && typeof item.kick.effect === "string") payload.effect = item.kick.effect;
-        if (item.kick && typeof item.kick.expectedSkipReason === "string" && item.kick.expectedSkipReason.trim() !== "") payload.expectedSkipReason = item.kick.expectedSkipReason;
-        if (item.kick && typeof item.kick.expectedGeneration === "number") payload.expectedGeneration = item.kick.expectedGeneration;
-        payload.idempotencyKey = idempotencyKey;
+        const payload = kickActionOf(liveItem, state.data);
+        payload.idempotencyKey = confirm.idempotencyKey;
         const res = await fetch("/api/board/kick", {
           method: "POST",
           credentials: "same-origin",
-          headers: { "Content-Type": "application/json", Accept: "application/json", "Idempotency-Key": idempotencyKey },
+          headers: { "Content-Type": "application/json", Accept: "application/json", "Idempotency-Key": confirm.idempotencyKey },
           body: JSON.stringify(payload)
         });
         if (res.ok) {
+          if (state.confirm === confirm) state.confirm = null;
           closeConfirm();
           await load();
-        } else if (res.status === 409 || res.status === 422 || res.status === 503) {
+        } else if (res.status === 404 || res.status === 409 || res.status === 422 || res.status === 503) {
           let detail = "";
+          let code = "";
           try {
             const data = await res.json();
             if (data && typeof data.error === "string" && data.error.trim() !== "") detail = data.error.trim();
+            if (data && typeof data.code === "string" && data.code.trim() !== "") code = data.code.trim();
           } catch {}
+          // A 404/409/422 carrying a server code/detail is a refusal the
+          // kick log recorded under this key: resubmitting it only replays
+          // "already decided" forever, even after the condition clears.
+          // Rotate the key (keeping the error) so the next explicit
+          // confirm attempt re-validates. 503 stays ambiguous — nothing was recorded — so
+          // its key is kept, like the 401/network paths below.
+          if (res.status !== 503 && (code !== "" || detail !== "") && state.confirm === confirm) { confirm.idempotencyKey = newIdempotencyKey(); }
           if (detail !== "") {
-            msg.textContent = detail;
+            setErr(detail);
+          } else if (res.status === 404) {
+            setErr("That row is gone. Refresh to update the list.");
           } else if (res.status === 409) {
-            msg.textContent = "That kick is no longer offered for this row.";
+            setErr("That kick is no longer offered for this row.");
           } else if (res.status === 503) {
-            msg.textContent = "Peer unavailable. Close and confirm again to try once more.";
+            setErr("Peer unavailable. Close and confirm again to try once more.");
           } else {
-            msg.textContent = "Kick did not land (422). Close and confirm again to try once more.";
+            setErr("Kick did not land (422). Close and confirm again to try once more.");
           }
-        } else if (res.status === 404) {
-          msg.textContent = "That row is gone. Refresh to update the list.";
         } else if (res.status === 401) {
-          msg.textContent = "Sign in via the edge proxy, then try again.";
+          setErr("Sign in via the edge proxy, then try again.");
         } else {
-          msg.textContent = "Kick did not land (" + res.status + "). Close and confirm again to try once more.";
+          setErr("Kick did not land (" + res.status + "). Close and confirm again to try once more.");
         }
       } catch (err) {
-        msg.textContent = "Kick did not land. Close and confirm again to try once more.";
+        setErr("Kick did not land. Close and confirm again to try once more.");
       }
     });
     wrap.appendChild(primary);
     const close = document.createElement("button");
     close.type = "button";
     close.className = "secondary";
-    close.textContent = "Close";
-    close.addEventListener("click", closeConfirm);
+    close.textContent = "Close"; close.id = confirmIdPrefix + "-close";
+    close.addEventListener("click", () => { dismissConfirm(); render(); });
     wrap.appendChild(document.createTextNode(" "));
     wrap.appendChild(close);
     wrap.appendChild(msg);
@@ -1916,18 +1935,19 @@ function confirmBlock(item, data, confirmIdPrefix) {
   }
   return wrap;
 }
-function closeConfirm() { $("sheet-wrap").hidden = true; }
 $("forge-switch").addEventListener("change", (ev) => {
   state.forge = ev.target.value;
   ev.target.dataset.touched = "1";
   const item = selectedItem();
   if (item && forgeOf(item, state.data) !== state.forge) state.selected = null;
-  closeConfirm();
+  state.confirm = null; closeConfirm();
   render();
 });
 $("refresh").addEventListener("click", load);
-$("sheet-backdrop").addEventListener("click", closeConfirm);
-document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") closeConfirm(); });
+const catalogReload = $("catalog-reload");
+if (catalogReload) catalogReload.addEventListener("click", () => window.location.reload());
+$("sheet-backdrop").addEventListener("click", () => { const wrap = $("sheet-wrap"); if (wrap && !wrap.hidden && sheetIsBoardConfirm()) { dismissConfirm(); render(); } else closeConfirm(); });
+document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") { const wrap = $("sheet-wrap"); if (wrap && !wrap.hidden && sheetIsBoardConfirm()) { dismissConfirm(); render(); } else closeConfirm(); } });
 window.addEventListener("resize", () => { if (!narrow()) closeConfirm(); });
 const DEVICE_LOGIN_STOP = ["signed-in", "expired", "denied", "error", "cancelled"];
 function mountDeviceLogin(cfg) {

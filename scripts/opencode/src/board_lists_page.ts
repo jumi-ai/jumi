@@ -2,10 +2,12 @@
  * Operator board list, row, and detail page script.
  *
  * Injected into the main board page script; shares its lexical scope
- * (`state`, `$`, `forgeOf`, `forgeInfo`, `unknownNote`, `render`,
- * `shortStatus`, `headlineOf`, `ageText`, `attentionKind`, `isActionable`,
- * `isDismissal`, `kickLabelOf`, `confirmBlock`, `narrow`, `keyOf`). Keeps
- * row rendering, the attention and waiting groups, and the desktop/narrow
+ * (`state`, $, `forgeOf`, `forgeInfo`, `unknownNote`, `render`,
+ * `selectedItem`, `shortStatus`, `headlineOf`, `ageText`, `attentionKind`,
+ * `isActionable`, `isDismissal`, `kickLabelOf`, `confirmBlock`, `narrow`,
+ * `keyOf`). The confirm script's syncSheet rebuilds an open phone sheet
+ * through buildSheet below only when its signature changed. Keeps row
+ * rendering, the attention and waiting groups, and the desktop/narrow
  * detail construction together so
  * both details show the same facts: full message, relative age, and a forge
  * link only when the base URL is usable and the object type is known.
@@ -46,11 +48,12 @@ function forgeHref(item, data) {
   return base + "/" + encodeURIComponent(item.owner) + "/" + encodeURIComponent(item.repo) + "/" + path + "/" + item.number;
 }
 function rowLabelOf(item) { return item.owner + "/" + item.repo + "#" + item.number; }
-function appendRowLabel(container, item, data, withStatus) {
+function appendRowLabel(container, item, data, withStatus, linkId) {
   const label = rowLabelOf(item);
   const href = forgeHref(item, data);
   if (href) {
     const link = document.createElement("a");
+    if (linkId) link.id = linkId;
     link.href = href;
     link.target = "_blank";
     link.rel = "noopener";
@@ -149,11 +152,17 @@ function rowItem(item, opts) {
   const activate = () => {
     state.selected = keyOf(item);
     render();
-    if (narrow()) openConfirm(item);
   };
-  li.addEventListener("click", activate);
+  li.addEventListener("click", () => {
+    activate();
+    if (narrow()) openConfirm(item);
+  });
+  // Enter/Space on the row itself only selects it. On a nested control
+  // (the row button, a bulk checkbox, the forge link) the key keeps its
+  // native behaviour instead of being cancelled into a row activation, so
+  // the control the operator is on is the one that fires.
   li.addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter" || ev.key === " ") {
+    if ((ev.key === "Enter" || ev.key === " ") && (!ev.target || ev.target === li)) {
       ev.preventDefault();
       activate();
     }
@@ -302,9 +311,9 @@ function detailMetaText(item, data) {
   if (item.failingVerdict === true) subText += " · failing verdict";
   return subText;
 }
-function appendDetail(container, item, data) {
+function appendDetail(container, item, data, linkPrefix) {
   const title = document.createElement("h2");
-  appendRowLabel(title, item, data, true);
+  appendRowLabel(title, item, data, true, linkPrefix ? linkPrefix + "-forge-title-link" : "");
   container.appendChild(title);
   const msg = document.createElement("div");
   msg.className = "sub detail-message";
@@ -331,6 +340,7 @@ function appendDetail(container, item, data) {
   if (href) {
     const link = document.createElement("a");
     link.className = "forge-link";
+    if (linkPrefix) link.id = linkPrefix + "-forge-link";
     link.href = href;
     link.target = "_blank";
     link.rel = "noopener";
@@ -350,19 +360,32 @@ function renderInspector() {
   const data = state.data;
   const item = selectedItem();
   if (!item || !data) { box.textContent = "Select a row to see detail."; return; }
-  appendDetail(box, item, data);
+  appendDetail(box, item, data, "insp");
   box.appendChild(confirmBlock(item, data, "insp"));
+}
+// The phone sheet is a board confirmation: the marker lives on this
+// content wrapper (data-board-confirm), not on #sheet, so any other
+// builder that replaces the sheet content (device/Sol sign-in,
+// closeConfirm) drops the marker automatically and syncSheet leaves
+// that sheet alone. The wrapper also carries the sheet signature the
+// confirm script compares against on refresh to skip unchanged rebuilds.
+function buildSheet(item) {
+  const sheet = $("sheet");
+  const data = state.data;
+  sheet.textContent = "";
+  const content = document.createElement("div");
+  if (content.dataset) content.dataset.boardConfirm = "1";
+  content._sheetSignature = sheetSignature(item, data);
+  appendDetail(content, item, data, "sheet");
+  content.appendChild(confirmBlock(item, data, "sheet"));
+  sheet.appendChild(content);
 }
 function openConfirm(item) {
   if (!narrow()) { render(); const btn = $("inspector").querySelector("button.primary, button.secondary"); if (btn) btn.focus(); return; }
   const wrap = $("sheet-wrap");
   const sheet = $("sheet");
-  if (!wrap || !sheet) return;
-  sheet.textContent = "";
-  const data = state.data;
-  if (!data) return;
-  appendDetail(sheet, item, data);
-  sheet.appendChild(confirmBlock(item, data, "sheet"));
+  if (!wrap || !sheet || !state.data) return;
+  buildSheet(item);
   wrap.hidden = false;
 }
 `;
