@@ -1885,6 +1885,7 @@ function renderRunning(groups, data, forge) {
     counts.textContent = "Running unknown · Queued unknown — " + forge + " unavailable";
     peerNote.hidden = false;
     peerNote.textContent = "Peer (" + forge + ") unavailable — counts for this forge are unknown.";
+    renderRunnerState(lists, data);
     const p = document.createElement("div");
     p.className = "sub";
     p.textContent = unknownNote(forge);

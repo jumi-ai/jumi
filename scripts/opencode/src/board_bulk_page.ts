@@ -3,7 +3,7 @@
  *
  * Injected after the main board script in the same page scope. It shares the
  * page's global lexical bindings (`state`, `render`, `keyOf`, `forgeOf`,
- * `groupsOf`, `forgeInfo`, `attentionKind`) and adds scoped bulk selection for the
+ * `groupsOf`, `attentionKind`) and adds scoped bulk selection for the
  * visible review-execution-failure group only.
  *
  * Rules enforced here (server re-validates everything):
@@ -131,24 +131,9 @@ export const BOARD_BULK_SCRIPT = `
 
   function shortHead(sha) { return String(sha || "").slice(0, 8); }
 
-  function peerUnavailable() {
-    try {
-      var groups = dataGroups();
-      if (!groups) return false;
-      return forgeInfo(groups, state.data, currentForge()).available !== true;
-    } catch (e) { return true; }
-  }
-
   function renderBulk(box) {
     ensureScope();
     box.textContent = "";
-    if (peerUnavailable()) {
-      var off = document.createElement("div");
-      off.className = "sub";
-      off.textContent = "Bulk requeue is unavailable on " + currentForge() + " — showing local rows only.";
-      box.appendChild(off);
-      return;
-    }
     var items = visibleExecItems();
     var eligible = items.filter(isBulkEligible);
     var ineligibleCount = items.length - eligible.length;

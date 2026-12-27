@@ -532,6 +532,20 @@ describe("scannable board grouping (#774)", () => {
       in_progress: [boardPageRow("gitea", 1, "review leased")],
       needs_kick: [boardPageRow("gitea", 2, "review failed")],
       sitting: [boardPageRow("gitea", 3, "draft-wip")],
+      runnerState: {
+        ...knownQuietRunnerState(),
+        cooldowns: [
+          {
+            role: "engine",
+            runner: "opencode",
+            reason: "credit",
+            source: "default",
+            untilMs: Date.now() + 3_600_000,
+          },
+        ],
+        githubAppWarnings: ["local subscription warning"],
+      },
+      signInAnchors: { opencode: "#grok" },
       peers: { github: { available: false, forge: "github", error: "peer unavailable" } },
     };
     const page = bootBoardPage(body);
@@ -560,6 +574,13 @@ describe("scannable board grouping (#774)", () => {
     expect(page.text("waiting-groups")).not.toContain("(0)");
     expect(page.text("peer-note")).toContain("counts for this forge are unknown");
     expect(page.text("peer-note")).not.toContain("showing local rows only");
+    // Runner state is per-factory: selecting the unavailable peer must not
+    // drop the local factory's active cooldown, sign-in link, or warnings.
+    expect(page.text("run-lists")).toContain("engine credit cooldown — runner opencode");
+    expect(page.text("run-lists")).toContain("(local) runner state");
+    expect(page.text("run-lists")).toContain("Runner sign-in");
+    expect(page.text("run-lists")).toContain("local subscription warning");
+    expect(page.text("run-lists")).toContain("github runner state unknown — peer unavailable");
     // Switching back to the available factory restores its factual counts.
     page.chooseForge("gitea");
     expect(page.text("run-counts")).toContain("Running (1) · Queued (0)");
@@ -607,9 +628,7 @@ describe("scannable board grouping (#774)", () => {
       sitting: [],
       peers: {
         github: {
-          // Truthy but not `true`: groupsOf (!p.available) reads this peer as
-          // available, so the bulk controls must not read it as unavailable.
-          available: 1,
+          available: true,
           forge: "github",
           in_progress: [],
           needs_kick: [{ ...boardPageRow("github", 12, "review failed"), bulkEligible: true }],
