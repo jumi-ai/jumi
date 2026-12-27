@@ -2,39 +2,79 @@
  * Shared operator-board page test harness.
  *
  * One DOM/page-script stub for every board page test (first-screen,
- * scannable, rows, needs-person, runner state, device login, and Sol
- * sign-in), so page code touching a new element works in all of them
- * instead of silently no-oping where the id was never created.
+ * confirmation, scannable, rows, needs-person, runner state, device
+ * login, and Sol sign-in), so page code touching a new element works in
+ * all of them instead of silently no-oping where the id was never created.
+ * (The Sol partial-script test shares `BoardPageEl` but keeps its own thin
+ * boot, because it boots only `BOARD_SOL_SIGNIN_SCRIPT` with
+ * `state`/`render` stubs rather than the full page.) Each full-page test
+ * passes only its `/api/board` fixture (or a custom `fetchImpl` for tests
+ * that also drive kick/device-login endpoints) and any synthetic element
+ * the page script looks up by selector, such as the bulk-requeue
+ * `[data-group="needs-exec-failure"]` details element.
  *
- * This superset boot supports both call styles that arrived on the two
- * branches merged for #1530:
+ * This superset boot supports both call styles that arrived with #1530
+ * (first screen) and #1536 (confirmation):
  *
- * - HEAD style: `bootBoardPage({ wide, hash, forge, catalog, boardBody,
- *   boardHttp, fetchHandler })` boots every board id, defaults the device
- *   and Sol status routes to healthy bodies, records window listeners
- *   (so `setHash` fires `hashchange`), and returns `intervals`, `sheet`,
- *   `primary`, and `message`.
- * - Main style: `bootBoardPage({ body, fetchImpl, ids, roleValue,
- *   synthetic })` boots only the requested ids (core ids by default),
- *   uses the caller's `fetchImpl` verbatim, resolves
- *   `document.querySelector` through `synthetic`, and returns `timers`,
- *   `walk`, `buttons`, `text`, and `html`.
+ * - First-screen style: `bootBoardPage({ wide, hash, forge, catalog,
+ *   boardBody, boardHttp, fetchHandler })` boots every board id, defaults
+ *   the device and Sol status routes to healthy bodies, records window
+ *   listeners (so `setHash` fires `hashchange`), and returns `intervals`,
+ *   `byId`, `sheet`, `primary`, and `message`.
+ * - Confirmation/main style: `bootBoardPage({ body, fetchImpl, ids,
+ *   roleValue, synthetic })` boots only the requested ids (core ids by
+ *   default), uses the caller's `fetchImpl` verbatim, resolves
+ *   `document.querySelector` through `synthetic` first, and returns
+ *   `timers`, `walk`, `buttons`, `text`, and `html`.
  *
  * When a caller mixes styles, explicit options win: `ids` beats the
  * style-derived default id list, `fetchImpl` beats `fetchHandler`, and
- * `boardBody` beats `body`.
+ * `boardBody` beats `body`. The stub mirrors the browser behaviour the
+ * page flows rely on: events bubble (and honour `stopPropagation`),
+ * `focus()` tracks `document.activeElement` through `ownerDocument`,
+ * `getElementById` walks elements the page created (not just the booted
+ * roots), selectors support descendant chains and tag+attribute
+ * compounds, and the window stub carries a mutable wide/narrow
+ * `matchMedia`, resize and hashchange listeners, `location.hash` and
+ * counted `location.reload`, `confirm`, and unique idempotency keys.
+ * `wide` starts narrow for a first-screen-style call that omits it and
+ * wide otherwise; `resize(toWide)` flips it and fires resize listeners.
  */
 import { renderBoardPage } from "../../src/board.ts";
 
+export interface BoardPageEvent {
+  target: BoardPageEl;
+  currentTarget: BoardPageEl | null;
+  key?: string;
+  defaultPrevented: boolean;
+  propagationStopped: boolean;
+  preventDefault: () => void;
+  stopPropagation: () => void;
+}
+
 type BoardPageListener = (ev: {
   target?: BoardPageEl;
+  currentTarget?: BoardPageEl | null;
   key?: string;
+  defaultPrevented?: boolean;
+  propagationStopped?: boolean;
   stopPropagation: () => void;
   preventDefault?: () => void;
 }) => void;
 
+interface BoardPageDocumentStub {
+  readyState: string;
+  activeElement: BoardPageEl | null;
+  createElement: (tag: string) => BoardPageEl;
+  createTextNode: (text: string) => BoardPageEl;
+  getElementById: (id: string) => BoardPageEl | null;
+  querySelector: (sel: string) => BoardPageEl | null;
+  querySelectorAll: (sel: string) => BoardPageEl[];
+  addEventListener: (type: string, fn: BoardPageListener) => void;
+}
+
 /** Ids every board page test boots: the forge switch, sheet, and list roots. */
-const BOARD_PAGE_CORE_IDS: readonly string[] = [
+export const BOARD_PAGE_CORE_IDS: readonly string[] = [
   "forge-switch",
   "refresh",
   "sheet-backdrop",
@@ -42,6 +82,7 @@ const BOARD_PAGE_CORE_IDS: readonly string[] = [
   "sheet",
   "load-error",
   "catalog-mismatch",
+  "catalog-reload",
   "stale",
   "peer-note",
   "grant",
@@ -86,7 +127,7 @@ const BOARD_PAGE_DEVICE_IDS: readonly string[] = [
 const BOARD_PAGE_REPAIR_IDS: readonly string[] = ["repair-recovery", "repair-note"];
 
 /** Sol sign-in card ids, for tests that boot the Sol mount. */
-const BOARD_PAGE_SOL_IDS: readonly string[] = [
+export const BOARD_PAGE_SOL_IDS: readonly string[] = [
   "sol",
   "sol-start",
   "sol-cancel",
@@ -134,9 +175,12 @@ const HIDDEN_IDS = new Set([
 ]);
 
 /**
- * Minimal element stub: children/text, attributes, listeners with `emit`,
- * and descendant selector matching (comma alternatives, `.class`, `#id`,
- * `tag.class`, and `[data-key="value"]`; combinators do not match).
+ * Minimal element stub: children/text, attributes, bubbling listeners
+ * (`dispatch`, with `emit` kept as the local-call spelling), focus
+ * tracking through `ownerDocument.activeElement`, `scrollIntoView`
+ * recording `scrolled`, and selector matching
+ * (comma alternatives, descendant chains, `.class`, `#id`, `tag.class`,
+ * and `[data-key="value"]` alone or after a tag).
  */
 export class BoardPageEl {
   children: BoardPageEl[] = [];
@@ -146,18 +190,20 @@ export class BoardPageEl {
   value = "";
   title = "";
   href = "";
-  rel = "";
   target = "";
+  rel = "";
   open = false;
   hidden = false;
   disabled = false;
   checked = false;
   scrolled = false;
   tabIndex = 0;
+  scrollTop = 0;
   dataset: Record<string, string> = {};
   style: Record<string, string> = { display: "" };
   attrs: Record<string, string> = {};
   parentNode: BoardPageEl | null = null;
+  ownerDocument: BoardPageDocumentStub | null = null;
   private text = "";
   private listeners: Record<string, BoardPageListener[]> = {};
 
@@ -169,6 +215,7 @@ export class BoardPageEl {
   }
 
   set textContent(value: string) {
+    for (const child of this.children) child.parentNode = null;
     this.children = [];
     this.text = value == null ? "" : String(value);
   }
@@ -183,12 +230,17 @@ export class BoardPageEl {
     return node;
   }
 
-  insertBefore(node: BoardPageEl, _before: BoardPageEl | null): BoardPageEl {
-    return this.appendChild(node);
+  insertBefore(node: BoardPageEl, before: BoardPageEl | null): BoardPageEl {
+    node.parentNode = this;
+    const index = before ? this.children.indexOf(before) : -1;
+    if (index < 0) this.children.push(node);
+    else this.children.splice(index, 0, node);
+    return node;
   }
 
   removeChild(node: BoardPageEl): BoardPageEl {
     this.children = this.children.filter((child) => child !== node);
+    node.parentNode = null;
     return node;
   }
 
@@ -202,9 +254,32 @@ export class BoardPageEl {
     this.listeners[type] = list;
   }
 
+  dispatch(type: string, init: { key?: string; target?: BoardPageEl } = {}): BoardPageEvent {
+    const ev: BoardPageEvent = {
+      target: init.target ?? this,
+      currentTarget: null,
+      key: init.key,
+      defaultPrevented: false,
+      propagationStopped: false,
+      preventDefault() {
+        ev.defaultPrevented = true;
+      },
+      stopPropagation() {
+        ev.propagationStopped = true;
+      },
+    };
+    let node: BoardPageEl | null = this;
+    while (node && !ev.propagationStopped) {
+      ev.currentTarget = node;
+      for (const fn of [...(node.listeners[type] ?? [])]) fn(ev);
+      node = node.parentNode;
+    }
+    ev.currentTarget = null;
+    return ev;
+  }
+
   emit(type: string, ev: Partial<Parameters<BoardPageListener>[0]> = {}): void {
-    const event = { stopPropagation: () => {}, preventDefault: () => {}, ...ev };
-    for (const fn of [...(this.listeners[type] ?? [])]) fn(event);
+    this.dispatch(type, { key: ev.key, target: ev.target });
   }
 
   click(): void {
@@ -232,11 +307,51 @@ export class BoardPageEl {
     return out;
   }
 
-  focus(): void {}
+  focus(_options?: unknown): void {
+    if (this.ownerDocument) this.ownerDocument.activeElement = this;
+  }
+
+  blur(): void {
+    if (this.ownerDocument && this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = null;
+  }
 
   scrollIntoView(): void {
     this.scrolled = true;
   }
+}
+
+function datasetKeyOf(attr: string): string {
+  return attr
+    .replace(/^data-/, "")
+    .split("-")
+    .map((piece, i) => (i === 0 ? piece : piece.charAt(0).toUpperCase() + piece.slice(1)))
+    .join("");
+}
+
+function matchesCompound(el: BoardPageEl, part: string): boolean {
+  const compound = /^([a-zA-Z][\w-]*)?((?:[.#][\w-]+|\[[^\]]+\])*)$/.exec(part);
+  if (!compound) return false;
+  const tag = compound[1] ?? "";
+  if (tag !== "" && el.tag !== tag) return false;
+  const suffixes = [...(compound[2] ?? "").matchAll(/([.#])([\w-]+)|\[([^\]]+)\]/g)];
+  if (suffixes.length === 0 && tag === "") return false;
+  for (const [, mark, name, attr] of suffixes) {
+    if (attr !== undefined) {
+      const eq = attr.indexOf("=");
+      const attrName = (eq < 0 ? attr : attr.slice(0, eq)).trim();
+      const want =
+        eq < 0
+          ? null
+          : attr
+              .slice(eq + 1)
+              .trim()
+              .replace(/^["']|["']$/g, "");
+      const got = attrName.startsWith("data-") ? el.dataset[datasetKeyOf(attrName)] : el.attrs[attrName];
+      if (want === null ? got === undefined : got !== want) return false;
+    } else if (mark === "." && !el.className.split(/\s+/).includes(name ?? "")) return false;
+    else if (mark === "#" && el.id !== name) return false;
+  }
+  return true;
 }
 
 /** HEAD-style alias for the shared element stub. */
@@ -245,27 +360,20 @@ export type FakeEl = BoardPageEl;
 
 function matchesBoardPageEl(el: BoardPageEl, selector: string): boolean {
   for (const rawPart of selector.split(",")) {
-    const part = rawPart.trim();
-    if (part === "" || /\s/.test(part)) continue;
-    const dataMatch = /^\[data-([\w-]+)="([^"]*)"\]$/.exec(part);
-    if (dataMatch) {
-      const key = (dataMatch[1] ?? "")
-        .split("-")
-        .map((piece, i) => (i === 0 ? piece : piece.charAt(0).toUpperCase() + piece.slice(1)))
-        .join("");
-      if (el.dataset[key] === dataMatch[2]) return true;
-      continue;
-    }
-    const compound = /^([a-zA-Z][\w-]*)?((?:[.#][\w-]+)*)$/.exec(part);
-    if (!compound) continue;
-    const tag = compound[1] ?? "";
-    if (tag !== "" && el.tag !== tag) continue;
-    const suffixes = [...(compound[2] ?? "").matchAll(/([.#])([\w-]+)/g)];
-    if (suffixes.length === 0 && tag === "") continue;
+    const parts = rawPart
+      .trim()
+      .split(/\s+/)
+      .filter((part) => part !== "");
+    if (parts.length === 0 || !matchesCompound(el, parts[parts.length - 1] ?? "")) continue;
+    let node: BoardPageEl | null = el.parentNode;
     let ok = true;
-    for (const [, mark, name] of suffixes) {
-      if (mark === "." && !el.className.split(/\s+/).includes(name ?? "")) ok = false;
-      if (mark === "#" && el.id !== name) ok = false;
+    for (let i = parts.length - 2; i >= 0; i--) {
+      while (node && !matchesCompound(node, parts[i] ?? "")) node = node.parentNode;
+      if (!node) {
+        ok = false;
+        break;
+      }
+      node = node.parentNode;
     }
     if (ok) return true;
   }
@@ -302,19 +410,23 @@ export interface BootBoardPageOptions {
   roleValue?: string;
   /** Synthetic elements `document.querySelector` can find, keyed by selector. */
   synthetic?: (create: (tag: string) => BoardPageEl) => Record<string, BoardPageEl>;
-  /** Wide-viewport fixture: `matchMedia("(min-width: 700px)")` matches. */
+  /**
+   * Wide-viewport fixture: `matchMedia("(min-width: 700px)")` matches.
+   * A first-screen-style call omitting it starts narrow; a main-style call
+   * omitting it starts wide. `resize(toWide)` flips it later.
+   */
   wide?: boolean;
-  /** Initial `window.location.hash` (HEAD style). */
+  /** Initial `window.location.hash` (first-screen style). */
   hash?: string;
-  /** Local forge for the default board body (HEAD style). */
+  /** Local forge for the default board body (first-screen style). */
   forge?: string;
   /** Catalog string handed to `renderBoardPage`. Defaults to `catalog123`. */
   catalog?: string;
-  /** `/api/board` fixture returned by the default fetch route (HEAD style). */
+  /** `/api/board` fixture returned by the default fetch route (first-screen style). */
   boardBody?: Record<string, unknown>;
-  /** HTTP status for the default `/api/board` route (HEAD style). */
+  /** HTTP status for the default `/api/board` route (first-screen style). */
   boardHttp?: number;
-  /** Route specs; returning `undefined` falls back to the healthy defaults (HEAD style). */
+  /** Route specs; returning `undefined` falls back to the healthy defaults (first-screen style). */
   fetchHandler?: (url: string, init?: RequestInit) => Endpoint | undefined;
 }
 
@@ -347,30 +459,88 @@ export function bootBoardPage(options: BootBoardPageOptions = {}) {
     byId.set(id, el);
   }
   const synthetic = options.synthetic ? options.synthetic((tag) => new BoardPageEl(tag)) : {};
-  const documentStub = {
-    getElementById: (id: string) => byId.get(id) ?? null,
-    querySelector: (sel: string) => synthetic[sel] ?? null,
-    querySelectorAll: (_sel: string) => [] as BoardPageEl[],
+  const findById = (root: BoardPageEl, id: string): BoardPageEl | null => {
+    if (root.id === id) return root;
+    for (const child of root.children) {
+      const found = findById(child, id);
+      if (found) return found;
+    }
+    return null;
+  };
+  const documentListeners: Record<string, BoardPageListener[]> = {};
+  const documentStub: BoardPageDocumentStub = {
+    getElementById: (id: string) => {
+      const direct = byId.get(id);
+      if (direct) return direct;
+      for (const root of byId.values()) {
+        const found = findById(root, id);
+        if (found) return found;
+      }
+      return null;
+    },
+    // A synthetic element wins over the booted tree for its selector:
+    // existing tests read the bulk controls from the synthetic details
+    // element they pass in, so the tree fallback must not shadow it.
+    querySelector: (sel: string) => {
+      const pinned = synthetic[sel];
+      if (pinned) return pinned;
+      for (const root of byId.values()) {
+        if (matchesBoardPageEl(root, sel)) return root;
+        const found = root.querySelector(sel);
+        if (found) return found;
+      }
+      return null;
+    },
+    querySelectorAll: (sel: string) => {
+      const out: BoardPageEl[] = [];
+      for (const root of byId.values()) {
+        if (matchesBoardPageEl(root, sel)) out.push(root);
+        out.push(...root.querySelectorAll(sel));
+      }
+      return out;
+    },
     activeElement: null,
     readyState: "complete",
-    createElement: (tag: string) => new BoardPageEl(tag),
+    createElement: (tag: string) => {
+      const created = new BoardPageEl(tag);
+      created.ownerDocument = documentStub;
+      return created;
+    },
     createTextNode: (text: string) => {
       const node = new BoardPageEl("#text");
+      node.ownerDocument = documentStub;
       node.textContent = text;
       return node;
     },
-    addEventListener: (_type: string, _fn: BoardPageListener) => {},
+    addEventListener: (type: string, fn: BoardPageListener) => {
+      const list = documentListeners[type] ?? [];
+      list.push(fn);
+      documentListeners[type] = list;
+    },
   };
-  const windowListeners: Record<string, Array<() => void>> = {};
+  for (const root of byId.values()) root.ownerDocument = documentStub;
+  for (const pinned of Object.values(synthetic)) pinned.ownerDocument = documentStub;
+  const windowListeners: Record<string, BoardPageListener[]> = {};
+  // First-screen-style calls start narrow unless `wide` is set; main-style
+  // calls (no first-screen-only option) start wide. `resize` flips this.
+  let wide = headStyle ? options.wide === true : true;
+  let reloads = 0;
+  let keyCounter = 0;
   const windowStub = {
-    matchMedia: (_query: string) => ({ matches: headStyle ? options.wide === true : true }),
-    addEventListener: (type: string, fn: () => void) => {
+    matchMedia: () => ({ matches: wide }),
+    addEventListener: (type: string, fn: BoardPageListener) => {
       const list = windowListeners[type] ?? [];
       list.push(fn);
       windowListeners[type] = list;
     },
-    location: { hash: options.hash ?? "" },
-    crypto: { randomUUID: () => "00000000-0000-4000-8000-000000000000" },
+    crypto: { randomUUID: () => `00000000-0000-4000-8000-${String(++keyCounter).padStart(12, "0")}` },
+    confirm: () => true,
+    location: {
+      hash: options.hash ?? "",
+      reload: () => {
+        reloads += 1;
+      },
+    },
   };
   const calls: FetchCall[] = [];
   const catalog = options.catalog ?? "catalog123";
@@ -463,7 +633,7 @@ export function bootBoardPage(options: BootBoardPageOptions = {}) {
     }
   );
   const el = (id: string) => {
-    const found = byId.get(id);
+    const found = documentStub.getElementById(id);
     if (!found) throw new Error(`missing #${id}`);
     return found;
   };
@@ -472,6 +642,7 @@ export function bootBoardPage(options: BootBoardPageOptions = {}) {
   return {
     el,
     byId,
+    documentStub,
     calls,
     intervals,
     timers: intervals,
@@ -480,6 +651,38 @@ export function bootBoardPage(options: BootBoardPageOptions = {}) {
     html,
     walk,
     sheet,
+    get reloads() {
+      return reloads;
+    },
+    resize(toWide: boolean) {
+      wide = toWide;
+      const ev: BoardPageEvent = {
+        target: documentStub.getElementById("sheet-wrap") ?? (documentStub as unknown as BoardPageEl),
+        currentTarget: null,
+        defaultPrevented: false,
+        propagationStopped: false,
+        preventDefault() {},
+        stopPropagation() {},
+      };
+      for (const fn of [...(windowListeners["resize"] ?? [])]) fn(ev);
+    },
+    dispatchDocument(type: string, init: { key?: string; target?: BoardPageEl } = {}): BoardPageEvent {
+      const ev: BoardPageEvent = {
+        target: init.target ?? documentStub.activeElement ?? (documentStub as unknown as BoardPageEl),
+        currentTarget: null,
+        key: init.key,
+        defaultPrevented: false,
+        propagationStopped: false,
+        preventDefault() {
+          ev.defaultPrevented = true;
+        },
+        stopPropagation() {
+          ev.propagationStopped = true;
+        },
+      };
+      for (const fn of [...(documentListeners[type] ?? [])]) fn(ev);
+      return ev;
+    },
     async settle() {
       for (let i = 0; i < 30; i++) await Promise.resolve();
     },
@@ -494,7 +697,7 @@ export function bootBoardPage(options: BootBoardPageOptions = {}) {
     },
     setHash(hash: string) {
       windowStub.location.hash = hash;
-      for (const fn of [...(windowListeners.hashchange ?? [])]) fn();
+      for (const fn of [...(windowListeners.hashchange ?? [])]) fn({ stopPropagation: () => {} });
     },
     chooseForge(next: string) {
       const forgeSwitch = el("forge-switch");

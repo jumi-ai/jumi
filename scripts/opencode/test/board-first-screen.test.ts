@@ -726,7 +726,9 @@ describe("board first screen", () => {
     expect(visible).not.toContain("Jumi adaptation");
     expect(visible).not.toContain("preserving control's host ID");
     expect(visible).toContain('id="catalog-mismatch"');
-    expect(visible).toContain("Board updated — refresh to get the latest kick list.");
+    expect(visible).toContain(
+      'Board updated — <button id="catalog-reload" type="button">Reload page</button> to get the latest kick list.'
+    );
     expect(visible).toContain('<details id="signin-panel"');
     expect(visible).not.toContain('<details id="signin-panel" open');
     const summaryAt = visible.indexOf('id="attention-summary"');
