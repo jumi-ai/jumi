@@ -1971,6 +1971,14 @@ function renderWaiting(groups, data, forge) {
 function render() {
   const data = state.data;
   if (!data) { $("inspector").textContent = "Select a row to see detail."; return; }
+  const focusedId = document.activeElement && document.activeElement.id ? document.activeElement.id : null;
+  // A *-confirm button is tied to the confirmation that built it: only
+  // restore focus to it when that same fingerprint survives this render.
+  // validateConfirm() drops the confirmation on a changed target (and a
+  // successful kick clears it before load()), and renderInspector() then
+  // builds a fresh confirmation under the same id — refocusing that would
+  // let the next Enter submit a kick never confirmed for the new target.
+  const focusedConfirmFp = (focusedId === "insp-confirm" || focusedId === "sheet-confirm") && state.confirm ? state.confirm.fingerprint : null;
   validateConfirm();
   const groups = groupsOf(data);
   const inList = $("inprogress");
@@ -1978,13 +1986,13 @@ function render() {
   if (inList) inList.textContent = "";
   if (sitList) sitList.textContent = "";
   const focusedKey = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.key : null;
-  const focusedId = document.activeElement && document.activeElement.id ? document.activeElement.id : null;
   renderNeeds(groups, data, state.forge);
   renderRunning(groups, data, state.forge);
   renderWaiting(groups, data, state.forge);
   renderInspector();
   syncSheet();
-  const focusedEl = focusedId ? document.getElementById(focusedId) : null;
+  const confirmFocusStale = (focusedId === "insp-confirm" || focusedId === "sheet-confirm") && !(focusedConfirmFp !== null && state.confirm && state.confirm.fingerprint === focusedConfirmFp);
+  const focusedEl = focusedId && !confirmFocusStale ? document.getElementById(focusedId) : null;
   if (focusedEl && focusedEl.focus) { try { focusedEl.focus({ preventScroll: true }); } catch (e) { try { focusedEl.focus(); } catch (e2) {} } }
   else if (focusedKey) {
     const next = document.querySelector('[data-key="' + focusedKey + '"]');

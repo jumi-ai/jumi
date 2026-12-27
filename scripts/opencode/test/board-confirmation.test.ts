@@ -654,6 +654,44 @@ describe("board confirmation tied to its action (#1528)", () => {
     expect(page.kickCalls()).toHaveLength(4);
   });
 
+  test("desktop: changed head does not move focus to the replacement confirmation, and Enter on the old focus does not submit; a successful kick does not refocus either", async () => {
+    const page = bootBoard({ wide: true, data: boardData([reviewItem()]) });
+    await page.settle();
+    page.click(page.buttonIn(page.rowFor(7), "Requeue review"));
+    await page.settle();
+    const oldPrimary = page.byIdOrNull("insp-confirm") as FakeEl;
+    expect(oldPrimary).not.toBeNull();
+    expect(page.documentStub.activeElement).toBe(oldPrimary);
+
+    page.setData(boardData([reviewItem({ commit: HEAD_B })]));
+    await page.refresh();
+    const replacement = page.byIdOrNull("insp-confirm") as FakeEl;
+    expect(replacement).not.toBeNull();
+    expect(replacement).not.toBe(oldPrimary);
+    // Focus must not be rebound to the fresh confirmation for the new head:
+    // the operator never confirmed that target, so the next Enter must go
+    // to the old focus (nowhere useful), not to the replacement button.
+    expect(page.documentStub.activeElement).not.toBe(replacement);
+    page.pressEnter(page.documentStub.activeElement as FakeEl);
+    await page.settle();
+    expect(page.kickCalls()).toHaveLength(0);
+
+    // An explicit click on the fresh confirmation still submits...
+    page.setKick(200, { ok: true });
+    page.click(page.byIdOrNull("insp-confirm") as FakeEl);
+    await page.settle();
+    expect(page.kickCalls()).toHaveLength(1);
+    // ...but the successful kick must not land focus on the brand-new
+    // confirmation the reload renders for the still-actionable row, so a
+    // following Enter cannot resubmit under the new key.
+    const afterSuccess = page.byIdOrNull("insp-confirm") as FakeEl;
+    expect(afterSuccess).not.toBeNull();
+    expect(page.documentStub.activeElement).not.toBe(afterSuccess);
+    page.pressEnter(page.documentStub.activeElement as FakeEl);
+    await page.settle();
+    expect(page.kickCalls()).toHaveLength(1);
+  });
+
   test("stale data disables the confirmation; ambiguous failures keep the key across the gap, a recorded refusal rotates it", async () => {
     const page = bootBoard({ wide: true, data: boardData([reviewItem()]) });
     await page.settle();
