@@ -187,6 +187,27 @@ describe("board first screen", () => {
     expect(page.el("attention-summary").textContent).toBe("1 item needs attention on this forge.");
   });
 
+  test("selected peer forge with no peer entry shows the attention count as unavailable, not zero", async () => {
+    const page = bootBoard({
+      boardBody: {
+        forge: "gitea",
+        catalog: "catalog123",
+        in_progress: [],
+        sitting: [],
+        needs_kick: [attentionRow],
+        grant: "",
+      },
+    });
+    await page.settle();
+    page.chooseForge("github");
+    await page.settle();
+    expect(page.el("attention-summary").textContent).toBe(
+      "Attention count unavailable: the github peer is unreachable."
+    );
+    expect(page.el("needs-groups").textContent).toContain("counts unknown");
+    expect(page.el("needs-groups").textContent).not.toContain("(0)");
+  });
+
   test("selected peer forge that answered empty still says no items need attention", async () => {
     const page = bootBoard({
       boardBody: {

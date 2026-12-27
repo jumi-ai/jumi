@@ -100,7 +100,11 @@ function updateBoardAttentionSummary() {
   const localForge = (data && data.forge) || "gitea";
   if (data && state.forge && state.forge !== localForge) {
     const peer = data.peers && data.peers[state.forge];
-    if (peer && peer.available === false) {
+    let unavailable = Boolean(peer && peer.available === false);
+    if (!unavailable && typeof forgeInfo === "function" && typeof groupsOf === "function") {
+      try { unavailable = forgeInfo(groupsOf(data), data, state.forge).available === false; } catch (e) {}
+    }
+    if (unavailable) {
       box.textContent = "Attention count unavailable: the " + state.forge + " peer is unreachable.";
       return;
     }
