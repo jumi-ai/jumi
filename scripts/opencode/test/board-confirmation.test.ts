@@ -325,10 +325,12 @@ function bootBoard(opts: { wide: boolean; bakedCatalog?: string; data: Record<st
   let reloads = 0;
   let data = opts.data;
   let boardFails = false;
-  let kickSpec = { status: 422, body: { error: "Refused: stale head" } as unknown };
+  let kickSpec = { status: 422, body: { error: "Refused: stale head", code: "not-kickable" } as unknown };
   let kickDeferred = false;
   let resolveDeferredKick: ((response: ReturnType<typeof jsonResponse>) => void) | null = null;
-  let bulkSpec = { status: 422, body: { error: "Bulk refused: stale" } as unknown };
+  // A request-level bulk refusal records no kick log, so the batch key is
+  // kept for the retry (unlike a recorded single-kick refusal below).
+  let bulkSpec = { status: 503, body: { error: "Bulk refused: stale" } as unknown };
   const calls: FetchCall[] = [];
   const intervals: { id: number; ms: number; fn: () => void }[] = [];
   const timeouts: { id: number; ms: number; fn: () => void }[] = [];
@@ -594,7 +596,7 @@ describe("board confirmation tied to its action (#1528)", () => {
     expect(page.rowFor(7).className).not.toContain("selected");
   });
 
-  test("desktop: unchanged refresh keeps key, error, and focus; changed head invalidates without submitting", async () => {
+  test("desktop: unchanged refresh keeps error and focus; a recorded refusal rotates the key; changed head invalidates without submitting", async () => {
     const page = bootBoard({ wide: true, data: boardData([reviewItem()]) });
     await page.settle();
     page.click(page.buttonIn(page.rowFor(7), "Requeue review"));
@@ -615,7 +617,11 @@ describe("board confirmation tied to its action (#1528)", () => {
     page.click(primaryAfterRefresh);
     await page.settle();
     expect(page.kickCalls()).toHaveLength(2);
-    expect(page.kickKey(page.kickCalls()[1] as FetchCall)).toBe(firstKey);
+    // The 422 was recorded under firstKey; retrying it would replay the
+    // recorded refusal forever, so the retry must carry a fresh key.
+    const retryKey = page.kickKey(page.kickCalls()[1] as FetchCall);
+    expect(retryKey).not.toBe(firstKey);
+    expect(page.el("insp-msg").textContent).toBe("Refused: stale head");
 
     page.click(page.byIdOrNull("insp-close") as FakeEl);
     await page.settle();
@@ -624,7 +630,7 @@ describe("board confirmation tied to its action (#1528)", () => {
     await page.settle();
     expect(page.kickCalls()).toHaveLength(3);
     const dismissalKey = page.kickKey(page.kickCalls()[2] as FetchCall);
-    expect(dismissalKey).not.toBe(firstKey);
+    expect(dismissalKey).not.toBe(retryKey);
 
     const stalePrimary = page.byIdOrNull("insp-confirm") as FakeEl;
     page.setData(boardData([reviewItem({ commit: HEAD_B })]));
@@ -648,14 +654,16 @@ describe("board confirmation tied to its action (#1528)", () => {
     expect(page.kickCalls()).toHaveLength(4);
   });
 
-  test("stale data disables the confirmation; an unchanged fresh response restores the same key", async () => {
+  test("stale data disables the confirmation; ambiguous failures keep the key across the gap, a recorded refusal rotates it", async () => {
     const page = bootBoard({ wide: true, data: boardData([reviewItem()]) });
     await page.settle();
+    page.setKick(503, { error: "queue unavailable" });
     page.click(page.buttonIn(page.rowFor(7), "Requeue review"));
     await page.settle();
     page.click(page.byIdOrNull("insp-confirm") as FakeEl);
     await page.settle();
     const firstKey = page.kickKey(page.kickCalls()[0] as FetchCall);
+    expect(page.el("insp-msg").textContent).toBe("queue unavailable");
 
     page.setBoardFails(true);
     await page.refresh();
@@ -669,13 +677,30 @@ describe("board confirmation tied to its action (#1528)", () => {
     expect(primary).not.toBeNull();
     page.click(primary);
     await page.settle();
+    // The 503 recorded nothing and the target never changed, so the key
+    // survives the stale gap and the refreshes around it.
     expect(page.kickKey(page.kickCalls()[1] as FetchCall)).toBe(firstKey);
+
+    page.setKick(401, { error: "unauthorized" });
+    page.click(page.byIdOrNull("insp-confirm") as FakeEl);
+    await page.settle();
+    expect(page.kickKey(page.kickCalls()[2] as FetchCall)).toBe(firstKey);
+    expect(page.el("insp-msg").textContent).toBe("Sign in via the edge proxy, then try again.");
+
+    page.setKick(422, { error: "Refused: stale head", code: "not-kickable" });
+    page.click(page.byIdOrNull("insp-confirm") as FakeEl);
+    await page.settle();
+    expect(page.kickKey(page.kickCalls()[3] as FetchCall)).toBe(firstKey);
+    expect(page.el("insp-msg").textContent).toBe("Refused: stale head");
+    page.click(page.byIdOrNull("insp-confirm") as FakeEl);
+    await page.settle();
+    expect(page.kickKey(page.kickCalls()[4] as FetchCall)).not.toBe(firstKey);
   });
 
-  test("phone: unchanged refresh keeps key and error in the sheet; changed latch generation closes it and does not submit", async () => {
+  test("phone: unchanged refresh keeps the error in the sheet and a recorded refusal rotates the key; changed latch generation closes it and does not submit", async () => {
     const page = bootBoard({ wide: false, data: boardData([stuckItem(3)]) });
     await page.settle();
-    page.setKick(422, { error: "Latch moved" });
+    page.setKick(422, { error: "Latch moved", code: "conflict" });
     page.click(page.buttonIn(page.rowFor(12), "Clear latch"));
     await page.settle();
     expect(page.el("sheet-wrap").hidden).toBe(false);
@@ -692,7 +717,11 @@ describe("board confirmation tied to its action (#1528)", () => {
     page.click(page.byIdOrNull("sheet-confirm") as FakeEl);
     await page.settle();
     expect(page.kickCalls()).toHaveLength(2);
-    expect(page.kickKey(page.kickCalls()[1] as FetchCall)).toBe(firstKey);
+    // Recorded 409 under firstKey: the retry needs a fresh key, and the
+    // refusal text stays on screen.
+    const retryKey = page.kickKey(page.kickCalls()[1] as FetchCall);
+    expect(retryKey).not.toBe(firstKey);
+    expect(page.el("sheet-msg").textContent).toBe("Latch moved");
 
     const stalePrimary = page.byIdOrNull("sheet-confirm") as FakeEl;
     page.setData(boardData([stuckItem(4)]));
@@ -708,7 +737,7 @@ describe("board confirmation tied to its action (#1528)", () => {
     page.click(page.byIdOrNull("sheet-confirm") as FakeEl);
     await page.settle();
     expect(page.kickCalls()).toHaveLength(3);
-    expect(page.kickKey(page.kickCalls()[2] as FetchCall)).not.toBe(firstKey);
+    expect(page.kickKey(page.kickCalls()[2] as FetchCall)).not.toBe(retryKey);
   });
 
   test("desktop: a refusal that lands after a refresh during the kick replaces Working… immediately", async () => {
@@ -725,14 +754,14 @@ describe("board confirmation tied to its action (#1528)", () => {
     await page.refresh();
     expect(page.el("insp-msg").textContent).toBe("Working…");
 
-    page.resolveKick(422, { error: "Refused: stale head" });
+    page.resolveKick(422, { error: "Refused: stale head", code: "not-kickable" });
     await page.settle();
     expect(page.el("insp-msg").textContent).toBe("Refused: stale head");
 
     page.click(page.byIdOrNull("insp-confirm") as FakeEl);
     await page.settle();
     expect(page.kickCalls()).toHaveLength(2);
-    expect(page.kickKey(page.kickCalls()[1] as FetchCall)).toBe(firstKey);
+    expect(page.kickKey(page.kickCalls()[1] as FetchCall)).not.toBe(firstKey);
   });
 
   test("phone: a refusal that lands after a refresh during the kick replaces Working… in the sheet immediately", async () => {
@@ -751,17 +780,17 @@ describe("board confirmation tied to its action (#1528)", () => {
     expect(page.el("sheet-wrap").hidden).toBe(false);
     expect(page.el("sheet-msg").textContent).toBe("Working…");
 
-    page.resolveKick(422, { error: "Latch moved" });
+    page.resolveKick(422, { error: "Latch moved", code: "conflict" });
     await page.settle();
     expect(page.el("sheet-msg").textContent).toBe("Latch moved");
 
     page.click(page.byIdOrNull("sheet-confirm") as FakeEl);
     await page.settle();
     expect(page.kickCalls()).toHaveLength(2);
-    expect(page.kickKey(page.kickCalls()[1] as FetchCall)).toBe(firstKey);
+    expect(page.kickKey(page.kickCalls()[1] as FetchCall)).not.toBe(firstKey);
   });
 
-  test("Escape dismisses a visible phone sheet but leaves a hidden sheet's confirmation and key alone", async () => {
+  test("Escape dismisses a visible phone sheet but leaves a hidden sheet's confirmation alone", async () => {
     const page = bootBoard({ wide: false, data: boardData([reviewItem()]) });
     await page.settle();
     page.click(page.buttonIn(page.rowFor(7), "Requeue review"));
@@ -795,7 +824,9 @@ describe("board confirmation tied to its action (#1528)", () => {
     page.click(page.byIdOrNull("insp-confirm") as FakeEl);
     await page.settle();
     expect(page.kickCalls()).toHaveLength(2);
-    expect(page.kickKey(page.kickCalls()[1] as FetchCall)).toBe(firstKey);
+    // The hidden sheet's Escape left the confirmation (and its error) in
+    // place, but the recorded refusal already rotated its key.
+    expect(page.kickKey(page.kickCalls()[1] as FetchCall)).not.toBe(firstKey);
   });
 
   test("bulk: refusal stays visible after redraws with the same batch key; a changed snapshot is not submitted", async () => {

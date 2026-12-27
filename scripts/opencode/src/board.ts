@@ -2012,9 +2012,12 @@ function confirmFingerprint(item, data) {
   const commit = typeof item.commit === "string" && item.commit.trim() !== "" ? item.commit : (typeof item.headSha === "string" ? item.headSha : "");
   return JSON.stringify([forgeOf(item, data), item.owner, item.repo, item.number, item.kind, item.reason, commit, typeof kick.kick === "string" ? kick.kick.trim() : "", typeof kick.effect === "string" ? kick.effect : "", typeof kick.expectedSkipReason === "string" ? kick.expectedSkipReason.trim() : "", typeof kick.expectedGeneration === "number" ? kick.expectedGeneration : null]);
 }
+function newIdempotencyKey() {
+  return window.crypto && window.crypto.randomUUID ? window.crypto.randomUUID() : String(Date.now()) + "-" + Math.floor(Math.random() * 1e9);
+}
 function confirmFor(item, data) {
   const fingerprint = confirmFingerprint(item, data);
-  if (!state.confirm || state.confirm.fingerprint !== fingerprint) { state.confirm = { fingerprint, idempotencyKey: (window.crypto && window.crypto.randomUUID ? window.crypto.randomUUID() : String(Date.now()) + "-" + Math.floor(Math.random() * 1e9)), error: "" }; }
+  if (!state.confirm || state.confirm.fingerprint !== fingerprint) { state.confirm = { fingerprint, idempotencyKey: newIdempotencyKey(), error: "" }; }
   return state.confirm;
 }
 function validateConfirm() {
@@ -2041,7 +2044,7 @@ function confirmBlock(item, data, confirmIdPrefix) {
     wrap.appendChild(note);
     return wrap;
   }
-  if (hasKick && state.catalogOk) { const confirm = confirmFor(item, data); const idempotencyKey = confirm.idempotencyKey;
+  if (hasKick && state.catalogOk) { const confirm = confirmFor(item, data);
     const note = document.createElement("p");
     note.className = "consequence";
     note.textContent = "This will: " + item.kick.effect;
@@ -2070,25 +2073,36 @@ function confirmBlock(item, data, confirmIdPrefix) {
         if (item.kick && typeof item.kick.effect === "string") payload.effect = item.kick.effect;
         if (item.kick && typeof item.kick.expectedSkipReason === "string" && item.kick.expectedSkipReason.trim() !== "") payload.expectedSkipReason = item.kick.expectedSkipReason;
         if (item.kick && typeof item.kick.expectedGeneration === "number") payload.expectedGeneration = item.kick.expectedGeneration;
-        payload.idempotencyKey = idempotencyKey;
+        payload.idempotencyKey = confirm.idempotencyKey;
         const res = await fetch("/api/board/kick", {
           method: "POST",
           credentials: "same-origin",
-          headers: { "Content-Type": "application/json", Accept: "application/json", "Idempotency-Key": idempotencyKey },
+          headers: { "Content-Type": "application/json", Accept: "application/json", "Idempotency-Key": confirm.idempotencyKey },
           body: JSON.stringify(payload)
         });
         if (res.ok) {
           if (state.confirm === confirm) state.confirm = null;
           closeConfirm();
           await load();
-        } else if (res.status === 409 || res.status === 422 || res.status === 503) {
+        } else if (res.status === 404 || res.status === 409 || res.status === 422 || res.status === 503) {
           let detail = "";
+          let code = "";
           try {
             const data = await res.json();
             if (data && typeof data.error === "string" && data.error.trim() !== "") detail = data.error.trim();
+            if (data && typeof data.code === "string" && data.code.trim() !== "") code = data.code.trim();
           } catch {}
+          // A 404/409/422 carrying a server code/detail is a refusal the
+          // kick log recorded under this key: resubmitting it only replays
+          // "already decided" forever, even after the condition clears.
+          // Rotate the key (keeping the error) so the next explicit
+          // confirm attempt re-validates. 503 stays ambiguous — nothing was recorded — so
+          // its key is kept, like the 401/network paths below.
+          if (res.status !== 503 && (code !== "" || detail !== "") && state.confirm === confirm) { confirm.idempotencyKey = newIdempotencyKey(); }
           if (detail !== "") {
             setErr(detail);
+          } else if (res.status === 404) {
+            setErr("That row is gone. Refresh to update the list.");
           } else if (res.status === 409) {
             setErr("That kick is no longer offered for this row.");
           } else if (res.status === 503) {
@@ -2096,8 +2110,6 @@ function confirmBlock(item, data, confirmIdPrefix) {
           } else {
             setErr("Kick did not land (422). Close and confirm again to try once more.");
           }
-        } else if (res.status === 404) {
-          setErr("That row is gone. Refresh to update the list.");
         } else if (res.status === 401) {
           setErr("Sign in via the edge proxy, then try again.");
         } else {
