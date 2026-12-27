@@ -5,6 +5,7 @@ import {
   createBoardFetchHandler,
   isDismissalSitReason,
   PEER_FORGE,
+  REQUEUE_KICK_EFFECT,
   renderBoardPage,
 } from "../src/board.ts";
 import { PUSH_DETAIL_LAST_ERROR_MAX } from "../src/board_sit_kicks.ts";
@@ -393,6 +394,36 @@ describe("board rows needing a person (#1527)", () => {
     expect(String(payload.effect)).toContain("dismiss the exhausted push confirmation");
     expect(String(payload.effect)).toContain("does not queue work");
     expect(JSON.stringify(payload)).not.toContain(EXPECTED);
+  });
+
+  test("row prose stays in the inspector for rows that do not need a person", async () => {
+    const prose = "Review failed: long terminal ledger failure prose that stays in detail.";
+    const page = bootPage({
+      forge: "gitea",
+      catalog: "catalog123",
+      in_progress: [],
+      sitting: [],
+      needs_kick: [
+        {
+          reason: "review failed",
+          owner: "o",
+          repo: "r",
+          number: 7,
+          kind: "review",
+          forge: "gitea",
+          message: prose,
+          commit: EXPECTED,
+          kick: { effect: REQUEUE_KICK_EFFECT, kick: "review" },
+        },
+      ],
+    });
+    await page.settle();
+    const row = page.rows().find((li) => li.dataset.key === "gitea/o/r/review#7");
+    expect(row).toBeDefined();
+    expect(page.text(row!)).not.toContain(prose);
+    row!.emit("click");
+    await page.settle();
+    expect(page.text(page.el("inspector"))).toContain(prose);
   });
 });
 

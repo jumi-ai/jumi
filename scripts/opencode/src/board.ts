@@ -1753,12 +1753,14 @@ function rowItem(item, opts) {
   else if (item.headSha) subText += " · " + String(item.headSha).slice(0, 8);
   sub.textContent = subText;
   li.appendChild(sub);
-  const msgText = typeof item.message === "string" ? item.message.trim() : "";
-  if (msgText !== "") {
-    const msg = document.createElement("div");
-    msg.className = "row-message";
-    msg.textContent = msgText;
-    li.appendChild(msg);
+  if (attentionKind(item) === "needs-person") {
+    const msgText = typeof item.message === "string" ? item.message.trim() : "";
+    if (msgText !== "") {
+      const msg = document.createElement("div");
+      msg.className = "row-message";
+      msg.textContent = msgText;
+      li.appendChild(msg);
+    }
   }
   const detailText = rowDetailText(item);
   if (detailText !== "") {
