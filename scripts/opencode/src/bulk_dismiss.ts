@@ -1,3 +1,4 @@
+import { BodyTooLargeError, readBoundedText } from "./http_cap.ts";
 import { isUniqueViolation, type KickLogRecord, type ReviewJobStore } from "./review_jobs.ts";
 import type { RouterSitRecord, RouterSitStore } from "./router_sits.ts";
 import { errorMessage } from "./util/error.ts";
@@ -258,37 +259,6 @@ function dismissPeerUrlOf(peerUrl: string, forwardPath: string): string | undefi
   }
 }
 
-async function readCappedDismissBody(response: Response): Promise<{ text: string; tooLarge: boolean }> {
-  const reader = response.body?.getReader();
-  if (!reader) {
-    try {
-      const text = await response.text();
-      if (text.length > DISMISS_PEER_MAX_BYTES) return { text: "", tooLarge: true };
-      return { text, tooLarge: false };
-    } catch {
-      return { text: "", tooLarge: true };
-    }
-  }
-  const chunks: Uint8Array[] = [];
-  let seen = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!value) continue;
-    seen += value.byteLength;
-    if (seen > DISMISS_PEER_MAX_BYTES) {
-      await reader.cancel().catch(() => {});
-      return { text: "", tooLarge: true };
-    }
-    chunks.push(value);
-  }
-  try {
-    return { text: new TextDecoder().decode(Buffer.concat(chunks)), tooLarge: false };
-  } catch {
-    return { text: "", tooLarge: true };
-  }
-}
-
 const dismissLocks = new WeakMap<object, Map<string, Promise<void>>>();
 
 async function withStoreKeyLock<T>(store: object, key: string, fn: () => Promise<T>): Promise<T> {
@@ -400,13 +370,14 @@ async function forwardDismissToPeer(
     );
     return dismissJson(503, { error: "dismiss unavailable for this forge" });
   }
-  const { text, tooLarge } = await readCappedDismissBody(response).catch(() => ({
-    text: "",
-    tooLarge: true as const,
-  }));
-  if (tooLarge) {
+  let text: string;
+  try {
+    text = await readBoundedText(response, DISMISS_PEER_MAX_BYTES);
+  } catch (err) {
     logger(
-      `dismiss forward unavailable actor=${actor} forge=${DISMISS_PEER_FORGE} reason=${parsed.reason}: peer response too large`
+      `dismiss forward unavailable actor=${actor} forge=${DISMISS_PEER_FORGE} reason=${parsed.reason}: ${
+        err instanceof BodyTooLargeError ? "peer response too large" : errorMessage(err)
+      }`
     );
     return dismissJson(503, { error: "peer unavailable" });
   }
