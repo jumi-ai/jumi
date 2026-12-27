@@ -1,190 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { REQUEUE_KICK_EFFECT, renderBoardPage } from "../src/board.ts";
+import { REQUEUE_KICK_EFFECT } from "../src/board.ts";
+import { BOARD_PAGE_CORE_IDS, BOARD_PAGE_SOL_IDS, type BoardPageEl, bootBoardPage } from "./harness/board_page.ts";
 
-// Page-level harness for the board confirmations (#1528). The repo has no DOM
-// library, so this is a small fake DOM with bubbling events and the browser
-// default actions that matter here: Enter/Space on a button fires click,
-// Space on a checkbox toggles it. It runs the real rendered page script.
-
-type Listener = (ev: FakeEvent) => void;
-
-interface FakeEvent {
-  target: FakeEl;
-  currentTarget: FakeEl | null;
-  key?: string;
-  defaultPrevented: boolean;
-  propagationStopped: boolean;
-  preventDefault: () => void;
-  stopPropagation: () => void;
-}
-
-function datasetKey(attr: string): string {
-  return attr.replace(/^data-/, "").replace(/-([a-z])/g, (_m, c: string) => c.toUpperCase());
-}
-
-class FakeEl {
-  children: FakeEl[] = [];
-  parentNode: FakeEl | null = null;
-  className = "";
-  id = "";
-  type = "";
-  value = "";
-  href = "";
-  title = "";
-  hidden = false;
-  disabled = false;
-  checked = false;
-  open = false;
-  dataset: Record<string, string> = {};
-  style: { display: string } = { display: "" };
-  ownerDocument: FakeDocument | null = null;
-  private text = "";
-  private listeners: Record<string, Listener[]> = {};
-  readonly attrs: Record<string, string> = {};
-
-  constructor(readonly tag: string) {}
-
-  get firstChild(): FakeEl | null {
-    return this.children[0] ?? null;
-  }
-
-  get textContent(): string {
-    if (this.children.length === 0) return this.text;
-    return this.children.map((child) => child.textContent).join("");
-  }
-
-  set textContent(value: string) {
-    for (const child of this.children) child.parentNode = null;
-    this.children = [];
-    this.text = value == null ? "" : String(value);
-  }
-
-  appendChild(node: FakeEl): FakeEl {
-    node.parentNode = this;
-    this.children.push(node);
-    return node;
-  }
-
-  insertBefore(node: FakeEl, ref: FakeEl | null): FakeEl {
-    node.parentNode = this;
-    const index = ref ? this.children.indexOf(ref) : -1;
-    if (index < 0) this.children.push(node);
-    else this.children.splice(index, 0, node);
-    return node;
-  }
-
-  removeChild(node: FakeEl): FakeEl {
-    const index = this.children.indexOf(node);
-    if (index >= 0) this.children.splice(index, 1);
-    node.parentNode = null;
-    return node;
-  }
-
-  setAttribute(name: string, value: string): void {
-    this.attrs[name] = value;
-  }
-
-  addEventListener(type: string, fn: Listener): void {
-    const list = this.listeners[type] ?? [];
-    list.push(fn);
-    this.listeners[type] = list;
-  }
-
-  dispatch(type: string, init: { key?: string; target?: FakeEl } = {}): FakeEvent {
-    const ev: FakeEvent = {
-      target: init.target ?? this,
-      currentTarget: null,
-      key: init.key,
-      defaultPrevented: false,
-      propagationStopped: false,
-      preventDefault() {
-        ev.defaultPrevented = true;
-      },
-      stopPropagation() {
-        ev.propagationStopped = true;
-      },
-    };
-    let node: FakeEl | null = this;
-    while (node && !ev.propagationStopped) {
-      ev.currentTarget = node;
-      for (const fn of [...(node.listeners[type] ?? [])]) fn(ev);
-      node = node.parentNode;
-    }
-    ev.currentTarget = null;
-    return ev;
-  }
-
-  emit(type: string, ev: Partial<FakeEvent> = {}): void {
-    this.dispatch(type, { key: ev.key, target: ev.target });
-  }
-
-  matchesSimple(sel: string): boolean {
-    const match = /^([a-zA-Z][\w-]*)?((?:\.[\w-]+|\[[^\]]+\])*)$/.exec(sel.trim());
-    if (!match) return false;
-    const tag = match[1]?.toLowerCase();
-    if (tag && this.tag !== tag) return false;
-    const rest = match[2] ?? "";
-    for (const cls of rest.match(/\.[\w-]+/g) ?? []) {
-      if (!this.className.split(/\s+/).includes(cls.slice(1))) return false;
-    }
-    for (const attr of rest.match(/\[[^\]]+\]/g) ?? []) {
-      const inner = attr.slice(1, -1);
-      const eq = inner.indexOf("=");
-      if (eq < 0) return false;
-      const name = inner.slice(0, eq).trim();
-      const want = inner
-        .slice(eq + 1)
-        .trim()
-        .replace(/^"|"$/g, "");
-      const got = name.startsWith("data-") ? this.dataset[datasetKey(name)] : this.attrs[name];
-      if (got !== want) return false;
-    }
-    return true;
-  }
-
-  private matchesChain(parts: string[]): boolean {
-    if (!this.matchesSimple(parts[parts.length - 1] ?? "")) return false;
-    let node: FakeEl | null = this.parentNode;
-    for (let i = parts.length - 2; i >= 0; i--) {
-      while (node && !node.matchesSimple(parts[i] ?? "")) node = node.parentNode;
-      if (!node) return false;
-      node = node.parentNode;
-    }
-    return true;
-  }
-
-  querySelectorAll(sel: string): FakeEl[] {
-    const alternatives = sel.split(",").map((part) => part.trim().split(/\s+/));
-    const found: FakeEl[] = [];
-    const walk = (el: FakeEl) => {
-      for (const child of el.children) {
-        if (alternatives.some((parts) => child.matchesChain(parts))) found.push(child);
-        walk(child);
-      }
-    };
-    walk(this);
-    return found;
-  }
-
-  querySelector(sel: string): FakeEl | null {
-    return this.querySelectorAll(sel)[0] ?? null;
-  }
-
-  focus(): void {
-    if (this.ownerDocument) this.ownerDocument.activeElement = this;
-  }
-}
-
-interface FakeDocument {
-  readyState: string;
-  activeElement: FakeEl | null;
-  createElement: (tag: string) => FakeEl;
-  createTextNode: (text: string) => FakeEl;
-  getElementById: (id: string) => FakeEl | null;
-  querySelector: (sel: string) => FakeEl | null;
-  querySelectorAll: (sel: string) => FakeEl[];
-  addEventListener: (type: string, fn: Listener) => void;
-}
+// Board confirmations (#1528) on the shared board page harness
+// (`test/harness/board_page.ts`): bubbling events, focus tracking, the
+// narrow/wide switch, and `window.location` live there. This wrapper
+// only adds the mutable board/kick/bulk fixtures and the keyboard
+// helpers these flows drive (Enter/Space on a button fires click, Space
+// on a checkbox toggles it), mirroring the browser defaults.
 
 type FetchCall = { url: string; init?: RequestInit };
 
@@ -234,7 +57,7 @@ function boardData(items: Record<string, unknown>[], catalog = CATALOG): Record<
   return { forge: "gitea", catalog, in_progress: [], needs_kick: items, sitting: [], grant: "" };
 }
 
-function findAnchor(root: FakeEl, text: string): FakeEl {
+function findAnchor(root: BoardPageEl, text: string): BoardPageEl {
   if (root.tag === "a" && root.textContent === text) return root;
   for (const child of root.children) {
     try {
@@ -247,94 +70,6 @@ function findAnchor(root: FakeEl, text: string): FakeEl {
 }
 
 function bootBoard(opts: { wide: boolean; bakedCatalog?: string; data: Record<string, unknown> }) {
-  const html = renderBoardPage(opts.bakedCatalog ?? CATALOG);
-  const roots = new Map<string, FakeEl>();
-  const docListeners: Record<string, Listener[]> = {};
-  const documentStub: FakeDocument = {
-    readyState: "complete",
-    activeElement: null,
-    createElement: (tag) => {
-      const el = new FakeEl(tag);
-      el.ownerDocument = documentStub;
-      return el;
-    },
-    createTextNode: (text) => {
-      const el = new FakeEl("#text");
-      el.ownerDocument = documentStub;
-      el.textContent = text;
-      return el;
-    },
-    getElementById: (id) => {
-      const direct = roots.get(id);
-      if (direct) return direct;
-      for (const root of roots.values()) {
-        const byId = findById(root, id);
-        if (byId) return byId;
-      }
-      return null;
-    },
-    querySelector: (sel) => {
-      for (const root of roots.values()) {
-        if (root.matchesSimple(sel)) return root;
-        const found = root.querySelector(sel);
-        if (found) return found;
-      }
-      return null;
-    },
-    querySelectorAll: (sel) => {
-      const out: FakeEl[] = [];
-      for (const root of roots.values()) {
-        if (root.matchesSimple(sel)) out.push(root);
-        out.push(...root.querySelectorAll(sel));
-      }
-      return out;
-    },
-    addEventListener: (type, fn) => {
-      const list = docListeners[type] ?? [];
-      list.push(fn);
-      docListeners[type] = list;
-    },
-  };
-  function findById(el: FakeEl, id: string): FakeEl | null {
-    if (el.id === id) return el;
-    for (const child of el.children) {
-      const found = findById(child, id);
-      if (found) return found;
-    }
-    return null;
-  }
-  for (const tagMatch of html.matchAll(/<[^>]+>/g)) {
-    const chunk = tagMatch[0];
-    const idMatch = /\bid="([^"]+)"/.exec(chunk);
-    const tagName = /^<([a-zA-Z][\w-]*)/.exec(chunk)?.[1]?.toLowerCase() ?? "div";
-    if (!idMatch) continue;
-    const el = new FakeEl(tagName);
-    el.ownerDocument = documentStub;
-    el.id = idMatch[1] ?? "";
-    el.hidden = /\bhidden\b/.test(chunk);
-    if (el.id === "forge-switch") el.value = "gitea";
-    roots.set(el.id, el);
-  }
-
-  let wide = opts.wide;
-  const windowListeners: Record<string, Listener[]> = {};
-  const windowStub = {
-    matchMedia: () => ({ matches: wide }),
-    addEventListener: (type: string, fn: Listener) => {
-      const list = windowListeners[type] ?? [];
-      list.push(fn);
-      windowListeners[type] = list;
-    },
-    crypto: { randomUUID: () => `key-${++keyCounter}` },
-    confirm: () => true,
-    location: {
-      reload: () => {
-        reloads += 1;
-      },
-    },
-  };
-  let keyCounter = 0;
-  let reloads = 0;
   let data = opts.data;
   let boardFails = false;
   let kickSpec = { status: 422, body: { error: "Refused: stale head", code: "not-kickable" } as unknown };
@@ -343,114 +78,66 @@ function bootBoard(opts: { wide: boolean; bakedCatalog?: string; data: Record<st
   // A request-level bulk refusal records no kick log, so the batch key is
   // kept for the retry (unlike a recorded single-kick refusal below).
   let bulkSpec = { status: 503, body: { error: "Bulk refused: stale" } as unknown };
-  const calls: FetchCall[] = [];
-  const intervals: { id: number; ms: number; fn: () => void }[] = [];
-  const timeouts: { id: number; ms: number; fn: () => void }[] = [];
-  let nextTimer = 1;
-  const fetchImpl = async (url: string, init?: RequestInit) => {
-    calls.push({ url, init });
-    if (url === "/api/board") {
-      if (boardFails) throw new Error("board down");
-      return jsonResponse(200, data);
-    }
-    if (url === "/api/board/kick") {
-      if (kickDeferred) {
-        return new Promise<ReturnType<typeof jsonResponse>>((resolve) => {
-          resolveDeferredKick = resolve;
+  const ids = [...BOARD_PAGE_CORE_IDS, ...BOARD_PAGE_SOL_IDS];
+  const page = bootBoardPage({
+    wide: opts.wide,
+    catalog: opts.bakedCatalog ?? CATALOG,
+    ids,
+    fetchImpl: async (url: string) => {
+      if (url === "/api/board") {
+        if (boardFails) throw new Error("board down");
+        return jsonResponse(200, data);
+      }
+      if (url === "/api/board/kick") {
+        if (kickDeferred) {
+          return new Promise<ReturnType<typeof jsonResponse>>((resolve) => {
+            resolveDeferredKick = resolve;
+          });
+        }
+        return jsonResponse(kickSpec.status, kickSpec.body);
+      }
+      if (url === "/api/board/kick/bulk") return jsonResponse(bulkSpec.status, bulkSpec.body);
+      if (url.startsWith("/api/board/device-login/status")) {
+        return jsonResponse(200, {
+          available: true,
+          state: "idle",
+          hasXaiRunner: true,
+          hasCodexRunner: true,
+          authPresent: false,
+          codexAuthPresent: false,
+          leased: false,
         });
       }
-      return jsonResponse(kickSpec.status, kickSpec.body);
-    }
-    if (url === "/api/board/kick/bulk") return jsonResponse(bulkSpec.status, bulkSpec.body);
-    if (url.startsWith("/api/board/device-login/status")) {
-      return jsonResponse(200, {
-        available: true,
-        state: "idle",
-        hasXaiRunner: true,
-        hasCodexRunner: true,
-        authPresent: false,
-        codexAuthPresent: false,
-        leased: false,
-      });
-    }
-    if (url === "/api/board/sol-signin/status") return jsonResponse(200, { available: false });
-    if (url.startsWith("/api/board/device-login/")) return jsonResponse(200, { ok: true });
-    return jsonResponse(404, { error: `unexpected ${url}` });
-  };
-  const scriptStart = html.indexOf("<script>");
-  const scriptEnd = html.lastIndexOf("</script>");
-  if (scriptStart < 0 || scriptEnd < 0) throw new Error("board page is missing its script");
-  const script = html.slice(scriptStart + "<script>".length, scriptEnd);
-  const run = new Function(
-    "document",
-    "window",
-    "fetch",
-    "setInterval",
-    "clearInterval",
-    "setTimeout",
-    "clearTimeout",
-    script
-  );
-  run(
-    documentStub,
-    windowStub,
-    fetchImpl,
-    (fn: () => void, ms: number) => {
-      const id = nextTimer++;
-      intervals.push({ id, ms, fn });
-      return id;
+      if (url === "/api/board/sol-signin/status") return jsonResponse(200, { available: false });
+      if (url.startsWith("/api/board/device-login/")) return jsonResponse(200, { ok: true });
+      return jsonResponse(404, { error: `unexpected ${url}` });
     },
-    (id: number) => {
-      const index = intervals.findIndex((t) => t.id === id);
-      if (index >= 0) intervals.splice(index, 1);
-    },
-    (fn: () => void, ms: number) => {
-      const id = nextTimer++;
-      timeouts.push({ id, ms, fn });
-      return id;
-    },
-    (id: number) => {
-      const index = timeouts.findIndex((t) => t.id === id);
-      if (index >= 0) timeouts.splice(index, 1);
+  });
+  const walkAll = (root: BoardPageEl): BoardPageEl[] => [root, ...page.walk(root)];
+  const findAll = (predicate: (e: BoardPageEl) => boolean): BoardPageEl[] => {
+    const out: BoardPageEl[] = [];
+    for (const id of ids) {
+      const root = page.documentStub.getElementById(id);
+      if (!root) continue;
+      for (const node of walkAll(root)) {
+        if (predicate(node)) out.push(node);
+      }
     }
-  );
-
-  const el = (id: string) => {
-    const found = documentStub.getElementById(id);
-    if (!found) throw new Error(`missing #${id}`);
-    return found;
-  };
-  const findAll = (predicate: (e: FakeEl) => boolean): FakeEl[] => {
-    const out: FakeEl[] = [];
-    const walk = (e: FakeEl) => {
-      if (predicate(e)) out.push(e);
-      for (const child of e.children) walk(child);
-    };
-    for (const root of roots.values()) walk(root);
     return out;
   };
   const keyOfCall = (call: FetchCall) =>
     (call.init?.headers as Record<string, string> | undefined)?.["Idempotency-Key"] ??
     (call.init?.headers as Record<string, string> | undefined)?.["idempotency-key"];
-
-  function isDescendant(e: FakeEl, root: FakeEl): boolean {
-    let node: FakeEl | null = e.parentNode;
-    while (node) {
-      if (node === root) return true;
-      node = node.parentNode;
-    }
-    return false;
-  }
+  const settle = async () => {
+    for (let i = 0; i < 60; i++) await Promise.resolve();
+  };
   return {
-    calls,
-    el,
-    documentStub,
+    el: page.el,
+    documentStub: page.documentStub,
     get reloads() {
-      return reloads;
+      return page.reloads;
     },
-    async settle() {
-      for (let i = 0; i < 60; i++) await Promise.resolve();
-    },
+    settle,
     setData(next: Record<string, unknown>) {
       data = next;
     },
@@ -474,48 +161,22 @@ function bootBoard(opts: { wide: boolean; bakedCatalog?: string; data: Record<st
       bulkSpec = { status, body };
     },
     async refresh() {
-      const timer = intervals.find((t) => t.ms === 15000);
+      const timer = page.timers.find((t) => t.ms === 15000);
       if (!timer) throw new Error("board refresh interval not registered");
       timer.fn();
-      await this.settle();
+      await settle();
     },
     resize(toWide: boolean) {
-      wide = toWide;
-      const ev: FakeEvent = {
-        target: el("sheet-wrap"),
-        currentTarget: null,
-        defaultPrevented: false,
-        propagationStopped: false,
-        preventDefault() {
-          ev.defaultPrevented = true;
-        },
-        stopPropagation() {
-          ev.propagationStopped = true;
-        },
-      };
-      for (const fn of [...(windowListeners["resize"] ?? [])]) fn(ev);
+      page.resize(toWide);
     },
     pressEscape() {
-      const ev: FakeEvent = {
-        target: documentStub.activeElement ?? el("sheet-wrap"),
-        currentTarget: null,
-        key: "Escape",
-        defaultPrevented: false,
-        propagationStopped: false,
-        preventDefault() {
-          ev.defaultPrevented = true;
-        },
-        stopPropagation() {
-          ev.propagationStopped = true;
-        },
-      };
-      for (const fn of [...(docListeners["keydown"] ?? [])]) fn(ev);
+      page.dispatchDocument("keydown", { key: "Escape", target: page.documentStub.activeElement ?? undefined });
     },
     kickCalls() {
-      return calls.filter((c) => c.url === "/api/board/kick");
+      return page.calls.filter((c) => c.url === "/api/board/kick");
     },
     bulkCalls() {
-      return calls.filter((c) => c.url === "/api/board/kick/bulk");
+      return page.calls.filter((c) => c.url === "/api/board/kick/bulk");
     },
     kickKey(call: FetchCall) {
       return keyOfCall(call);
@@ -527,10 +188,8 @@ function bootBoard(opts: { wide: boolean; bakedCatalog?: string; data: Record<st
       if (!row) throw new Error(`missing row #${number}`);
       return row;
     },
-    buttonIn(root: FakeEl, text: string) {
-      const btn = findAll((e) => e === root || isDescendant(e, root)).find(
-        (e) => e.tag === "button" && e.textContent.includes(text)
-      );
+    buttonIn(root: BoardPageEl, text: string) {
+      const btn = walkAll(root).find((e) => e.tag === "button" && e.textContent.includes(text));
       if (!btn) throw new Error(`missing button ${text}`);
       return btn;
     },
@@ -548,14 +207,14 @@ function bootBoard(opts: { wide: boolean; bakedCatalog?: string; data: Record<st
       return box;
     },
     byIdOrNull(id: string) {
-      return documentStub.getElementById(id);
+      return page.documentStub.getElementById(id);
     },
-    pressEnter(target: FakeEl) {
+    pressEnter(target: BoardPageEl) {
       const ev = target.dispatch("keydown", { key: "Enter" });
       if (!ev.defaultPrevented && target.tag === "button") target.dispatch("click");
       return ev;
     },
-    pressSpace(target: FakeEl) {
+    pressSpace(target: BoardPageEl) {
       const ev = target.dispatch("keydown", { key: " " });
       if (!ev.defaultPrevented) {
         if (target.tag === "input" && target.type === "checkbox") {
@@ -569,7 +228,7 @@ function bootBoard(opts: { wide: boolean; bakedCatalog?: string; data: Record<st
       }
       return ev;
     },
-    click(target: FakeEl) {
+    click(target: BoardPageEl) {
       target.dispatch("click");
     },
   };
@@ -615,7 +274,7 @@ describe("board confirmation tied to its action (#1528)", () => {
     await page.settle();
     const primary = page.byIdOrNull("insp-confirm");
     expect(primary).not.toBeNull();
-    page.click(primary as FakeEl);
+    page.click(primary as BoardPageEl);
     await page.settle();
     expect(page.kickCalls()).toHaveLength(1);
     const firstKey = page.kickKey(page.kickCalls()[0] as FetchCall);
@@ -625,7 +284,7 @@ describe("board confirmation tied to its action (#1528)", () => {
     await page.refresh();
     expect(page.el("insp-msg").textContent).toBe("Refused: stale head");
     expect(page.documentStub.activeElement?.id).toBe("insp-confirm");
-    const primaryAfterRefresh = page.byIdOrNull("insp-confirm") as FakeEl;
+    const primaryAfterRefresh = page.byIdOrNull("insp-confirm") as BoardPageEl;
     page.click(primaryAfterRefresh);
     await page.settle();
     expect(page.kickCalls()).toHaveLength(2);
@@ -635,23 +294,23 @@ describe("board confirmation tied to its action (#1528)", () => {
     expect(retryKey).not.toBe(firstKey);
     expect(page.el("insp-msg").textContent).toBe("Refused: stale head");
 
-    page.click(page.byIdOrNull("insp-close") as FakeEl);
+    page.click(page.byIdOrNull("insp-close") as BoardPageEl);
     await page.settle();
     expect(page.el("insp-msg").textContent).toBe("");
-    page.click(page.byIdOrNull("insp-confirm") as FakeEl);
+    page.click(page.byIdOrNull("insp-confirm") as BoardPageEl);
     await page.settle();
     expect(page.kickCalls()).toHaveLength(3);
     const dismissalKey = page.kickKey(page.kickCalls()[2] as FetchCall);
     expect(dismissalKey).not.toBe(retryKey);
 
-    const stalePrimary = page.byIdOrNull("insp-confirm") as FakeEl;
+    const stalePrimary = page.byIdOrNull("insp-confirm") as BoardPageEl;
     page.setData(boardData([reviewItem({ commit: HEAD_B })]));
     await page.refresh();
     expect(page.el("insp-msg").textContent).toBe("");
     page.click(stalePrimary);
     await page.settle();
     expect(page.kickCalls()).toHaveLength(3);
-    const freshPrimary = page.byIdOrNull("insp-confirm") as FakeEl;
+    const freshPrimary = page.byIdOrNull("insp-confirm") as BoardPageEl;
     page.click(freshPrimary);
     await page.settle();
     expect(page.kickCalls()).toHaveLength(4);
@@ -671,35 +330,35 @@ describe("board confirmation tied to its action (#1528)", () => {
     await page.settle();
     page.click(page.buttonIn(page.rowFor(7), "Requeue review"));
     await page.settle();
-    const oldPrimary = page.byIdOrNull("insp-confirm") as FakeEl;
+    const oldPrimary = page.byIdOrNull("insp-confirm") as BoardPageEl;
     expect(oldPrimary).not.toBeNull();
     expect(page.documentStub.activeElement).toBe(oldPrimary);
 
     page.setData(boardData([reviewItem({ commit: HEAD_B })]));
     await page.refresh();
-    const replacement = page.byIdOrNull("insp-confirm") as FakeEl;
+    const replacement = page.byIdOrNull("insp-confirm") as BoardPageEl;
     expect(replacement).not.toBeNull();
     expect(replacement).not.toBe(oldPrimary);
     // Focus must not be rebound to the fresh confirmation for the new head:
     // the operator never confirmed that target, so the next Enter must go
     // to the old focus (nowhere useful), not to the replacement button.
     expect(page.documentStub.activeElement).not.toBe(replacement);
-    page.pressEnter(page.documentStub.activeElement as FakeEl);
+    page.pressEnter(page.documentStub.activeElement as BoardPageEl);
     await page.settle();
     expect(page.kickCalls()).toHaveLength(0);
 
     // An explicit click on the fresh confirmation still submits...
     page.setKick(200, { ok: true });
-    page.click(page.byIdOrNull("insp-confirm") as FakeEl);
+    page.click(page.byIdOrNull("insp-confirm") as BoardPageEl);
     await page.settle();
     expect(page.kickCalls()).toHaveLength(1);
     // ...but the successful kick must not land focus on the brand-new
     // confirmation the reload renders for the still-actionable row, so a
     // following Enter cannot resubmit under the new key.
-    const afterSuccess = page.byIdOrNull("insp-confirm") as FakeEl;
+    const afterSuccess = page.byIdOrNull("insp-confirm") as BoardPageEl;
     expect(afterSuccess).not.toBeNull();
     expect(page.documentStub.activeElement).not.toBe(afterSuccess);
-    page.pressEnter(page.documentStub.activeElement as FakeEl);
+    page.pressEnter(page.documentStub.activeElement as BoardPageEl);
     await page.settle();
     expect(page.kickCalls()).toHaveLength(1);
   });
@@ -710,7 +369,7 @@ describe("board confirmation tied to its action (#1528)", () => {
     page.setKick(503, { error: "queue unavailable" });
     page.click(page.buttonIn(page.rowFor(7), "Requeue review"));
     await page.settle();
-    page.click(page.byIdOrNull("insp-confirm") as FakeEl);
+    page.click(page.byIdOrNull("insp-confirm") as BoardPageEl);
     await page.settle();
     const firstKey = page.kickKey(page.kickCalls()[0] as FetchCall);
     expect(page.el("insp-msg").textContent).toBe("queue unavailable");
@@ -723,7 +382,7 @@ describe("board confirmation tied to its action (#1528)", () => {
     page.setBoardFails(false);
     await page.refresh();
     expect(page.el("stale").hidden).toBe(true);
-    const primary = page.byIdOrNull("insp-confirm") as FakeEl;
+    const primary = page.byIdOrNull("insp-confirm") as BoardPageEl;
     expect(primary).not.toBeNull();
     page.click(primary);
     await page.settle();
@@ -732,17 +391,17 @@ describe("board confirmation tied to its action (#1528)", () => {
     expect(page.kickKey(page.kickCalls()[1] as FetchCall)).toBe(firstKey);
 
     page.setKick(401, { error: "unauthorized" });
-    page.click(page.byIdOrNull("insp-confirm") as FakeEl);
+    page.click(page.byIdOrNull("insp-confirm") as BoardPageEl);
     await page.settle();
     expect(page.kickKey(page.kickCalls()[2] as FetchCall)).toBe(firstKey);
     expect(page.el("insp-msg").textContent).toBe("Sign in via the edge proxy, then try again.");
 
     page.setKick(422, { error: "Refused: stale head", code: "not-kickable" });
-    page.click(page.byIdOrNull("insp-confirm") as FakeEl);
+    page.click(page.byIdOrNull("insp-confirm") as BoardPageEl);
     await page.settle();
     expect(page.kickKey(page.kickCalls()[3] as FetchCall)).toBe(firstKey);
     expect(page.el("insp-msg").textContent).toBe("Refused: stale head");
-    page.click(page.byIdOrNull("insp-confirm") as FakeEl);
+    page.click(page.byIdOrNull("insp-confirm") as BoardPageEl);
     await page.settle();
     expect(page.kickKey(page.kickCalls()[4] as FetchCall)).not.toBe(firstKey);
   });
@@ -754,7 +413,7 @@ describe("board confirmation tied to its action (#1528)", () => {
     page.click(page.buttonIn(page.rowFor(12), "Clear latch"));
     await page.settle();
     expect(page.el("sheet-wrap").hidden).toBe(false);
-    const primary = page.byIdOrNull("sheet-confirm") as FakeEl;
+    const primary = page.byIdOrNull("sheet-confirm") as BoardPageEl;
     page.click(primary);
     await page.settle();
     expect(page.kickCalls()).toHaveLength(1);
@@ -764,7 +423,7 @@ describe("board confirmation tied to its action (#1528)", () => {
     await page.refresh();
     expect(page.el("sheet-wrap").hidden).toBe(false);
     expect(page.el("sheet-msg").textContent).toBe("Latch moved");
-    page.click(page.byIdOrNull("sheet-confirm") as FakeEl);
+    page.click(page.byIdOrNull("sheet-confirm") as BoardPageEl);
     await page.settle();
     expect(page.kickCalls()).toHaveLength(2);
     // Recorded 409 under firstKey: the retry needs a fresh key, and the
@@ -773,7 +432,7 @@ describe("board confirmation tied to its action (#1528)", () => {
     expect(retryKey).not.toBe(firstKey);
     expect(page.el("sheet-msg").textContent).toBe("Latch moved");
 
-    const stalePrimary = page.byIdOrNull("sheet-confirm") as FakeEl;
+    const stalePrimary = page.byIdOrNull("sheet-confirm") as BoardPageEl;
     page.setData(boardData([stuckItem(4)]));
     await page.refresh();
     expect(page.el("sheet-wrap").hidden).toBe(true);
@@ -784,7 +443,7 @@ describe("board confirmation tied to its action (#1528)", () => {
     page.click(page.buttonIn(page.rowFor(12), "Clear latch"));
     await page.settle();
     expect(page.el("sheet-wrap").hidden).toBe(false);
-    page.click(page.byIdOrNull("sheet-confirm") as FakeEl);
+    page.click(page.byIdOrNull("sheet-confirm") as BoardPageEl);
     await page.settle();
     expect(page.kickCalls()).toHaveLength(3);
     expect(page.kickKey(page.kickCalls()[2] as FetchCall)).not.toBe(retryKey);
@@ -797,7 +456,7 @@ describe("board confirmation tied to its action (#1528)", () => {
     page.click(page.buttonIn(page.rowFor(12), "Clear latch"));
     await page.settle();
     expect(page.el("sheet-wrap").hidden).toBe(false);
-    page.click(page.byIdOrNull("sheet-confirm") as FakeEl);
+    page.click(page.byIdOrNull("sheet-confirm") as BoardPageEl);
     await page.settle();
     expect(page.kickCalls()).toHaveLength(1);
     const firstKey = page.kickKey(page.kickCalls()[0] as FetchCall);
@@ -818,7 +477,7 @@ describe("board confirmation tied to its action (#1528)", () => {
     await page.refresh();
     expect(page.el("sheet-wrap").hidden).toBe(false);
     expect(page.el("sheet-msg").textContent).toBe("Peer unavailable");
-    page.click(page.byIdOrNull("sheet-confirm") as FakeEl);
+    page.click(page.byIdOrNull("sheet-confirm") as BoardPageEl);
     await page.settle();
     expect(page.kickCalls()).toHaveLength(2);
     // The 503 recorded nothing, so nothing rotated the key before the
@@ -841,7 +500,7 @@ describe("board confirmation tied to its action (#1528)", () => {
     page.click(page.buttonIn(page.rowFor(7), "Requeue review"));
     await page.settle();
     expect(page.el("sheet-wrap").hidden).toBe(false);
-    const sheet = page.el("sheet") as FakeEl & { scrollTop: number };
+    const sheet = page.el("sheet");
     sheet.scrollTop = 123;
     const forgeLink = findAnchor(sheet, "Open in forge");
     forgeLink.focus();
@@ -868,6 +527,34 @@ describe("board confirmation tied to its action (#1528)", () => {
     expect(page.documentStub.activeElement).toBe(findAnchor(sheet, "Open in forge"));
     expect(sheet.scrollTop).toBe(123);
     expect(page.kickCalls()).toHaveLength(0);
+
+    // A trailing-slash-only forge URL renders the same href, so the
+    // signature (forgeBaseFor) is unchanged and the sheet is not rebuilt.
+    const confirmAfterRebuild = page.byIdOrNull("sheet-confirm");
+    page.setData({
+      ...withForgeUrl([reviewItem({ message: "Review failed again" })]),
+      forgeUrl: "https://gitea.example/",
+    });
+    await page.refresh();
+    expect(page.byIdOrNull("sheet-confirm")).toBe(confirmAfterRebuild);
+    expect(page.kickCalls()).toHaveLength(0);
+
+    // Removing the forge link rebuilds the sheet without it: focus must
+    // not land on the confirm button by position (the old index 0 was the
+    // link), and Enter on the old focus must not submit.
+    const focusedLink = findAnchor(sheet, "Open in forge");
+    focusedLink.focus();
+    expect(page.documentStub.activeElement).toBe(focusedLink);
+    page.setData(boardData([reviewItem({ message: "Review failed again" })]));
+    await page.refresh();
+    expect(page.el("sheet-wrap").hidden).toBe(false);
+    expect(page.byIdOrNull("sheet-confirm")).not.toBeNull();
+    expect(page.byIdOrNull("sheet-forge-link")).toBeNull();
+    expect(page.documentStub.activeElement?.id).not.toBe("sheet-confirm");
+    page.pressEnter(page.documentStub.activeElement as BoardPageEl);
+    await page.settle();
+    expect(page.kickCalls()).toHaveLength(0);
+    expect(sheet.scrollTop).toBe(123);
   });
 
   test("phone: a Sol sheet that replaced the board sheet content is not overwritten by the next refresh", async () => {
@@ -898,7 +585,7 @@ describe("board confirmation tied to its action (#1528)", () => {
     page.click(page.buttonIn(page.rowFor(7), "Requeue review"));
     await page.settle();
     page.deferKick();
-    page.click(page.byIdOrNull("insp-confirm") as FakeEl);
+    page.click(page.byIdOrNull("insp-confirm") as BoardPageEl);
     expect(page.kickCalls()).toHaveLength(1);
     expect(page.el("insp-msg").textContent).toBe("Working…");
     const firstKey = page.kickKey(page.kickCalls()[0] as FetchCall);
@@ -910,7 +597,7 @@ describe("board confirmation tied to its action (#1528)", () => {
     await page.settle();
     expect(page.el("insp-msg").textContent).toBe("Refused: stale head");
 
-    page.click(page.byIdOrNull("insp-confirm") as FakeEl);
+    page.click(page.byIdOrNull("insp-confirm") as BoardPageEl);
     await page.settle();
     expect(page.kickCalls()).toHaveLength(2);
     expect(page.kickKey(page.kickCalls()[1] as FetchCall)).not.toBe(firstKey);
@@ -923,7 +610,7 @@ describe("board confirmation tied to its action (#1528)", () => {
     await page.settle();
     expect(page.el("sheet-wrap").hidden).toBe(false);
     page.deferKick();
-    page.click(page.byIdOrNull("sheet-confirm") as FakeEl);
+    page.click(page.byIdOrNull("sheet-confirm") as BoardPageEl);
     expect(page.kickCalls()).toHaveLength(1);
     expect(page.el("sheet-msg").textContent).toBe("Working…");
     const firstKey = page.kickKey(page.kickCalls()[0] as FetchCall);
@@ -936,7 +623,7 @@ describe("board confirmation tied to its action (#1528)", () => {
     await page.settle();
     expect(page.el("sheet-msg").textContent).toBe("Latch moved");
 
-    page.click(page.byIdOrNull("sheet-confirm") as FakeEl);
+    page.click(page.byIdOrNull("sheet-confirm") as BoardPageEl);
     await page.settle();
     expect(page.kickCalls()).toHaveLength(2);
     expect(page.kickKey(page.kickCalls()[1] as FetchCall)).not.toBe(firstKey);
@@ -958,7 +645,7 @@ describe("board confirmation tied to its action (#1528)", () => {
     page.click(page.buttonIn(page.rowFor(7), "Requeue review"));
     await page.settle();
     expect(page.el("sheet-wrap").hidden).toBe(false);
-    page.click(page.byIdOrNull("sheet-confirm") as FakeEl);
+    page.click(page.byIdOrNull("sheet-confirm") as BoardPageEl);
     await page.settle();
     expect(page.kickCalls()).toHaveLength(1);
     const firstKey = page.kickKey(page.kickCalls()[0] as FetchCall);
@@ -973,7 +660,7 @@ describe("board confirmation tied to its action (#1528)", () => {
     await page.settle();
     expect(page.el("insp-msg").textContent).toBe("Refused: stale head");
 
-    page.click(page.byIdOrNull("insp-confirm") as FakeEl);
+    page.click(page.byIdOrNull("insp-confirm") as BoardPageEl);
     await page.settle();
     expect(page.kickCalls()).toHaveLength(2);
     // The hidden sheet's Escape left the confirmation (and its error) in

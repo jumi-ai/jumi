@@ -65,11 +65,9 @@ function sheetIsBoardConfirm() {
 // part of it: setErr writes the error into the live message elements
 // in place, and the key never renders, so neither needs a rebuild.
 function sheetSignature(item, data) {
-  const forge = forgeOf(item, data);
-  const peer = data.peers && data.peers[forge];
   let itemJson = "";
   try { itemJson = JSON.stringify(item); } catch (e) { itemJson = ""; }
-  return JSON.stringify([itemJson, confirmFingerprint(item, data), state.stale ? 1 : 0, state.catalogOk ? 1 : 0, forge === (data.forge || "gitea") ? (data.forgeUrl || "") : ((peer && peer.forgeUrl) || "")]);
+  return JSON.stringify([itemJson, confirmFingerprint(item, data), state.stale ? 1 : 0, state.catalogOk ? 1 : 0, forgeBaseFor(item, data)]);
 }
 function syncSheet() {
   const wrap = $("sheet-wrap");
@@ -79,21 +77,14 @@ function syncSheet() {
   const content = boardSheetWrap();
   if (content && content._sheetSignature === sheetSignature(item, state.data)) return;
   // The sheet must be rebuilt (a detail-only change, a stale/catalog
-  // flip), so carry the scroll position and the focused control across:
-  // the forge link has no id for render() to restore by, and clearing
-  // the sheet would otherwise clamp the scroll and drop focus.
+  // flip), so carry the scroll position across. Focus is not restored
+  // here: render() restores it by stable id (the confirm button, the
+  // forge links), so a rebuild that removes the focused link leaves
+  // focus off the confirm control instead of landing on it by position.
   const sheet = $("sheet");
   const scrollTop = sheet && typeof sheet.scrollTop === "number" ? sheet.scrollTop : 0;
-  const focusables = () => (sheet && typeof sheet.querySelectorAll === "function" ? sheet.querySelectorAll("a,button,input") : []);
-  let focusIndex = -1;
-  const before = focusables();
-  for (let i = 0; i < before.length; i++) { if (before[i] === document.activeElement) focusIndex = i; }
   buildSheet(item);
-  if (sheet) {
-    sheet.scrollTop = scrollTop;
-    const target = focusables()[focusIndex];
-    if (target && target.focus) { try { target.focus({ preventScroll: true }); } catch (e) { try { target.focus(); } catch (e2) {} } }
-  }
+  if (sheet) sheet.scrollTop = scrollTop;
 }
 function closeConfirm() { const wrap = $("sheet-wrap"); if (wrap) wrap.hidden = true; const sheet = $("sheet"); if (sheet && sheetIsBoardConfirm()) sheet.textContent = ""; }
 `;

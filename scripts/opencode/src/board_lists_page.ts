@@ -48,11 +48,12 @@ function forgeHref(item, data) {
   return base + "/" + encodeURIComponent(item.owner) + "/" + encodeURIComponent(item.repo) + "/" + path + "/" + item.number;
 }
 function rowLabelOf(item) { return item.owner + "/" + item.repo + "#" + item.number; }
-function appendRowLabel(container, item, data, withStatus) {
+function appendRowLabel(container, item, data, withStatus, linkId) {
   const label = rowLabelOf(item);
   const href = forgeHref(item, data);
   if (href) {
     const link = document.createElement("a");
+    if (linkId) link.id = linkId;
     link.href = href;
     link.target = "_blank";
     link.rel = "noopener";
@@ -310,9 +311,9 @@ function detailMetaText(item, data) {
   if (item.failingVerdict === true) subText += " · failing verdict";
   return subText;
 }
-function appendDetail(container, item, data) {
+function appendDetail(container, item, data, linkPrefix) {
   const title = document.createElement("h2");
-  appendRowLabel(title, item, data, true);
+  appendRowLabel(title, item, data, true, linkPrefix ? linkPrefix + "-forge-title-link" : "");
   container.appendChild(title);
   const msg = document.createElement("div");
   msg.className = "sub detail-message";
@@ -339,6 +340,7 @@ function appendDetail(container, item, data) {
   if (href) {
     const link = document.createElement("a");
     link.className = "forge-link";
+    if (linkPrefix) link.id = linkPrefix + "-forge-link";
     link.href = href;
     link.target = "_blank";
     link.rel = "noopener";
@@ -358,7 +360,7 @@ function renderInspector() {
   const data = state.data;
   const item = selectedItem();
   if (!item || !data) { box.textContent = "Select a row to see detail."; return; }
-  appendDetail(box, item, data);
+  appendDetail(box, item, data, "insp");
   box.appendChild(confirmBlock(item, data, "insp"));
 }
 // The phone sheet is a board confirmation: the marker lives on this
@@ -374,7 +376,7 @@ function buildSheet(item) {
   const content = document.createElement("div");
   if (content.dataset) content.dataset.boardConfirm = "1";
   content._sheetSignature = sheetSignature(item, data);
-  appendDetail(content, item, data);
+  appendDetail(content, item, data, "sheet");
   content.appendChild(confirmBlock(item, data, "sheet"));
   sheet.appendChild(content);
 }
