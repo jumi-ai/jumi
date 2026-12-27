@@ -1,3 +1,4 @@
+import { BOARD_ROW_ATTENTION_SCRIPT } from "./board_attention_page.ts";
 import { BOARD_DISMISS_SCRIPT } from "./board_bulk_dismiss_page.ts";
 import { BOARD_BULK_SCRIPT } from "./board_bulk_page.ts";
 import {
@@ -20,6 +21,26 @@ import { isBoardCandidateClosed } from "./board_recovery_closure.ts";
 import { handleBoardRecoveryRepair, runLocalRepair } from "./board_repair.ts";
 import { BOARD_REPAIR_SCRIPT } from "./board_repair_page.ts";
 import * as roundCap from "./board_round_cap.ts";
+import { BOARD_RUNNER_STATE_SCRIPT } from "./board_runner_page.ts";
+import {
+  type BoardRunnerState,
+  boardInflightMessage,
+  collectBoardRunnerState,
+  sanitizeBoardRunnerState,
+  unknownBoardRunnerState,
+} from "./board_runner_state.ts";
+import {
+  isDismissalSitReason,
+  kickForSit,
+  loadPushExhaustedDetails,
+  NO_KICK_SITS,
+  type PushExhaustedBoardStore,
+  type PushExhaustedDetail,
+  peerPushDetailFields,
+  SIT_KICK_EFFECTS,
+  SIT_KICK_IDS,
+  sitMessage,
+} from "./board_sit_kicks.ts";
 import { BOARD_SOL_SIGNIN_SCRIPT, SOL_SIGNIN_CARD_HTML } from "./board_sol_page.ts";
 import {
   handleSolSigninCancel,
@@ -32,19 +53,13 @@ import {
   SOL_SIGNIN_BOARD_STATUS_PATH,
 } from "./board_sol_signin.ts";
 import * as boardStuckKick from "./board_stuck_kick.ts";
-import {
-  DISMISS_CATALOG_SUFFIX,
-  handleDismissHttpRequest,
-  isBoardDismissPath,
-  isDismissalSitReason,
-} from "./bulk_dismiss.ts";
+import { DISMISS_CATALOG_SUFFIX, handleDismissHttpRequest, isBoardDismissPath } from "./bulk_dismiss.ts";
 import {
   BOARD_BULK_PATH,
   BULK_CATALOG_SUFFIX,
   bulkEligibleForRequeueItem,
   handleBulkHttpRequest,
 } from "./bulk_requeue.ts";
-import { describeGithubRateLimitWait, isGithubRateLimitWaitMarker } from "./github_rate_limit.ts";
 import {
   disabledKickWhy,
   isFailingVerdictRow,
@@ -60,8 +75,6 @@ import {
   parseStuckKickBody,
   rawKickIdOf,
 } from "./kick.ts";
-import { describePiCreditDeferWait, isPiCreditWaitMarker } from "./pi_pool_hold.ts";
-import { parseSkipWhy } from "./pr_decision.ts";
 import { fetchRequeueForgeSnapshot } from "./requeue_gate.ts";
 import type { KickLogRecord, ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import {
@@ -73,6 +86,7 @@ import {
   stuckIdempotencyMismatch,
 } from "./review_jobs.ts";
 import type { RouterSitReason, RouterSitRecord } from "./router_sits.ts";
+import { strictNeedsKickMessage } from "./strict_refresh_obligation.ts";
 import { cancelReviewWork } from "./stuck.ts";
 import { errorMessage } from "./util/error.ts";
 import { redactGitSecrets } from "./workspace.ts";
@@ -242,6 +256,14 @@ export interface BoardItem {
   commit?: string;
   /** Alias of commit for clients that expect headSha. Omitted otherwise. */
   headSha?: string;
+  /** Display-only expected commit for an exhausted push confirmation. Never sent in a kick payload. */
+  expectedCommit?: string;
+  /** Alias of expectedCommit matching the push-confirm store field. Never sent in a kick payload. */
+  expectedSha?: string;
+  /** Display-only branch for an exhausted push confirmation. Never sent in a kick payload. */
+  branch?: string;
+  /** Display-only bounded, redacted last error for an exhausted push confirmation. Never sent in a kick payload. */
+  lastError?: string;
   /** Epoch ms when the sit was decided. Sits only. */
   decidedAt?: number;
   /**
@@ -291,96 +313,14 @@ export interface BoardPeerStatus {
   inProgressOverflow?: number;
   sitting?: BoardItem[];
   sitting_on_purpose?: BoardItem[];
+  /** Peer factory runner state, validated and preserved for the combined page. */
+  runnerState?: BoardRunnerState;
+  runner_state?: BoardRunnerState;
   /** Stable unavailable marker. Never a token, URL, or forge secret. */
   error?: string;
 }
 
-/**
- * Sits with no button: waits the operator cannot finish from this page
- * (draft/not-ready, CI), plus already done, nothing to ship, or already queued.
- */
-const NO_KICK_SITS = new Set<string>([
-  "terminal-result",
-  "no-changes",
-  "repo-mutex",
-  "ci-not-completed",
-  "draft-wip",
-  "waiting-maintainer",
-  "shared-ci-wait",
-]);
-
-/** One sentence per sit reason, supplied by the server. The page renders this as the headline. */
-const SIT_MESSAGES: Record<string, string> = {
-  "ci-not-completed": "Waiting for CI to finish before review can start.",
-  "draft-wip": "Pull is draft or not ready and is waiting to be marked ready.",
-  "foreign-branch": "Pull comes from a foreign branch and cannot be picked up here.",
-  "no-closer": "No closing issue is linked to this pull.",
-  "implement-latch": "Stuck latch is holding follow-up for the open closer.",
-  "no-changes": "Finished with nothing to ship.",
-  "terminal-result": "Finished with a terminal result.",
-  "repo-mutex": "Already working on this pull in another job.",
-  "no-write-access": "Sender lacks write access for this pull.",
-  "not-labeled": "Pull is not labeled for pickup.",
-  "conflict-ignored": "conflicted, left to author (ignore label)",
-  "waiting-maintainer": "Waiting on a maintainer answer.",
-  "shared-ci-wait": "Waiting on another PR's fix to land.",
-  "push-unregistered": "Jumi pushed a commit the forge did not register.",
-};
-
-export function sitMessage(reason: RouterSitReason): string {
-  return SIT_MESSAGES[reason] ?? "Sitting on purpose.";
-}
-
-/**
- * A click that only removes the board row must say it only removes the row.
- * A stuck latch queues a worker job: conflict resolution when the latch is
- * a conflict cap, follow-up otherwise. The confirm names the job that will
- * actually run.
- */
-
-const SIT_KICK_EFFECTS: Record<string, string> = {
-  "foreign-branch": "Remove this board row only",
-  "no-closer": "Remove this board row only",
-  "implement-latch": roundCap.STUCK_FOLLOWUP_EFFECT,
-  "no-write-access": "Remove this board row only",
-  "not-labeled": "Remove this board row only",
-  "conflict-ignored": "Report conflict left to author (no job queued)",
-  "push-unregistered": "Remove this board row only",
-};
-
-/** Effect text for a stuck-latch kick: conflict resolution for a conflict-capped latch, follow-up otherwise. */
-function stuckKickEffect(stuckReason?: string | null): string {
-  return parseSkipWhy(stuckReason).kickKind === "conflict"
-    ? roundCap.STUCK_CONFLICT_EFFECT
-    : roundCap.STUCK_FOLLOWUP_EFFECT;
-}
-
-/** Kick id the page must send for each kickable sit. Owner-only payloads never confirm these. */
-const SIT_KICK_IDS: Record<string, string> = {
-  "foreign-branch": "sit-clear",
-  "no-closer": "sit-clear",
-  "implement-latch": "stuck",
-  "no-write-access": "sit-clear",
-  "not-labeled": "sit-clear",
-  "conflict-ignored": "sit-clear",
-  "push-unregistered": "sit-clear",
-};
-
-function kickForSit(
-  reason: RouterSitReason,
-  stuckReason?: string | null,
-  expectedGeneration?: number,
-  effectOverride?: string
-): BoardKick | undefined {
-  if (NO_KICK_SITS.has(reason)) return undefined;
-  const effect =
-    reason === "implement-latch"
-      ? (effectOverride ?? stuckKickEffect(stuckReason))
-      : (SIT_KICK_EFFECTS[reason] ?? "Remove this board row only");
-  const kick = SIT_KICK_IDS[reason] ?? "sit-clear";
-  const expected = reason === "implement-latch" ? roundCap.stuckKickExpectation(stuckReason, expectedGeneration) : {};
-  return { effect, kick, ...expected };
-}
+export { isDismissalSitReason, sitMessage };
 
 /** Server-provided effect for the same-commit requeue kick. The page confirms this text. */
 export const REQUEUE_KICK_EFFECT = "Rerun the review on the same commit, with no push and no CI rerun";
@@ -429,8 +369,6 @@ function primaryNumber(row: ReviewJobRecord): number {
   return row.prNumber;
 }
 
-export { isDismissalSitReason };
-
 /**
  * Presentation grouping for one board item. Pure and prose-free: verdict is
  * the ledger's `failingVerdict` flag, never a message match; maintainer
@@ -443,6 +381,7 @@ export type BoardAttentionKind =
   | "stuck-recovery"
   | "blocked"
   | "answer-needed"
+  | "needs-person"
   | "dismissal"
   | "waiting"
   | "running"
@@ -457,6 +396,7 @@ export function boardAttentionKindOf(item: BoardItem): BoardAttentionKind {
   if (reason === "implement skipped") return "blocked";
   if (reason === "waiting-maintainer") return item.unverified === true ? "waiting" : "answer-needed";
   if (reason === "shared-ci-wait") return "waiting";
+  if (reason === "strict-refresh-needs-kick" || reason === "push-unregistered") return "needs-person";
   if (isDismissalSitReason(reason)) return "dismissal";
   if (item.failingVerdict === true) return "verdict";
   if (reason === "follow-up failed" || item.kick?.effect === FOLLOWUP_REQUEUE_KICK_EFFECT) return "followup-failure";
@@ -467,29 +407,9 @@ export function boardAttentionKindOf(item: BoardItem): BoardAttentionKind {
   return "waiting";
 }
 
-function inflightMessage(kind: string, state: string): string {
-  const key = `${kind} ${state}`;
-  const messages: Record<string, string> = {
-    "review queued": "Review is queued and waiting for a worker.",
-    "review leased": "Review is running.",
-    "implement queued": "Implement is queued and waiting for a worker.",
-    "implement leased": "Implement is running.",
-    "follow-up queued": "Follow-up is queued and waiting for a worker.",
-    "follow-up leased": "Follow-up is running.",
-    "conflict queued": "Conflict merge is queued and waiting for a worker.",
-    "conflict leased": "Conflict merge is running.",
-  };
-  return messages[key] ?? `${kind} is ${state}.`;
-}
-
 function inflightItem(row: ReviewJobRecord, forge?: string): BoardItem {
   const reason = `${row.kind} ${row.state}`;
-  let message = inflightMessage(row.kind, row.state);
-  if (isGithubRateLimitWaitMarker(row.error)) {
-    message = `${capitalizeKind(row.kind)} is ${describeGithubRateLimitWait(row.error)}.`;
-  } else if (isPiCreditWaitMarker(row.error)) {
-    message = `${capitalizeKind(row.kind)} is ${describePiCreditDeferWait(row.error)}.`;
-  }
+  const message = boardInflightMessage(row.kind, row.state, row.error);
   const item: BoardItem = {
     reason,
     message,
@@ -508,11 +428,6 @@ function inflightItem(row: ReviewJobRecord, forge?: string): BoardItem {
   return item;
 }
 
-function capitalizeKind(kind: string): string {
-  if (!kind) return kind;
-  return kind.charAt(0).toUpperCase() + kind.slice(1);
-}
-
 function sitItem(
   sit: RouterSitRecord,
   forge?: string,
@@ -521,7 +436,8 @@ function sitItem(
   hasMaintainerDetail?: boolean,
   feedbackCeiling?: number,
   stuckGeneration?: number,
-  roundCapEffect?: string
+  roundCapEffect?: string,
+  pushDetail?: PushExhaustedDetail
 ): { item: BoardItem; kickable: boolean } {
   const baseMessage = sitMessage(sit.reason);
   const trimmedStuck = (stuckReason ?? "").trim();
@@ -544,6 +460,7 @@ function sitItem(
   };
   if (forge) item.forge = forge;
   applyMaintainerWaitDecoration(item, sit.reason, maintainerWait, hasMaintainerDetail);
+  if (sit.reason === "push-unregistered" && pushDetail) Object.assign(item, pushDetail);
   const kick = feedbackDisabled ? undefined : kickForSit(sit.reason, stuckReason, stuckGeneration, roundCapEffect);
   if (kick) item.kick = kick;
   return { item, kickable: kick !== undefined };
@@ -574,6 +491,8 @@ export interface BoardStore {
       }>
     >;
   };
+  /** Exhausted push confirmations, matched to push-unregistered sits for display only. */
+  pushConfirm?: PushExhaustedBoardStore["pushConfirm"];
   sits: {
     list(): Promise<RouterSitRecord[]>;
     listClosedPulls?(): Promise<Array<{ owner: string; repo: string; number: number }>>;
@@ -654,7 +573,10 @@ export function isBoardRepoInScope(owner: string, repo: string, scope?: BoardRep
   return true;
 }
 
-export type BuildBoardGroupsOpts = roundCap.BoardDisplayResolvers;
+export type BuildBoardGroupsOpts = roundCap.BoardDisplayResolvers & {
+  /** Router secrets redacted from display-only text such as the push-confirm last error. */
+  secrets?: readonly (string | undefined)[];
+};
 
 export async function buildBoardGroups(
   store: BoardStore,
@@ -692,7 +614,7 @@ export async function buildBoardGroups(
   }
   const all_in_progress = kept_in_progress.map((row) => inflightItem(row, forge));
   // Running rows sort before queued rows so the operator sees what Jumi is
-  // doing before what is waiting for a worker. Queued age comes from the
+  // doing before what is queued. Queued age comes from the
   // oldest queued createdAt the ledger reported.
   all_in_progress.sort((a, b) => {
     const aRun = a.reason.endsWith(" leased") ? 0 : 1;
@@ -808,8 +730,13 @@ export async function buildBoardGroups(
       if (inflightKeys.has(key) || inflightPullKeys.has(key)) continue;
       if (closedKeys.has(key)) continue;
       if (await isBoardCandidateClosed(store.sits, closedKeys, slot.owner, slot.repo, slot.prNumber, key)) continue;
-      const err = (slot.lastError ?? "refresh retries exhausted").trim().slice(0, 300);
-      const message = `Strict refresh needs attention on ${slot.owner}/${slot.repo}#${slot.baseBranch} (holder #${slot.prNumber}): ${err}`;
+      const message = strictNeedsKickMessage({
+        owner: slot.owner,
+        repo: slot.repo,
+        baseBranch: slot.baseBranch,
+        prNumber: slot.prNumber,
+        lastError: slot.lastError ?? null,
+      });
       const item: BoardItem = {
         reason: "strict-refresh-needs-kick",
         message,
@@ -856,6 +783,7 @@ export async function buildBoardGroups(
     })
   );
   const { byKey: maintainerByKey, hasTable: hasMaintainerTable } = await loadMaintainerWaitIndex(store.sits);
+  const pushDetails = await loadPushExhaustedDetails(store, opts?.secrets ?? []);
   const sitCtx = { sits: store.sits, closedKeys, byKey: maintainerByKey, hasTable: hasMaintainerTable };
   for (const sit of sits) {
     const key = `${sit.owner.toLowerCase()}/${sit.repo.toLowerCase()}#${sit.number}`;
@@ -885,7 +813,8 @@ export async function buildBoardGroups(
       sit.reason === "waiting-maintainer" ? hasMaintainerTable : undefined,
       feedbackCeiling,
       stuckLatch.generation,
-      roundCapEffect
+      roundCapEffect,
+      sit.reason === "push-unregistered" ? pushDetails.get(key) : undefined
     );
     if (kickable) needs_kick.push(item);
     else sitting.push(item);
@@ -909,7 +838,11 @@ export async function buildBoardGroups(
 }
 
 /** Keep only the public board shape. Drops tokens, payloads, and forge secrets. */
-function sanitizeBoardItem(value: unknown, fallbackForge: string): BoardItem | undefined {
+function sanitizeBoardItem(
+  value: unknown,
+  fallbackForge: string,
+  secrets: readonly (string | undefined)[] = []
+): BoardItem | undefined {
   if (!value || typeof value !== "object") return undefined;
   const rec = value as Record<string, unknown>;
   const owner = typeof rec.owner === "string" ? rec.owner : undefined;
@@ -933,28 +866,43 @@ function sanitizeBoardItem(value: unknown, fallbackForge: string): BoardItem | u
   if (typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt)) item.createdAt = rec.createdAt;
   if (rec.failingVerdict === true) item.failingVerdict = true;
   if (rec.bulkEligible === true) item.bulkEligible = true;
+  if (reason === "push-unregistered") Object.assign(item, peerPushDetailFields(rec, secrets));
   const kick = rec.kick as
     | { effect?: unknown; kick?: unknown; expectedSkipReason?: unknown; expectedGeneration?: unknown }
     | undefined;
-  if (kick && typeof kick === "object" && typeof kick.effect === "string" && kick.effect.trim() !== "") {
+  // Conflict-left-to-author and exhausted strict-refresh rows never offer a
+  // control, even when an older peer still supplies a kick payload.
+  if (
+    reason !== "conflict-ignored" &&
+    reason !== "strict-refresh-needs-kick" &&
+    kick &&
+    typeof kick === "object" &&
+    typeof kick.effect === "string" &&
+    kick.effect.trim() !== ""
+  ) {
     const id = typeof kick.kick === "string" && kick.kick.trim() !== "" ? kick.kick.trim() : "sit-clear";
     item.kick = { effect: kick.effect, kick: id, ...roundCap.peerKickExpectation(kick) };
   }
   return item;
 }
 
-function sanitizeBoardList(value: unknown, fallbackForge: string): BoardItem[] {
+function sanitizeBoardList(
+  value: unknown,
+  fallbackForge: string,
+  secrets: readonly (string | undefined)[] = []
+): BoardItem[] {
   if (!Array.isArray(value)) return [];
   const out: BoardItem[] = [];
   for (const entry of value) {
-    const item = sanitizeBoardItem(entry, fallbackForge);
+    const item = sanitizeBoardItem(entry, fallbackForge, secrets);
     if (item) out.push(item);
   }
   return out.slice(0, 500);
 }
 
 function peerUnavailable(forge: string = PEER_FORGE): BoardPeerStatus {
-  return { available: false, forge, error: "peer unavailable" };
+  const runnerState = unknownBoardRunnerState("peer unavailable");
+  return { available: false, forge, error: "peer unavailable", runnerState, runner_state: runnerState };
 }
 
 type BoardFetchFn = (input: string, init?: RequestInit) => Promise<Response>;
@@ -963,7 +911,8 @@ async function fetchPeerBoard(
   peerUrl: string,
   peerToken: string,
   fetchFn: BoardFetchFn = fetch,
-  timeoutMs: number = PEER_BOARD_TIMEOUT_MS
+  timeoutMs: number = PEER_BOARD_TIMEOUT_MS,
+  secrets: readonly (string | undefined)[] = []
 ): Promise<BoardPeerStatus> {
   const url = peerUrl.trim();
   const token = peerToken.trim();
@@ -1023,9 +972,9 @@ async function fetchPeerBoard(
     // and the homelab kick endpoint forwards peer-forge kicks to the peer
     // board listener over the bearer hop (never acting on the local store).
     const pinForge = (items: BoardItem[]): BoardItem[] => items.map((item) => ({ ...item, forge: PEER_FORGE }));
-    const in_progress = pinForge(sanitizeBoardList(body.in_progress ?? body.inProgress, PEER_FORGE));
-    const needs_kick = pinForge(sanitizeBoardList(body.needs_kick ?? body.needsKick, PEER_FORGE));
-    const sitting = pinForge(sanitizeBoardList(body.sitting ?? body.sitting_on_purpose, PEER_FORGE));
+    const in_progress = pinForge(sanitizeBoardList(body.in_progress ?? body.inProgress, PEER_FORGE, secrets));
+    const needs_kick = pinForge(sanitizeBoardList(body.needs_kick ?? body.needsKick, PEER_FORGE, secrets));
+    const sitting = pinForge(sanitizeBoardList(body.sitting ?? body.sitting_on_purpose, PEER_FORGE, secrets));
     const overflowRaw = body.needs_kick_overflow ?? body.needsKickOverflow;
     const overflow =
       typeof overflowRaw === "number" && Number.isInteger(overflowRaw) && overflowRaw > 0 ? overflowRaw : undefined;
@@ -1038,6 +987,7 @@ async function fetchPeerBoard(
       typeof body.forgeUrl === "string" && /^https?:\/\/[^/\s]/i.test(body.forgeUrl.trim())
         ? body.forgeUrl.trim()
         : undefined;
+    const runnerState = sanitizeBoardRunnerState(body.runnerState ?? body.runner_state);
     return {
       available: true,
       forge: PEER_FORGE,
@@ -1052,6 +1002,8 @@ async function fetchPeerBoard(
         : {}),
       sitting,
       sitting_on_purpose: [...sitting],
+      runnerState,
+      runner_state: runnerState,
     };
   } finally {
     clearTimeout(timer);
@@ -1332,6 +1284,8 @@ export interface BoardHandlerDeps {
    * is subscribed or when the forge is not GitHub.
    */
   githubAppWarnings?: readonly string[];
+  /** Runner names mapped to the local factory's matching sign-in control anchor (#grok/#codex). */
+  signInAnchors?: Record<string, string>;
   /** Serving-factory scope for the read-only board filter (unset keeps the view; queued/leased never filtered). */
   scope?: BoardRepoScope;
   maxFollowupRounds?: number;
@@ -1396,15 +1350,20 @@ function withForgeGroups(groups: BoardGroups, forge: string): BoardGroups {
  * Layout contract:
  * - Needs attention first, grouped by next action with counts and reasons:
  *   review execution failures, published findings (failing verdicts),
- *   stuck-job recovery, dependency re-checks, and maintainer answers.
- *   Dependency waits, drafts, unlabeled rows, and terminal no-ops stay out
- *   of the execution-failure group.
+ *   stuck-job recovery, dependency re-checks, maintainer answers, and rows
+ *   that need a person (exhausted strict refreshes with no button; and
+ *   unregistered pushes with their matching exhausted push-confirm detail
+ *   and secondary removal). Dependency waits, drafts, unlabeled rows, and
+ *   terminal no-ops stay out of the execution-failure group.
  * - Running & queued puts running jobs before queued jobs, shows
  *   running/queued counts and the oldest queued age, collapses a long queue
- *   behind a labeled disclosure, and marks capped views as capped.
+ *   behind a labeled disclosure, and marks capped views as capped. Runner
+ *   state shows each factory's cooldowns, quota resets, bounded rate-limit
+ *   summary, and subscription notices; unknown peer state is called unknown.
  * - Waiting / ignored is collapsed by reason. A dismissal-only action says
  *   Remove from board, lives in secondary controls, and keeps the same
- *   effect and confirmation.
+ *   effect and confirmation. A conflict left to the author says so on the
+ *   row and detail and offers no control, even from an older peer payload.
  * - Runner sign-in is reachable from the header without scrolling through
  *   jobs; its effects and access rules are unchanged.
  * - Rows lead with repository, number, and short status. Raw reason,
@@ -1459,6 +1418,7 @@ li.row.selected { outline: 2px solid currentColor; }
 li.row:focus { outline: 2px solid currentColor; }
 .row-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .reason { font-weight: 650; margin: 0; overflow-wrap: anywhere; }
+.row-message { font-size: 13px; margin-top: 4px; overflow-wrap: anywhere; }
 .sub { font-size: 13px; opacity: 0.8; overflow-wrap: anywhere; }
 .status-line { font-size: 13px; opacity: 0.8; margin-top: 6px; }
 .row-actions { margin-top: 8px; display: flex; gap: 8px; }
@@ -1594,9 +1554,11 @@ const REQUEUE_EFFECT = ${JSON.stringify(REQUEUE_KICK_EFFECT)};
 const FOLLOWUP_REQUEUE_EFFECT = ${JSON.stringify(FOLLOWUP_REQUEUE_KICK_EFFECT)};
 const BLOCKED_EFFECT = ${JSON.stringify(BLOCKED_IMPLEMENT_KICK_EFFECT)};
 const QUEUE_COLLAPSE_AT = 10;
-const DISMISSAL_REASONS = { "foreign-branch": 1, "no-closer": 1, "no-write-access": 1, "not-labeled": 1 };
+const DISMISSAL_REASONS = { "foreign-branch": 1, "no-closer": 1, "no-write-access": 1, "not-labeled": 1, "push-unregistered": 1 };
 const state = { data: null, selected: null, forge: "gitea", catalogOk: true, stale: false, openGroups: {} };
+${BOARD_RUNNER_STATE_SCRIPT}
 const $ = (id) => document.getElementById(id);
+${BOARD_ROW_ATTENTION_SCRIPT}
 const narrow = () => !window.matchMedia("(min-width: 700px)").matches;
 function keyOf(item) { const forge = item.forge || (state.data && state.data.forge) || "gitea"; return forge + "/" + item.owner + "/" + item.repo + "/" + item.kind + "#" + item.number; }
 function groupsOf(data) {
@@ -1653,6 +1615,7 @@ function attentionKind(item) {
   if (reason === "implement skipped") return "blocked";
   if (reason === "waiting-maintainer") return item.unverified === true ? "waiting" : "answer-needed";
   if (reason === "shared-ci-wait") return "waiting";
+  if (isNeedsPersonReason(reason)) return "needs-person";
   if (DISMISSAL_REASONS[reason]) return "dismissal";
   if (item.failingVerdict === true) return "verdict";
   if (reason === "follow-up failed" || (item.kick && item.kick.effect === FOLLOWUP_REQUEUE_EFFECT)) return "followup-failure";
@@ -1663,7 +1626,7 @@ function attentionKind(item) {
 function shortStatus(item) {
   const kind = attentionKind(item);
   if (kind === "running") return "Running " + item.kind;
-  if (kind === "queued") return "Queued " + item.kind;
+  if (kind === "queued") return (typeof item.message === "string" && item.message.trim() !== "" ? item.message : "Queued");
   if (kind === "exec-failure") return "Review failed";
   if (kind === "followup-failure") return "Follow-up failed";
   if (kind === "verdict") return "Findings published";
@@ -1674,15 +1637,18 @@ function shortStatus(item) {
   }
   if (kind === "blocked") return "Blocked — re-check ready";
   if (kind === "answer-needed") return "Needs maintainer answer";
+  if (kind === "needs-person") return needsPersonShortStatus(item);
   if (kind === "dismissal") return "Can remove from board";
+  if (item.reason === "conflict-ignored") return "Left to author";
   return item.reason;
 }
-function headlineOf(item) { return (typeof item.message === "string" && item.message.trim() !== "" ? item.message : item.reason); }
+function headlineOf(item) { return rowHeadlineText(item); }
 function isActionable(item) {
   if (state.stale) return false;
   if (!state.catalogOk) return false;
   if (!item.kick || typeof item.kick.effect !== "string" || item.kick.effect.trim() === "") return false;
   if (item.reason === "conflict-ignored") return false;
+  if (item.reason === "strict-refresh-needs-kick") return false;
   return true;
 }
 function isPrimaryAction(item) {
@@ -1783,6 +1749,22 @@ function rowItem(item, opts) {
   else if (item.headSha) subText += " · " + String(item.headSha).slice(0, 8);
   sub.textContent = subText;
   li.appendChild(sub);
+  if (attentionKind(item) === "needs-person") {
+    const msgText = typeof item.message === "string" ? item.message.trim() : "";
+    if (msgText !== "") {
+      const msg = document.createElement("div");
+      msg.className = "row-message";
+      msg.textContent = msgText;
+      li.appendChild(msg);
+    }
+  }
+  const detailText = rowDetailText(item);
+  if (detailText !== "") {
+    const detail = document.createElement("div");
+    detail.className = "row-detail sub";
+    detail.textContent = detailText;
+    li.appendChild(detail);
+  }
   const actionable = isActionable(item);
   if (actionable) {
     const actions = document.createElement("div");
@@ -1795,10 +1777,10 @@ function rowItem(item, opts) {
     btn.addEventListener("click", (ev) => { ev.stopPropagation(); if (state.stale) return; state.selected = keyOf(item); render(); openConfirm(item); });
     actions.appendChild(btn);
     li.appendChild(actions);
-  } else if (attentionKind(item) === "dismissal" || !item.kick) {
+  } else if (attentionKind(item) === "dismissal" || attentionKind(item) === "needs-person" || attentionKind(item) === "waiting" || !item.kick) {
     const line = document.createElement("div");
     line.className = "status-line";
-    line.textContent = item.reason === "conflict-ignored" ? "Left to author — no board action" : "Waiting — no board action";
+    line.textContent = rowStatusLineText(item);
     li.appendChild(line);
   }
   const activate = () => { state.selected = keyOf(item); render(); const el = $("inspector").querySelector("button"); if (el && !narrow()) { } };
@@ -1811,6 +1793,7 @@ function renderNeeds(groups, data, forge) {
   box.textContent = "";
   const needs = groups.needsKick.filter((item) => forgeOf(item, data) === forge);
   const waitingMaintainer = groups.sitting.filter((item) => forgeOf(item, data) === forge && item.reason === "waiting-maintainer" && item.unverified !== true);
+  const needsPerson = [...groups.needsKick, ...groups.sitting].filter((item) => forgeOf(item, data) === forge && attentionKind(item) === "needs-person");
   const defs = [
     { key: "exec-failure", title: "Review execution failed", why: "Requeue the same commit; prose stays in detail." },
     { key: "followup-failure", title: "Follow-up execution failed", why: "Queue follow-up again on the same commit; prose stays in detail." },
@@ -1818,6 +1801,7 @@ function renderNeeds(groups, data, forge) {
     { key: "stuck-recovery", title: "Stuck recovery", why: "Clear the latch and queue follow-up or conflict resolution." },
     { key: "blocked", title: "Dependency wait", why: "Re-check dependencies and queue implement when unblocked." },
     { key: "answer-needed", title: "Needs maintainer answer", why: "A maintainer question is waiting on the forge." },
+    { key: "needs-person", title: "Needs a person", why: "Retries are exhausted or the forge may not have registered the commit; the fix is outside the board." },
   ];
   let total = 0;
   for (const def of defs) {
@@ -1828,6 +1812,7 @@ function renderNeeds(groups, data, forge) {
     else if (def.key === "verdict") items = needs.filter((i) => attentionKind(i) === "verdict");
     else if (def.key === "stuck-recovery") items = needs.filter((i) => attentionKind(i) === "stuck-recovery");
     else if (def.key === "blocked") items = needs.filter((i) => attentionKind(i) === "blocked");
+    else if (def.key === "needs-person") items = needsPerson;
     total += items.length;
     const det = document.createElement("details");
     det.className = "group";
@@ -1872,15 +1857,18 @@ function renderRunning(groups, data, forge) {
   let text = "Running (" + running.length + ") · Queued (" + queued.length + ")";
   if (queued.length > 0) text += oldest > 0 ? " · Oldest queued " + ageText(oldest) : " · Oldest queued unknown";
   if (groups.inProgressOverflow > 0) text += " · Showing " + all.length + " of " + (all.length + groups.inProgressOverflow) + " — capped, not exhaustive";
+  const stateSummary = runnerStateSummaryText(data, forge);
+  if (stateSummary !== "") text += " · " + stateSummary;
   counts.textContent = text;
   const peerNote = $("peer-note");
   if (!groups.peerAvailable) { peerNote.hidden = false; peerNote.textContent = groups.peerNote; }
   else if (groups.peerNote) { peerNote.hidden = false; peerNote.textContent = groups.peerNote; }
   else { peerNote.hidden = true; peerNote.textContent = ""; }
+  renderRunnerState(lists, data);
   if (all.length === 0) {
     const li = document.createElement("div");
     li.className = "sub";
-    li.textContent = groups.peerAvailable ? "None — nothing running or queued on this forge." : "None locally — peer unavailable, showing local rows only.";
+    li.textContent = emptyRunSentence(groups, data, forge);
     lists.appendChild(li);
     return;
   }
@@ -1942,7 +1930,7 @@ function renderRunning(groups, data, forge) {
 function renderWaiting(groups, data, forge) {
   const box = $("waiting-groups");
   box.textContent = "";
-  const waiting = [...groups.sitting.filter((i) => i.reason !== "waiting-maintainer" || i.unverified === true), ...groups.needsKick.filter((i) => attentionKind(i) === "dismissal" || attentionKind(i) === "waiting")];
+  const waiting = [...groups.sitting.filter((i) => (i.reason !== "waiting-maintainer" || i.unverified === true) && attentionKind(i) !== "needs-person"), ...groups.needsKick.filter((i) => attentionKind(i) === "dismissal" || attentionKind(i) === "waiting")];
   const filtered = waiting.filter((item) => forgeOf(item, data) === forge);
   const byReason = {};
   for (const item of filtered) {
@@ -2014,7 +2002,14 @@ function confirmBlock(item, data, confirmIdPrefix) {
     wrap.appendChild(note);
     return wrap;
   }
-  if (hasKick && state.catalogOk) {
+  if (item.reason === "conflict-ignored" || item.reason === "strict-refresh-needs-kick") {
+    const note = document.createElement("p");
+    note.className = "consequence";
+    note.textContent = rowStatusLineText(item);
+    wrap.appendChild(note);
+    return wrap;
+  }
+  if (hasKick && state.catalogOk && isActionable(item)) {
     const note = document.createElement("p");
     note.className = "consequence";
     note.textContent = "This will: " + item.kick.effect;
@@ -2118,6 +2113,13 @@ function renderInspector() {
   if (item.failingVerdict === true) subText += " · failing verdict";
   sub.textContent = subText;
   box.appendChild(sub);
+  const detailText = rowDetailText(item);
+  if (detailText !== "") {
+    const detail = document.createElement("div");
+    detail.className = "sub";
+    detail.textContent = detailText;
+    box.appendChild(detail);
+  }
   const href = forgeHref(item, data);
   if (href) {
     const link = document.createElement("a");
@@ -2147,6 +2149,13 @@ function openConfirm(item) {
   msg.className = "sub";
   msg.textContent = headlineOf(item);
   sheet.appendChild(msg);
+  const detailText = rowDetailText(item);
+  if (detailText !== "") {
+    const detail = document.createElement("div");
+    detail.className = "sub";
+    detail.textContent = detailText;
+    sheet.appendChild(detail);
+  }
   sheet.appendChild(confirmBlock(item, data, "sheet"));
   wrap.hidden = false;
 }
@@ -2465,6 +2474,19 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
   const peerToken = (deps.peerToken ?? "").trim();
   const fetchFn = deps.fetchFn ?? fetch;
   const peerTimeoutMs = deps.peerTimeoutMs ?? PEER_BOARD_TIMEOUT_MS;
+  const githubAppWarnings = deps.githubAppWarnings === undefined ? undefined : [...deps.githubAppWarnings];
+  const signInAnchors = deps.signInAnchors;
+  const runnerStateBody = async (): Promise<Record<string, unknown>> => {
+    const runnerState = await collectBoardRunnerState({
+      store: deps.store,
+      ...(githubAppWarnings !== undefined ? { githubAppWarnings } : {}),
+    });
+    return {
+      runnerState,
+      runner_state: runnerState,
+      ...(signInAnchors ? { signInAnchors } : {}),
+    };
+  };
   // One-way hop: only the homelab board fans out. The peer (github factory)
   // never calls back, so the other factory still cannot reach the homelab forge.
   const shouldFetchPeer = isHomelabForge(localForge) && peerUrl !== "" && peerToken !== "";
@@ -2499,10 +2521,12 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
     deps.blockingQuestionAuthors
   ); // handler-lived TTL cache, shared across polls
   const capIssueFor = roundCap.capIssueRawLookup(deps.forgeApi);
+  const boardSecrets = deps.mcpSecrets ?? [];
   return async function fetch(request: Request): Promise<Response> {
     const boardOpts: BuildBoardGroupsOpts = {
       feedbackCeilingFor,
       roundCapEffectFor,
+      secrets: boardSecrets,
       ...(capIssueFor ? { capIssueFor } : {}),
     };
     const url = new URL(request.url);
@@ -2534,7 +2558,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
         feedbackCeilingFor,
         roundCapEffectFor,
         ...(capIssueFor ? { capIssueFor } : {}),
-        ...(deps.githubAppWarnings !== undefined ? { githubAppWarnings: [...deps.githubAppWarnings] } : {}),
+        ...(githubAppWarnings !== undefined ? { githubAppWarnings: [...githubAppWarnings] } : {}),
         runKick: async (body: unknown, idempotencyKey: string) => {
           // Inner kick logs echo the refusal `why`, which can carry a
           // planted secret from the ledger: redact them with the same MCP
@@ -2743,6 +2767,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
           forgeUrl,
           catalog: BOARD_KICK_CATALOG_VERSION,
           peers: {},
+          ...(await runnerStateBody()),
         };
         if (grantLine) body.grant = grantLine;
         return json(200, body);
@@ -2780,6 +2805,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
         forgeUrl,
         catalog: BOARD_KICK_CATALOG_VERSION,
         peers: {} as Record<string, BoardPeerStatus>,
+        ...(await runnerStateBody()),
       };
       if (grantLine) body.grant = grantLine;
       if (!shouldFetchPeer) {
@@ -2787,7 +2813,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
         return json(200, body);
       }
       try {
-        const peer = await fetchPeerBoard(peerUrl, peerToken, fetchFn, peerTimeoutMs);
+        const peer = await fetchPeerBoard(peerUrl, peerToken, fetchFn, peerTimeoutMs, boardSecrets);
         // Key by the constant, not the peer-supplied forge string, so a
         // misconfigured or compromised peer cannot collide with the local namespace.
         peer.forge = PEER_FORGE;
@@ -2831,6 +2857,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
           sitting: groups.sitting,
           sitting_on_purpose: [...groups.sitting],
           peers: {},
+          ...(await runnerStateBody()),
         });
       }
       if (!hasEdgeIdentity(request)) return json(401, { error: "missing edge identity" });
