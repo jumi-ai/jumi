@@ -2,6 +2,7 @@ import { readBoundedAttachmentBytes, readBoundedErrorText } from "./attachment_t
 import { FORGE_CAPABILITIES, type ForgeCapabilities } from "./forge_capabilities.ts";
 import { forgeRequestError, isForbiddenError, isNotFoundError } from "./forge_errors.ts";
 import { GITHUB_API_URL, GITHUB_GIT_USERNAME, type GithubTokenTarget } from "./github_auth.ts";
+import { GithubConditionalStore } from "./github_conditional_store.ts";
 import { type GithubComponent, githubRouteTemplate, recordGithubResponse } from "./github_metrics.ts";
 import {
   attachGithubPrReadEvidence,
@@ -686,6 +687,7 @@ export class GithubAPI {
   private readonly base: string;
   private readonly component: GithubComponent;
   private readonly prDetailTimeoutMs: number;
+  private readonly conditionalStore = new GithubConditionalStore();
   private viewerLogin: string | undefined;
   private viewerDatabaseId: number | undefined;
 
@@ -770,11 +772,15 @@ export class GithubAPI {
     path: string,
     body?: unknown,
     target?: GithubTokenTarget,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    conditional = false
   ): Promise<{ body: T; headers: Headers }> {
     const url = `${this.base}${path}`;
     const resolvedTarget = target ?? repoTargetFromPath(path);
     const token = await this.accessToken(resolvedTarget, signal);
+    const remembered = conditional ? this.conditionalStore.lookup(url, token) : undefined;
+    const headers = this.headerRecord(token);
+    if (remembered) headers["If-None-Match"] = remembered.etag;
     let res: Response;
     try {
       res = await this.fetchGithub(
@@ -782,7 +788,7 @@ export class GithubAPI {
         url,
         {
           method,
-          headers: this.headerRecord(token),
+          headers,
           body: body !== undefined ? JSON.stringify(body) : undefined,
           // The PR-detail GET carries the bounded timeout signal; a caller may
           // pass its own signal instead (bounded issue lookups). A stall then
@@ -803,6 +809,11 @@ export class GithubAPI {
       // aborts keep their current handling with no attachment.
       if (isTypedOrCodedTimeout(err)) attachGithubPrReadEvidence(err, { method, timeout: true });
       throw err;
+    }
+    // Only a 304 answer to an If-None-Match we actually sent replays the
+    // remembered body; a 304 to an unconditional request stays an error below.
+    if (conditional && res.status === 304 && remembered) {
+      return { body: remembered.body as T, headers: res.headers };
     }
     if (!res.ok) {
       const text = await res.text().catch(() => "");
@@ -828,7 +839,13 @@ export class GithubAPI {
     }
     if (res.status === 204) return { body: undefined as T, headers: res.headers };
     try {
-      return { body: (await res.json()) as T, headers: res.headers };
+      const parsed = (await res.json()) as T;
+      if (conditional && res.status === 200) {
+        const etag = res.headers.get("etag")?.trim();
+        if (etag) this.conditionalStore.remember(url, token, etag, parsed);
+        else this.conditionalStore.forget(url, token);
+      }
+      return { body: parsed, headers: res.headers };
     } catch (err) {
       // A typed/coded timeout while reading the response body (the
       // PR-detail timeout signal firing during `res.json()` surfaces
@@ -910,6 +927,10 @@ export class GithubAPI {
 
   private get<T>(path: string, target?: GithubTokenTarget, signal?: AbortSignal) {
     return this.request<T>("GET", path, undefined, target, signal);
+  }
+  private async conditionalGet<T>(path: string, target?: GithubTokenTarget, signal?: AbortSignal): Promise<T> {
+    const result = await this.requestFull<T>("GET", path, undefined, target, signal, true);
+    return result.body;
   }
   private post<T>(path: string, body: unknown, target?: GithubTokenTarget) {
     return this.request<T>("POST", path, body, target);
@@ -1005,7 +1026,7 @@ export class GithubAPI {
   }
 
   async getRepo(owner: string, repo: string): Promise<Repo> {
-    return toRepo(await this.get<GithubRepo>(`/repos/${this.repoPath(owner, repo)}`));
+    return toRepo(await this.conditionalGet<GithubRepo>(`/repos/${this.repoPath(owner, repo)}`));
   }
 
   /**
@@ -1025,7 +1046,7 @@ export class GithubAPI {
       .map((segment) => encodeURIComponent(segment))
       .join("/");
     try {
-      const body = await this.get<unknown>(
+      const body = await this.conditionalGet<unknown>(
         `/repos/${this.repoPath(owner, repo)}/contents/${encodedPath}?ref=${encodeURIComponent(ref)}`
       );
       if (Array.isArray(body) || !body || typeof body !== "object") return { found: false };
