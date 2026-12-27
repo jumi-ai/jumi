@@ -1,4 +1,5 @@
 import { BOARD_ROW_ATTENTION_SCRIPT } from "./board_attention_page.ts";
+import { BOARD_DISMISS_SCRIPT } from "./board_bulk_dismiss_page.ts";
 import { BOARD_BULK_SCRIPT } from "./board_bulk_page.ts";
 import { BOARD_CONFIRM_SCRIPT } from "./board_confirm_page.ts";
 import {
@@ -53,6 +54,7 @@ import {
   SOL_SIGNIN_BOARD_STATUS_PATH,
 } from "./board_sol_signin.ts";
 import * as boardStuckKick from "./board_stuck_kick.ts";
+import { DISMISS_CATALOG_SUFFIX, handleDismissHttpRequest, isBoardDismissPath } from "./bulk_dismiss.ts";
 import {
   BOARD_BULK_PATH,
   BULK_CATALOG_SUFFIX,
@@ -356,6 +358,7 @@ export const BOARD_KICK_CATALOG_VERSION: string = boardCatalogHash(
     stuckExpected: "expected-skip-reason-generation-v1",
     peerForward: "peer-kick-v2",
     bulk: BULK_CATALOG_SUFFIX,
+    dismiss: DISMISS_CATALOG_SUFFIX,
   })
 );
 
@@ -2468,6 +2471,7 @@ ${BOARD_SOL_SIGNIN_SCRIPT}
 setInterval(load, 15000);
 load();
 ${BOARD_BULK_SCRIPT}
+${BOARD_DISMISS_SCRIPT}
 ${BOARD_REPAIR_SCRIPT}
 </script>
 </body>
@@ -2661,6 +2665,24 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
         logger,
         isOriginAllowed: originAllowed,
         headerKey: bulkKey,
+      });
+    }
+    if (isBoardDismissPath(pathname)) {
+      const dismissActor = homelab ? (boardUsername(request) ?? "") : "";
+      if (homelab ? dismissActor === "" : !hasBearerAuth(request, peerToken)) {
+        return json(401, { error: homelab ? "missing edge identity" : "missing bearer" });
+      }
+      return handleDismissHttpRequest(request, {
+        store: deps.store,
+        actor: dismissActor,
+        localForge,
+        peerUrl: homelab ? peerUrl : "",
+        peerToken: homelab ? peerToken : "",
+        fetchFn,
+        peerTimeoutMs,
+        logger,
+        isOriginAllowed: isAllowedBoardOrigin(request),
+        headerKey: idempotencyKeyOf(request),
       });
     }
     if (pathname === BOARD_RECOVERY_REPAIR_PATH) {

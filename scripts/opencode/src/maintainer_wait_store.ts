@@ -353,6 +353,44 @@ export async function pgRememberSitRowIfAbsent(
   }
 }
 
+/**
+ * Conditional delete for the board's dismissal snapshot: remove one sit only
+ * when the case-folded coordinates, exact reason, and epoch-ms decision
+ * timestamp still match what the operator confirmed. Postgres stores
+ * timestamps at microsecond precision, so compare the millisecond bucket the
+ * board actually exposes (`decidedAt` epoch ms) instead of exact equality.
+ */
+export async function pgClearSitIfMatch(
+  sql: SqlClient,
+  owner: string,
+  repo: string,
+  number: number,
+  reason: string,
+  decidedAt: number
+): Promise<boolean> {
+  try {
+    const result = await sql.unsafe(
+      `DELETE FROM router_sits
+       WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3
+         AND reason = $4
+         AND decided_at >= to_timestamp($5 / 1000.0)
+         AND decided_at < to_timestamp(($5 + 1) / 1000.0)
+       RETURNING 1 AS one`,
+      [owner, repo, number, reason, decidedAt]
+    );
+    const rows = asRows<unknown>(result);
+    if (rows.length > 0) return true;
+    if (result && typeof result === "object") {
+      const rec = result as { rowCount?: unknown; count?: unknown };
+      if (typeof rec.rowCount === "number") return rec.rowCount > 0;
+      if (typeof rec.count === "number") return rec.count > 0;
+    }
+    return false;
+  } catch (err) {
+    wrapSqlError(err);
+  }
+}
+
 /** Upsert one `closed_pulls` marker matched case-insensitively. */
 export async function pgMarkPullClosedRow(sql: SqlClient, owner: string, repo: string, number: number): Promise<void> {
   try {
