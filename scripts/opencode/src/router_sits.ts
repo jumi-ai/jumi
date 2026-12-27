@@ -205,12 +205,18 @@ export function normalizeSitReason(reason: string | null | undefined): RouterSit
   return undefined;
 }
 
+type SitMatchDelete = (o: string, r: string, n: number, reason: RouterSitReason, at: number) => Promise<boolean>;
+
 export interface RouterSitStore extends MW.MaintainerWaitMethods {
   migrate(): Promise<void>;
   remember(owner: string, repo: string, number: number, reason: RouterSitReason): Promise<void>;
   /** Insert a sit only when no case-insensitive row exists; true when inserted. */
   rememberIfAbsent?(owner: string, repo: string, number: number, reason: RouterSitReason): Promise<boolean>;
   clear(owner: string, repo: string, number: number): Promise<void>;
+  /** Conditional delete matching case-folded coordinates, exact reason, and epoch-ms decidedAt; true when deleted. */
+  clearIfMatch: SitMatchDelete;
+  /** Alias of `clearIfMatch`. */
+  clearIfUnchanged: SitMatchDelete;
   get(owner: string, repo: string, number: number): Promise<RouterSitRecord | undefined>;
   list(): Promise<RouterSitRecord[]>;
   /** Forge-free closed/merged marker for the board requeue filter. Set from the closed/merged webhook path, cleared on reopen. */
@@ -281,6 +287,18 @@ export class MemoryRouterSitStore implements RouterSitStore {
   async clear(owner: string, repo: string, number: number): Promise<void> {
     this.rows.delete(this.key(owner, repo, number));
   }
+
+  async clearIfMatch(o: string, r: string, n: number, reason: RouterSitReason, at: number): Promise<boolean> {
+    if (!isKickableSitReason(reason)) return false;
+    if (!o || !r || !Number.isFinite(n) || !Number.isFinite(at)) return false;
+    const key = this.key(o, r, n);
+    const row = this.rows.get(key);
+    if (!row || row.reason !== reason || row.decidedAt !== at) return false;
+    this.rows.delete(key);
+    return true;
+  }
+
+  clearIfUnchanged: SitMatchDelete = (o, r, n, reason, at) => this.clearIfMatch(o, r, n, reason, at);
 
   async get(owner: string, repo: string, number: number): Promise<RouterSitRecord | undefined> {
     const row = this.rows.get(this.key(owner, repo, number));
@@ -397,6 +415,14 @@ export class PgRouterSitStore implements RouterSitStore {
       wrapSqlError(err);
     }
   }
+
+  async clearIfMatch(o: string, r: string, n: number, reason: RouterSitReason, at: number): Promise<boolean> {
+    if (!isKickableSitReason(reason)) return false;
+    if (!o || !r || !Number.isFinite(n) || !Number.isFinite(at)) return false;
+    return MW.pgClearSitIfMatch(this.sql, o, r, n, reason, at);
+  }
+
+  clearIfUnchanged: SitMatchDelete = (o, r, n, reason, at) => this.clearIfMatch(o, r, n, reason, at);
 
   async get(owner: string, repo: string, number: number): Promise<RouterSitRecord | undefined> {
     try {
