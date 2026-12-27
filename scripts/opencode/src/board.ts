@@ -10,6 +10,7 @@ import {
   handleDeviceLoginStatus,
 } from "./board_device_login.ts";
 import { FOLLOWUP_REQUEUE_KICK_EFFECT, failedFollowUpKickItems } from "./board_failed_followup.ts";
+import { BOARD_LISTS_SCRIPT } from "./board_lists_page.ts";
 import {
   applyMaintainerWaitDecoration,
   loadMaintainerWaitIndex,
@@ -267,9 +268,9 @@ export interface BoardItem {
   /** Epoch ms when the sit was decided. Sits only. */
   decidedAt?: number;
   /**
-   * Additive presentation metadata: epoch ms when an in-progress ledger row
-   * was enqueued. Lets the page show queue age without a new endpoint.
-   * Omitted for sits and for rows the ledger did not timestamp.
+   * Additive presentation metadata: epoch ms when a ledger row was enqueued.
+   * Lets the page show row and queue age without a new endpoint. Omitted for
+   * sits and for rows the ledger did not timestamp.
    */
   createdAt?: number;
   /**
@@ -548,6 +549,7 @@ function blockedImplementItem(row: ReviewJobRecord, reason: string, forge?: stri
     kick: { effect: BLOCKED_IMPLEMENT_KICK_EFFECT, kick: "implement" },
   };
   if (forge) item.forge = forge;
+  if (Number.isFinite(row.createdAt)) item.createdAt = row.createdAt;
   return item;
 }
 
@@ -1366,16 +1368,19 @@ function withForgeGroups(groups: BoardGroups, forge: string): BoardGroups {
  *   row and detail and offers no control, even from an older peer payload.
  * - Runner sign-in is reachable from the header without scrolling through
  *   jobs; its effects and access rules are unchanged.
- * - Rows lead with repository, number, and short status. Raw reason,
- *   commit, timestamps, and consequence text stay in the desktop inspector
- *   or the phone detail sheet. Forge filtering, keyboard access, selection,
- *   focus, and disclosures survive refresh where possible. A failed refresh
- *   marks data stale and blocks actions until a fresh response; peer
+ * - Rows lead with repository, number, short status, the one-line message,
+ *   and a relative age when the row has a timestamp. Full message, commit,
+ *   absolute timestamps, and consequence text stay in the desktop inspector
+ *   or the phone detail sheet. `owner/repo#number` is a new-tab link only when
+ *   a usable forge base URL and a known object type exist; unknown types
+ *   explain the uncertainty in the detail. Forge filtering, keyboard access,
+ *   selection, focus, and disclosures survive refresh where possible. A failed
+ *   refresh marks data stale and blocks actions until a fresh response; peer
  *   availability is tracked independently.
  * - Confirm names the server-provided side effect (`kick.effect`) before it
- *   commits. Narrow viewports confirm in a bottom sheet; wide viewports
- *   confirm in the inspector. Actionable confirms keep one primary control;
- *   dismissal-only confirms use secondary controls.
+ *   commits. Narrow viewports open row detail and confirm in a bottom sheet;
+ *   wide viewports confirm in the inspector. Actionable confirms keep one
+ *   primary control; dismissal-only confirms use secondary controls.
  * - Tablet widths and up are list plus detail, not a centered phone column.
  * - The grant notice is a single line.
  * - The embedded catalog version must match the API `catalog`; on mismatch
@@ -1418,7 +1423,8 @@ li.row.selected { outline: 2px solid currentColor; }
 li.row:focus { outline: 2px solid currentColor; }
 .row-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .reason { font-weight: 650; margin: 0; overflow-wrap: anywhere; }
-.row-message { font-size: 13px; margin-top: 4px; overflow-wrap: anywhere; }
+.row-age { font-size: 12px; opacity: 0.75; white-space: nowrap; }
+.row-message { font-size: 13px; margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sub { font-size: 13px; opacity: 0.8; overflow-wrap: anywhere; }
 .status-line { font-size: 13px; opacity: 0.8; margin-top: 6px; }
 .row-actions { margin-top: 8px; display: flex; gap: 8px; }
@@ -1546,7 +1552,7 @@ ${SOL_SIGNIN_CARD_HTML}
 </main>
 <div id="sheet-wrap" hidden>
 <div id="sheet-backdrop"></div>
-<div id="sheet" role="dialog" aria-modal="true" aria-label="Confirm action"></div>
+<div id="sheet" role="dialog" aria-modal="true" aria-label="Row detail and action"></div>
 </div>
 <script>
 const PAGE_CATALOG = ${JSON.stringify(catalog)};
@@ -1583,29 +1589,6 @@ function groupsOf(data) {
   return { inProgress, needsKick, sitting, needsKickOverflow, inProgressOverflow, peerAvailable, peerNote };
 }
 function forgeOf(item, data) { return item.forge || data.forge || "gitea"; }
-function forgeBaseFor(item, data) {
-  const forge = forgeOf(item, data);
-  if (forge === (data.forge || "gitea")) return (data.forgeUrl || "").replace(/\\/+$/, "");
-  const peer = data.peers && data.peers[forge];
-  if (peer && typeof peer.forgeUrl === "string") {
-    const trimmed = peer.forgeUrl.trim().replace(/\\/+$/, "");
-    const lower = trimmed.toLowerCase();
-    if (lower.startsWith("http://") || lower.startsWith("https://")) return trimmed;
-  }
-  return "";
-}
-function forgeHref(item, data) {
-  const base = forgeBaseFor(item, data);
-  if (!base) return null;
-  const forge = forgeOf(item, data);
-  if (item.kind === "sit") {
-    if (item.reason !== "waiting-maintainer" || item.unverified === true || item.isPull !== true) return null;
-    const path = forge === "github" ? "pull" : "pulls";
-    return base + "/" + encodeURIComponent(item.owner) + "/" + encodeURIComponent(item.repo) + "/" + path + "/" + item.number;
-  }
-  const path = item.kind === "review" || item.reason === "follow-up failed" ? (forge === "github" ? "pull" : "pulls") : "issues";
-  return base + "/" + encodeURIComponent(item.owner) + "/" + encodeURIComponent(item.repo) + "/" + path + "/" + item.number;
-}
 function isDismissal(item) { return Boolean(item.kick) && DISMISSAL_REASONS[item.reason]; }
 function attentionKind(item) {
   const reason = (item.reason || "").trim();
@@ -1646,7 +1629,7 @@ function headlineOf(item) { return rowHeadlineText(item); }
 function isActionable(item) {
   if (state.stale) return false;
   if (!state.catalogOk) return false;
-  if (!item.kick || typeof item.kick.effect !== "string" || item.kick.effect.trim() === "") return false;
+  if (!hasUsableKick(item)) return false;
   if (item.reason === "conflict-ignored") return false;
   if (item.reason === "strict-refresh-needs-kick") return false;
   return true;
@@ -1730,120 +1713,6 @@ async function load() {
   }
   render();
 }
-function rowItem(item, opts) {
-  const li = document.createElement("li");
-  li.className = "row" + (state.selected === keyOf(item) ? " selected" : "");
-  li.tabIndex = 0;
-  li.dataset.key = keyOf(item);
-  const head = document.createElement("div");
-  head.className = "row-head";
-  const h = document.createElement("p");
-  h.className = "reason";
-  h.textContent = item.owner + "/" + item.repo + "#" + item.number + " · " + shortStatus(item);
-  head.appendChild(h);
-  li.appendChild(head);
-  const sub = document.createElement("div");
-  sub.className = "sub";
-  let subText = item.kind + " · " + forgeOf(item, state.data);
-  if (item.commit) subText += " · " + String(item.commit).slice(0, 8);
-  else if (item.headSha) subText += " · " + String(item.headSha).slice(0, 8);
-  sub.textContent = subText;
-  li.appendChild(sub);
-  if (attentionKind(item) === "needs-person") {
-    const msgText = typeof item.message === "string" ? item.message.trim() : "";
-    if (msgText !== "") {
-      const msg = document.createElement("div");
-      msg.className = "row-message";
-      msg.textContent = msgText;
-      li.appendChild(msg);
-    }
-  }
-  const detailText = rowDetailText(item);
-  if (detailText !== "") {
-    const detail = document.createElement("div");
-    detail.className = "row-detail sub";
-    detail.textContent = detailText;
-    li.appendChild(detail);
-  }
-  const actionable = isActionable(item);
-  if (actionable) {
-    const actions = document.createElement("div");
-    actions.className = "row-actions";
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.textContent = kickLabelOf(item);
-    btn.className = isPrimaryAction(item) ? "primary" : "secondary";
-    if (state.stale || !state.catalogOk) btn.disabled = true;
-    btn.addEventListener("click", (ev) => { ev.stopPropagation(); if (state.stale) return; state.selected = keyOf(item); render(); openConfirm(item); });
-    actions.appendChild(btn);
-    li.appendChild(actions);
-  } else if (attentionKind(item) === "dismissal" || attentionKind(item) === "needs-person" || attentionKind(item) === "waiting" || !item.kick) {
-    const line = document.createElement("div");
-    line.className = "status-line";
-    line.textContent = rowStatusLineText(item);
-    li.appendChild(line);
-  }
-  const activate = () => { state.selected = keyOf(item); render(); const el = $("inspector").querySelector("button"); if (el && !narrow()) { } };
-  li.addEventListener("click", activate);
-  li.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); activate(); } });
-  return li;
-}
-function renderNeeds(groups, data, forge) {
-  const box = $("needs-groups");
-  box.textContent = "";
-  const needs = groups.needsKick.filter((item) => forgeOf(item, data) === forge);
-  const waitingMaintainer = groups.sitting.filter((item) => forgeOf(item, data) === forge && item.reason === "waiting-maintainer" && item.unverified !== true);
-  const needsPerson = [...groups.needsKick, ...groups.sitting].filter((item) => forgeOf(item, data) === forge && attentionKind(item) === "needs-person");
-  const defs = [
-    { key: "exec-failure", title: "Review execution failed", why: "Requeue the same commit; prose stays in detail." },
-    { key: "followup-failure", title: "Follow-up execution failed", why: "Queue follow-up again on the same commit; prose stays in detail." },
-    { key: "verdict", title: "Published findings", why: "A failing verdict was published; requeue to address it." },
-    { key: "stuck-recovery", title: "Stuck recovery", why: "Clear the latch and queue follow-up or conflict resolution." },
-    { key: "blocked", title: "Dependency wait", why: "Re-check dependencies and queue implement when unblocked." },
-    { key: "answer-needed", title: "Needs maintainer answer", why: "A maintainer question is waiting on the forge." },
-    { key: "needs-person", title: "Needs a person", why: "Retries are exhausted or the forge may not have registered the commit; the fix is outside the board." },
-  ];
-  let total = 0;
-  for (const def of defs) {
-    let items = [];
-    if (def.key === "answer-needed") items = waitingMaintainer;
-    else if (def.key === "exec-failure") items = needs.filter((i) => attentionKind(i) === "exec-failure");
-    else if (def.key === "followup-failure") items = needs.filter((i) => attentionKind(i) === "followup-failure");
-    else if (def.key === "verdict") items = needs.filter((i) => attentionKind(i) === "verdict");
-    else if (def.key === "stuck-recovery") items = needs.filter((i) => attentionKind(i) === "stuck-recovery");
-    else if (def.key === "blocked") items = needs.filter((i) => attentionKind(i) === "blocked");
-    else if (def.key === "needs-person") items = needsPerson;
-    total += items.length;
-    const det = document.createElement("details");
-    det.className = "group";
-    det.dataset.group = "needs-" + def.key;
-    const wasOpen = state.openGroups["needs-" + def.key];
-    det.open = wasOpen === undefined ? items.length > 0 : wasOpen;
-    det.addEventListener("toggle", () => { state.openGroups["needs-" + def.key] = det.open; });
-    const sum = document.createElement("summary");
-    sum.textContent = def.title + " (" + items.length + ") — " + def.why;
-    det.appendChild(sum);
-    if (items.length === 0) {
-      const p = document.createElement("div");
-      p.className = "sub";
-      p.textContent = "None — nothing in this group.";
-      det.appendChild(p);
-    } else {
-      const ul = document.createElement("ul");
-      ul.className = "rows";
-      for (const item of items) ul.appendChild(rowItem(item, { section: "needs" }));
-      det.appendChild(ul);
-    }
-    box.appendChild(det);
-  }
-  if (groups.needsKickOverflow > 0) {
-    const p = document.createElement("div");
-    p.className = "sub";
-    p.textContent = "Showing " + needs.length + " of " + (needs.length + groups.needsKickOverflow) + " — capped, not exhaustive. Refresh shows the latest.";
-    box.appendChild(p);
-  }
-  return total;
-}
 function renderRunning(groups, data, forge) {
   const counts = $("run-counts");
   const lists = $("run-lists");
@@ -1925,44 +1794,6 @@ function renderRunning(groups, data, forge) {
     p.className = "sub";
     p.textContent = "Capped view: oldest queued age covers visible rows only.";
     lists.appendChild(p);
-  }
-}
-function renderWaiting(groups, data, forge) {
-  const box = $("waiting-groups");
-  box.textContent = "";
-  const waiting = [...groups.sitting.filter((i) => (i.reason !== "waiting-maintainer" || i.unverified === true) && attentionKind(i) !== "needs-person"), ...groups.needsKick.filter((i) => attentionKind(i) === "dismissal" || attentionKind(i) === "waiting")];
-  const filtered = waiting.filter((item) => forgeOf(item, data) === forge);
-  const byReason = {};
-  for (const item of filtered) {
-    const r = item.reason;
-    if (!byReason[r]) byReason[r] = [];
-    byReason[r].push(item);
-  }
-  const reasons = Object.keys(byReason).sort();
-  if (reasons.length === 0) {
-    const p = document.createElement("div");
-    p.className = "sub";
-    p.textContent = "None — nothing waiting on this forge.";
-    box.appendChild(p);
-    return;
-  }
-  for (const reason of reasons) {
-    const items = byReason[reason];
-    const det = document.createElement("details");
-    det.className = "group";
-    det.dataset.group = "waiting-" + reason;
-    const wasOpen = state.openGroups["waiting-" + reason];
-    det.open = wasOpen === undefined ? false : wasOpen;
-    det.addEventListener("toggle", () => { state.openGroups["waiting-" + reason] = det.open; });
-    const dismissible = items.filter(isDismissal).length;
-    const sum = document.createElement("summary");
-    sum.textContent = reason + " (" + items.length + ")" + (dismissible > 0 ? " — " + dismissible + " can remove from board" : " — waiting");
-    det.appendChild(sum);
-    const ul = document.createElement("ul");
-    ul.className = "rows";
-    for (const item of items) ul.appendChild(rowItem(item, { section: "waiting" }));
-    det.appendChild(ul);
-    box.appendChild(det);
   }
 }
 function render() {
@@ -2089,75 +1920,6 @@ function confirmBlock(item, data, confirmIdPrefix) {
     wrap.appendChild(note);
   }
   return wrap;
-}
-function renderInspector() {
-  const box = $("inspector");
-  box.textContent = "";
-  const data = state.data;
-  const item = selectedItem();
-  if (!item || !data) { box.textContent = "Select a row to see detail."; return; }
-  const title = document.createElement("h2");
-  title.textContent = item.owner + "/" + item.repo + "#" + item.number + " · " + shortStatus(item);
-  box.appendChild(title);
-  const msg = document.createElement("div");
-  msg.className = "sub";
-  msg.textContent = headlineOf(item);
-  box.appendChild(msg);
-  const sub = document.createElement("div");
-  sub.className = "sub";
-  let subText = item.owner + "/" + item.repo + "#" + item.number + " · " + item.kind + " · " + forgeOf(item, data) + " · " + item.reason;
-  if (item.commit) subText += " · " + item.commit;
-  else if (item.headSha) subText += " · " + item.headSha;
-  if (typeof item.decidedAt === "number") subText += " · decided " + new Date(item.decidedAt).toLocaleString();
-  if (typeof item.createdAt === "number") subText += " · enqueued " + new Date(item.createdAt).toLocaleString();
-  if (item.failingVerdict === true) subText += " · failing verdict";
-  sub.textContent = subText;
-  box.appendChild(sub);
-  const detailText = rowDetailText(item);
-  if (detailText !== "") {
-    const detail = document.createElement("div");
-    detail.className = "sub";
-    detail.textContent = detailText;
-    box.appendChild(detail);
-  }
-  const href = forgeHref(item, data);
-  if (href) {
-    const link = document.createElement("a");
-    link.className = "forge-link";
-    link.href = href;
-    link.rel = "noopener";
-    link.textContent = "Open in forge";
-    box.appendChild(link);
-  }
-  box.appendChild(confirmBlock(item, data, "insp"));
-}
-function openConfirm(item) {
-  if (state.stale) { render(); return; }
-  if (!narrow()) { render(); const btn = $("inspector").querySelector("button.primary, button.secondary"); if (btn) btn.focus(); return; }
-  const wrap = $("sheet-wrap");
-  const sheet = $("sheet");
-  sheet.textContent = "";
-  const data = state.data;
-  const title = document.createElement("h2");
-  title.textContent = item.owner + "/" + item.repo + "#" + item.number + " · " + shortStatus(item);
-  sheet.appendChild(title);
-  const sub = document.createElement("div");
-  sub.className = "sub";
-  sub.textContent = item.owner + "/" + item.repo + "#" + item.number + " · " + forgeOf(item, data);
-  sheet.appendChild(sub);
-  const msg = document.createElement("div");
-  msg.className = "sub";
-  msg.textContent = headlineOf(item);
-  sheet.appendChild(msg);
-  const detailText = rowDetailText(item);
-  if (detailText !== "") {
-    const detail = document.createElement("div");
-    detail.className = "sub";
-    detail.textContent = detailText;
-    sheet.appendChild(detail);
-  }
-  sheet.appendChild(confirmBlock(item, data, "sheet"));
-  wrap.hidden = false;
 }
 function closeConfirm() { $("sheet-wrap").hidden = true; }
 $("forge-switch").addEventListener("change", (ev) => {
@@ -2455,6 +2217,7 @@ mountDeviceLogin({
   confirmEffect: "This will: run a Codex device login on control and write control's retained Codex auth file.",
 });
 ${BOARD_SOL_SIGNIN_SCRIPT}
+${BOARD_LISTS_SCRIPT}
 setInterval(load, 15000);
 load();
 ${BOARD_BULK_SCRIPT}
