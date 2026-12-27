@@ -4,16 +4,28 @@
  * kind, reason, commit/head, kick, effect, and expected latch reason and
  * generation) across refreshes, keeping its original idempotency key and
  * error only while that fingerprint is unchanged; a changed or vanished
- * target invalidates it. Injected into the page script in the same scope
+ * target invalidates it. `kickActionOf` is the one canonical kick
+ * payload: the fingerprint (plus kind/reason) and the POST body both
+ * derive from it, so a new kick field cannot drift between them.
+ * Injected into the page script in the same scope
  * as the confirm block and sheet builders; all functions are plain
  * declarations so they hoist regardless of injection point, like the
  * row-attention script.
  */
 export const BOARD_CONFIRM_SCRIPT = `
-function confirmFingerprint(item, data) {
+function kickActionOf(item, data) {
   const kick = (item && item.kick) || {};
-  const commit = typeof item.commit === "string" && item.commit.trim() !== "" ? item.commit : (typeof item.headSha === "string" ? item.headSha : "");
-  return JSON.stringify([forgeOf(item, data), item.owner, item.repo, item.number, item.kind, item.reason, commit, typeof kick.kick === "string" ? kick.kick.trim() : "", typeof kick.effect === "string" ? kick.effect : "", typeof kick.expectedSkipReason === "string" ? kick.expectedSkipReason.trim() : "", typeof kick.expectedGeneration === "number" ? kick.expectedGeneration : null]);
+  const payload = { owner: item.owner, repo: item.repo, number: item.number, forge: forgeOf(item, data) };
+  if (typeof item.commit === "string" && item.commit.trim() !== "") payload.commit = item.commit;
+  else if (typeof item.headSha === "string" && item.headSha.trim() !== "") payload.commit = item.headSha;
+  if (typeof kick.kick === "string" && kick.kick.trim() !== "") payload.kick = kick.kick.trim();
+  if (typeof kick.effect === "string") payload.effect = kick.effect;
+  if (typeof kick.expectedSkipReason === "string" && kick.expectedSkipReason.trim() !== "") payload.expectedSkipReason = kick.expectedSkipReason.trim();
+  if (typeof kick.expectedGeneration === "number") payload.expectedGeneration = kick.expectedGeneration;
+  return payload;
+}
+function confirmFingerprint(item, data) {
+  return JSON.stringify([item.kind, item.reason, kickActionOf(item, data)]);
 }
 function newIdempotencyKey() {
   return window.crypto && window.crypto.randomUUID ? window.crypto.randomUUID() : String(Date.now()) + "-" + Math.floor(Math.random() * 1e9);

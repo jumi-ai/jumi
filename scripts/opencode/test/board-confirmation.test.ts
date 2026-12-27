@@ -778,6 +778,47 @@ describe("board confirmation tied to its action (#1528)", () => {
     expect(page.kickKey(page.kickCalls()[2] as FetchCall)).not.toBe(retryKey);
   });
 
+  test("phone: unchanged refresh keeps the idempotency key and error after a non-recorded refusal", async () => {
+    const page = bootBoard({ wide: false, data: boardData([stuckItem(3)]) });
+    await page.settle();
+    page.setKick(503, { error: "Peer unavailable" });
+    page.click(page.buttonIn(page.rowFor(12), "Clear latch"));
+    await page.settle();
+    expect(page.el("sheet-wrap").hidden).toBe(false);
+    page.click(page.byIdOrNull("sheet-confirm") as FakeEl);
+    await page.settle();
+    expect(page.kickCalls()).toHaveLength(1);
+    const firstKey = page.kickKey(page.kickCalls()[0] as FetchCall);
+    expect(firstKey).toBeTruthy();
+    expect(page.el("sheet-msg").textContent).toBe("Peer unavailable");
+    const firstBody = JSON.parse(String(page.kickCalls()[0]?.init?.body)) as Record<string, unknown>;
+    expect(firstBody).toMatchObject({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      number: 12,
+      kick: "stuck",
+      expectedSkipReason: "conflict: cannot merge",
+      expectedGeneration: 3,
+    });
+    expect(firstBody.idempotencyKey).toBe(firstKey);
+
+    await page.refresh();
+    expect(page.el("sheet-wrap").hidden).toBe(false);
+    expect(page.el("sheet-msg").textContent).toBe("Peer unavailable");
+    page.click(page.byIdOrNull("sheet-confirm") as FakeEl);
+    await page.settle();
+    expect(page.kickCalls()).toHaveLength(2);
+    // The 503 recorded nothing, so nothing rotated the key before the
+    // refresh: an unchanged target must keep the original key (header and
+    // body) across it. Rebuilding the sheet confirmation with a fresh key
+    // would fail here, unlike the recorded-refusal case above where the
+    // key already differs before the refresh begins.
+    expect(page.kickKey(page.kickCalls()[1] as FetchCall)).toBe(firstKey);
+    expect(JSON.parse(String(page.kickCalls()[1]?.init?.body)) as Record<string, unknown>).toEqual(firstBody);
+    expect(page.el("sheet-msg").textContent).toBe("Peer unavailable");
+  });
+
   test("desktop: a refusal that lands after a refresh during the kick replaces Working… immediately", async () => {
     const page = bootBoard({ wide: true, data: boardData([reviewItem()]) });
     await page.settle();

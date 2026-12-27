@@ -2009,7 +2009,6 @@ function selectedItem() {
 function confirmBlock(item, data, confirmIdPrefix) {
   const wrap = document.createElement("div");
   const hasKick = Boolean(item.kick && typeof item.kick.effect === "string");
-  const kickId = item.kick && typeof item.kick.kick === "string" && item.kick.kick.trim() !== "" ? item.kick.kick.trim() : "";
   if (state.stale) {
     const note = document.createElement("p");
     note.className = "consequence";
@@ -2046,13 +2045,7 @@ function confirmBlock(item, data, confirmIdPrefix) {
       if (!liveItem || !state.data || state.confirm !== confirm || confirmFingerprint(liveItem, state.data) !== confirm.fingerprint) { state.confirm = null; closeConfirm(); render(); return; }
       setErr("Working…");
       try {
-        const payload = { owner: item.owner, repo: item.repo, number: item.number, forge: forgeOf(item, data) };
-        if (typeof item.commit === "string" && item.commit.trim() !== "") payload.commit = item.commit;
-        else if (typeof item.headSha === "string" && item.headSha.trim() !== "") payload.commit = item.headSha;
-        if (kickId) payload.kick = kickId;
-        if (item.kick && typeof item.kick.effect === "string") payload.effect = item.kick.effect;
-        if (item.kick && typeof item.kick.expectedSkipReason === "string" && item.kick.expectedSkipReason.trim() !== "") payload.expectedSkipReason = item.kick.expectedSkipReason;
-        if (item.kick && typeof item.kick.expectedGeneration === "number") payload.expectedGeneration = item.kick.expectedGeneration;
+        const payload = kickActionOf(liveItem, state.data);
         payload.idempotencyKey = confirm.idempotencyKey;
         const res = await fetch("/api/board/kick", {
           method: "POST",
