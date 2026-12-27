@@ -74,15 +74,16 @@ function rowAgeLabel(item) {
   return age === "" ? "" : age + " ago";
 }
 function noActionText(item) {
-  if (item.reason === "conflict-ignored") return "Left to author — no board action";
   const kind = attentionKind(item);
   if (kind === "running") return "Running — no board action";
   if (kind === "queued") return "Queued — no board action";
+  if (kind === "needs-person" || item.reason === "conflict-ignored") return rowStatusLineText(item);
   return "Waiting — no board action";
 }
 function showsNoAction(item) {
   if (isActionable(item)) return false;
-  return attentionKind(item) === "dismissal" || !item.kick;
+  const kind = attentionKind(item);
+  return kind === "dismissal" || kind === "needs-person" || kind === "waiting" || !item.kick;
 }
 function rowItem(item, opts) {
   const li = document.createElement("li");
@@ -118,6 +119,13 @@ function rowItem(item, opts) {
   else if (item.headSha) subText += " · " + String(item.headSha).slice(0, 8);
   sub.textContent = subText;
   li.appendChild(sub);
+  const detailText = rowDetailText(item);
+  if (detailText !== "") {
+    const detail = document.createElement("div");
+    detail.className = "row-detail sub";
+    detail.textContent = detailText;
+    li.appendChild(detail);
+  }
   const actionable = isActionable(item);
   if (actionable) {
     const actions = document.createElement("div");
@@ -155,6 +163,7 @@ function renderNeeds(groups, data, forge) {
   box.textContent = "";
   const needs = groups.needsKick.filter((item) => forgeOf(item, data) === forge);
   const waitingMaintainer = groups.sitting.filter((item) => forgeOf(item, data) === forge && item.reason === "waiting-maintainer" && item.unverified !== true);
+  const needsPerson = [...groups.needsKick, ...groups.sitting].filter((item) => forgeOf(item, data) === forge && attentionKind(item) === "needs-person");
   const defs = [
     { key: "exec-failure", title: "Review execution failed", why: "Requeue the same commit; prose stays in detail." },
     { key: "followup-failure", title: "Follow-up execution failed", why: "Queue follow-up again on the same commit; prose stays in detail." },
@@ -162,6 +171,7 @@ function renderNeeds(groups, data, forge) {
     { key: "stuck-recovery", title: "Stuck recovery", why: "Clear the latch and queue follow-up or conflict resolution." },
     { key: "blocked", title: "Dependency wait", why: "Re-check dependencies and queue implement when unblocked." },
     { key: "answer-needed", title: "Needs maintainer answer", why: "A maintainer question is waiting on the forge." },
+    { key: "needs-person", title: "Needs a person", why: "Retries are exhausted or the forge may not have registered the commit; the fix is outside the board." },
   ];
   let total = 0;
   for (const def of defs) {
@@ -172,6 +182,7 @@ function renderNeeds(groups, data, forge) {
     else if (def.key === "verdict") items = needs.filter((i) => attentionKind(i) === "verdict");
     else if (def.key === "stuck-recovery") items = needs.filter((i) => attentionKind(i) === "stuck-recovery");
     else if (def.key === "blocked") items = needs.filter((i) => attentionKind(i) === "blocked");
+    else if (def.key === "needs-person") items = needsPerson;
     total += items.length;
     const det = document.createElement("details");
     det.className = "group";
@@ -214,7 +225,7 @@ function waitingGroupSentence(items) {
 function renderWaiting(groups, data, forge) {
   const box = $("waiting-groups");
   box.textContent = "";
-  const waiting = [...groups.sitting.filter((i) => i.reason !== "waiting-maintainer" || i.unverified === true), ...groups.needsKick.filter((i) => attentionKind(i) === "dismissal" || attentionKind(i) === "waiting")];
+  const waiting = [...groups.sitting.filter((i) => (i.reason !== "waiting-maintainer" || i.unverified === true) && attentionKind(i) !== "needs-person"), ...groups.needsKick.filter((i) => attentionKind(i) === "dismissal" || attentionKind(i) === "waiting")];
   const filtered = waiting.filter((item) => forgeOf(item, data) === forge);
   const byReason = {};
   for (const item of filtered) {
@@ -286,6 +297,13 @@ function appendDetail(container, item, data) {
   sub.className = "sub";
   sub.textContent = detailMetaText(item, data);
   container.appendChild(sub);
+  const detailText = rowDetailText(item);
+  if (detailText !== "") {
+    const detail = document.createElement("div");
+    detail.className = "sub";
+    detail.textContent = detailText;
+    container.appendChild(detail);
+  }
   if (objectTypeOf(item) === "unknown") {
     const note = document.createElement("div");
     note.className = "sub unknown-object";
@@ -302,7 +320,7 @@ function appendDetail(container, item, data) {
     link.textContent = "Open in forge";
     container.appendChild(link);
   }
-  if (showsNoAction(item)) {
+  if (showsNoAction(item) && item.reason !== "conflict-ignored" && item.reason !== "strict-refresh-needs-kick") {
     const line = document.createElement("div");
     line.className = "status-line";
     line.textContent = noActionText(item);

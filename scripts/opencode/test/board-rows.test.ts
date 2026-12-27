@@ -386,9 +386,7 @@ describe("operator board rows and links (#1525)", () => {
       expect(inspector.textContent).toContain("Object type unknown");
     }
     expect(findClass(probe.select("acme/demo#23"), "detail-message")[0]?.textContent).toContain("Unverified wait");
-    expect(findClass(probe.select("acme/demo#12"), "detail-message")[0]?.textContent).toBe(
-      "Follow-up is queued and waiting for a worker."
-    );
+    expect(findClass(probe.select("acme/demo#12"), "detail-message")[0]?.textContent).toBe("Queued");
 
     // A running row never says it is waiting.
     const runningRow = probe.row("kirmanak/demo#50");
@@ -397,15 +395,15 @@ describe("operator board rows and links (#1525)", () => {
   });
 
   test("detail omits the no-action line on kickable rows when the row is conflict-ignored, stale, or catalog-mismatched", async () => {
-    // A production conflict-ignored sit has a kick whose effect and button the
-    // server answers with 409; the detail must not label it "no board action".
+    // A conflict left to the author offers no board action; the detail says so
+    // and never shows the old removal prompt.
     const probe = bootBoard(await fixtureData());
     await probe.settle();
     const conflictDetail = probe.select("acme/demo#25");
     expect(findClass(conflictDetail, "status-line")).toHaveLength(0);
-    expect(conflictDetail.textContent).not.toContain("no board action");
-    expect(conflictDetail.textContent).toContain("Report conflict left to author (no job queued)");
-    expect(descendants(conflictDetail).filter((el) => el.tag === "button")).toHaveLength(2);
+    expect(conflictDetail.textContent).toContain("Left to author");
+    expect(conflictDetail.textContent).not.toContain("Report conflict left to author (no job queued)");
+    expect(descendants(conflictDetail).filter((el) => el.tag === "button")).toHaveLength(0);
 
     // A kickable failed row stays actionable once data is fresh; a stale page
     // explains the block in confirmBlock and does not call the row inactive.
@@ -455,7 +453,7 @@ describe("operator board rows and links (#1525)", () => {
     const titles = waitingGroups.map(
       (group) => group.children.find((child) => child.tag === "summary")?.textContent ?? ""
     );
-    expect(titles).toHaveLength(5);
+    expect(titles).toHaveLength(4);
     for (const code of [
       "no-changes",
       "conflict-ignored",

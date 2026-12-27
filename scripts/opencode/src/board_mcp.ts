@@ -36,7 +36,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
 import { type BoardItem, type BuildBoardGroupsOpts, buildBoardGroups } from "./board.ts";
-import { githubRateLimitMarkerResetAtMs, isGithubRateLimitWaitMarker } from "./github_rate_limit.ts";
+import { listGithubRateLimitWaits } from "./board_runner_state.ts";
 import type { ReviewJobStore } from "./review_jobs.ts";
 import { errorMessage } from "./util/error.ts";
 import { redactGitSecrets } from "./workspace.ts";
@@ -146,6 +146,10 @@ function redactBoardItem(item: BoardItem, secrets: Array<string | undefined>): B
     repo: redact(item.repo, secrets),
     ...(item.commit !== undefined ? { commit: redact(item.commit, secrets) } : {}),
     ...(item.headSha !== undefined ? { headSha: redact(item.headSha, secrets) } : {}),
+    ...(item.expectedCommit !== undefined ? { expectedCommit: redact(item.expectedCommit, secrets) } : {}),
+    ...(item.expectedSha !== undefined ? { expectedSha: redact(item.expectedSha, secrets) } : {}),
+    ...(item.branch !== undefined ? { branch: redact(item.branch, secrets) } : {}),
+    ...(item.lastError !== undefined ? { lastError: redact(item.lastError, secrets) } : {}),
     ...(item.kick !== undefined
       ? {
           kick: {
@@ -167,61 +171,6 @@ function mcpResult(text: string): { content: Array<{ type: "text"; text: string 
 
 function mcpError(text: string): { content: Array<{ type: "text"; text: string }>; isError: boolean } {
   return { content: [{ type: "text", text }], isError: true };
-}
-
-async function listGithubRateLimitWaits(store: ReviewJobStore): Promise<
-  Array<{
-    jobKey: string;
-    kind: string;
-    owner: string;
-    repo: string;
-    number: number;
-    resetAtMs: number | null;
-    resetAt: string | null;
-  }>
-> {
-  let rows: Array<{
-    jobKey: string;
-    kind: string;
-    owner: string;
-    repo: string;
-    prNumber: number;
-    issueNumber: number | null;
-    headSha: string | null;
-    error: string | null;
-  }> = [];
-  try {
-    if (typeof store.listInflight !== "function") return [];
-    rows = (await store.listInflight(500)) as typeof rows;
-  } catch {
-    return [];
-  }
-  const out: Array<{
-    jobKey: string;
-    kind: string;
-    owner: string;
-    repo: string;
-    number: number;
-    resetAtMs: number | null;
-    resetAt: string | null;
-  }> = [];
-  for (const row of rows) {
-    if (!isGithubRateLimitWaitMarker(row.error)) continue;
-    const resetAtMs = githubRateLimitMarkerResetAtMs(row.error);
-    const number =
-      row.kind === "review" ? row.prNumber : typeof row.issueNumber === "number" ? row.issueNumber : row.prNumber;
-    out.push({
-      jobKey: row.jobKey,
-      kind: row.kind,
-      owner: row.owner,
-      repo: row.repo,
-      number,
-      resetAtMs: resetAtMs ?? null,
-      resetAt: resetAtMs != null ? new Date(resetAtMs).toISOString() : null,
-    });
-  }
-  out.sort((a, b) => `${a.owner}\0${a.repo}\0${a.number}`.localeCompare(`${b.owner}\0${b.repo}\0${b.number}`));
-  return out;
 }
 
 function createBoardMcpServer(deps: BoardMcpDeps): McpServer {
@@ -250,6 +199,7 @@ function createBoardMcpServer(deps: BoardMcpDeps): McpServer {
         const groups = await buildBoardGroups(store, forge, deps.scope, {
           feedbackCeilingFor: deps.feedbackCeilingFor,
           roundCapEffectFor: deps.roundCapEffectFor,
+          secrets,
           ...(deps.capIssueFor ? { capIssueFor: deps.capIssueFor } : {}),
         });
         const keep = (item: BoardItem): boolean =>
