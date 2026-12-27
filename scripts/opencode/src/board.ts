@@ -9,6 +9,7 @@ import {
   handleDeviceLoginStatus,
 } from "./board_device_login.ts";
 import { FOLLOWUP_REQUEUE_KICK_EFFECT, failedFollowUpKickItems } from "./board_failed_followup.ts";
+import { BOARD_FORGE_SCRIPT } from "./board_forge_page.ts";
 import {
   applyMaintainerWaitDecoration,
   loadMaintainerWaitIndex,
@@ -1559,37 +1560,7 @@ const $ = (id) => document.getElementById(id);
 ${BOARD_ROW_ATTENTION_SCRIPT}
 const narrow = () => !window.matchMedia("(min-width: 700px)").matches;
 function keyOf(item) { const forge = item.forge || (state.data && state.data.forge) || "gitea"; return forge + "/" + item.owner + "/" + item.repo + "/" + item.kind + "#" + item.number; }
-function groupsOf(data) {
-  const inProgress = [...(data.in_progress || data.inProgress || [])];
-  const needsKick = [...(data.needs_kick || data.needsKick || [])];
-  const sitting = [...(data.sitting || data.sitting_on_purpose || [])];
-  const byForge = {};
-  byForge[data.forge || "gitea"] = { available: true, needsKickOverflow: data.needs_kick_overflow || data.needsKickOverflow || 0, inProgressOverflow: data.in_progress_overflow || data.inProgressOverflow || 0 };
-  const peers = data.peers && typeof data.peers === "object" ? Object.entries(data.peers) : [];
-  let peerAvailable = true;
-  let peerNote = "";
-  for (const [peerKey, p] of peers) {
-    if (!p || typeof p !== "object") continue;
-    const peerForge = peerKey || p.forge || "github";
-    if (!p.available) {
-      peerAvailable = false; peerNote = "Peer (" + peerForge + ") unavailable — showing local rows only.";
-      byForge[peerForge] = { available: false, needsKickOverflow: 0, inProgressOverflow: 0 };
-      continue;
-    }
-    byForge[peerForge] = { available: true, needsKickOverflow: p.needs_kick_overflow || p.needsKickOverflow || 0, inProgressOverflow: p.in_progress_overflow || p.inProgressOverflow || 0 };
-    inProgress.push(...(p.in_progress || p.inProgress || []));
-    needsKick.push(...(p.needs_kick || p.needsKick || []));
-    sitting.push(...(p.sitting || p.sitting_on_purpose || []));
-    peerNote = "";
-  }
-  return { inProgress, needsKick, sitting, byForge, peerAvailable, peerNote };
-}
-function forgeInfo(groups, data, forge) {
-  const info = groups.byForge && groups.byForge[forge];
-  if (info) return info;
-  return { available: forge === (data.forge || "gitea"), needsKickOverflow: 0, inProgressOverflow: 0 };
-}
-function unknownNote(forge) { return "Unavailable — " + forge + " factory unavailable; counts unknown."; }
+${BOARD_FORGE_SCRIPT}
 function forgeOf(item, data) { return item.forge || data.forge || "gitea"; }
 function forgeBaseFor(item, data) {
   const forge = forgeOf(item, data);

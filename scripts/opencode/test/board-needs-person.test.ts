@@ -10,6 +10,7 @@ import {
 } from "../src/board.ts";
 import { PUSH_DETAIL_LAST_ERROR_MAX } from "../src/board_sit_kicks.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
+import { BOARD_PAGE_CORE_IDS, BOARD_PAGE_DEVICE_IDS, type BoardPageEl, bootBoardPage } from "./harness/board_page.ts";
 
 const EDGE_HEADERS = { "X-Forwarded-User": "operator" };
 const EXPECTED = "0123456789abcdef0123456789abcdef01234567";
@@ -385,7 +386,7 @@ describe("board rows needing a person (#1527)", () => {
     expect(confirmBtn?.className).toContain("secondary");
     confirmBtn!.emit("click");
     await page.settle();
-    const post = page.calls().find((call) => call.url === "/api/board/kick");
+    const post = page.calls.find((call) => call.url === "/api/board/kick");
     expect(post).toBeDefined();
     const payload = JSON.parse(String(post?.init?.body)) as Record<string, unknown>;
     expect(payload.commit).toBeUndefined();
@@ -427,207 +428,34 @@ describe("board rows needing a person (#1527)", () => {
   });
 });
 
-type Listener = (ev: any) => void;
-
-class FakeEl {
-  tag: string;
-  id = "";
-  className = "";
-  dataset: Record<string, string> = {};
-  style: Record<string, string> = {};
-  hidden = false;
-  disabled = false;
-  tabIndex = 0;
-  open = false;
-  value = "";
-  title = "";
-  href = "";
-  rel = "";
-  type = "";
-  children: FakeEl[] = [];
-  private text = "";
-  private listeners: Record<string, Listener[]> = {};
-
-  constructor(tag: string) {
-    this.tag = tag;
-  }
-
-  get textContent(): string {
-    return this.children.length > 0 ? this.children.map((child) => child.textContent).join("") : this.text;
-  }
-
-  set textContent(value: string) {
-    this.children = [];
-    this.text = value == null ? "" : String(value);
-  }
-
-  appendChild(node: FakeEl): FakeEl {
-    this.children.push(node);
-    return node;
-  }
-
-  addEventListener(type: string, fn: Listener): void {
-    const list = this.listeners[type] ?? [];
-    list.push(fn);
-    this.listeners[type] = list;
-  }
-
-  emit(type: string, ev: Partial<Parameters<Listener>[0]> = {}): void {
-    const event = { stopPropagation: () => {}, preventDefault: () => {}, ...ev };
-    for (const fn of [...(this.listeners[type] ?? [])]) fn(event);
-  }
-
-  querySelector(selector: string): FakeEl | null {
-    for (const child of this.children) {
-      if (matches(child, selector)) return child;
-      const found = child.querySelector(selector);
-      if (found) return found;
-    }
-    return null;
-  }
-
-  focus(): void {}
-}
-
-function matches(el: FakeEl, selector: string): boolean {
-  for (const part of selector.split(",").map((s) => s.trim())) {
-    if (part === "") continue;
-    if (part.startsWith(".")) {
-      if (el.className.split(/\s+/).includes(part.slice(1))) return true;
-      continue;
-    }
-    if (part.startsWith("#")) {
-      if (el.id === part.slice(1)) return true;
-      continue;
-    }
-    const [tag, ...classes] = part.split(".");
-    if (tag && el.tag !== tag) continue;
-    if (classes.length > 0 && !classes.every((cls) => el.className.split(/\s+/).includes(cls))) continue;
-    return true;
-  }
-  return false;
-}
-
 function bootPage(data: Record<string, unknown>) {
-  const byId = new Map<string, FakeEl>();
-  const hidden = new Set([
-    "load-error",
-    "catalog-mismatch",
-    "stale",
-    "peer-note",
-    "grant",
-    "grok-result",
-    "codex-result",
-    "sheet-wrap",
-  ]);
-  const ids = [
-    "forge-switch",
-    "refresh",
-    "sheet-backdrop",
-    "sheet-wrap",
-    "sheet",
-    "load-error",
-    "catalog-mismatch",
-    "stale",
-    "peer-note",
-    "grant",
-    "inspector",
-    "inprogress",
-    "sitting",
-    "needs-groups",
-    "run-counts",
-    "run-lists",
-    "waiting-groups",
-    "grok",
-    "grok-role",
-    "grok-ordinal",
-    "grok-check",
-    "grok-start",
-    "grok-cancel",
-    "grok-note",
-    "grok-result",
-    "grok-link",
-    "grok-code",
-    "grok-expiry",
-    "grok-state",
-    "codex",
-    "codex-role",
-    "codex-ordinal",
-    "codex-check",
-    "codex-start",
-    "codex-cancel",
-    "codex-note",
-    "codex-result",
-    "codex-link",
-    "codex-code",
-    "codex-expiry",
-    "codex-state",
-  ];
-  for (const id of ids) {
-    const el = new FakeEl("div");
-    el.id = id;
-    el.hidden = hidden.has(id);
-    if (id === "forge-switch") el.value = "gitea";
-    if (id.endsWith("-role")) el.value = "worker";
-    byId.set(id, el);
-  }
-  const calls: Array<{ url: string; init?: RequestInit }> = [];
-  const fetchImpl = async (url: string, init?: RequestInit) => {
-    calls.push({ url: String(url), init });
-    if (String(url) === "/api/board") {
-      return { ok: true, status: 200, json: async () => data };
-    }
-    if (String(url) === "/api/board/kick") {
-      return { ok: true, status: 200, json: async () => ({ ok: true }) };
-    }
-    return { ok: false, status: 404, json: async () => ({ error: "not found" }) };
-  };
-  const documentStub = {
-    getElementById: (id: string) => byId.get(id) ?? null,
-    querySelector: (_sel: string) => null,
-    activeElement: null,
-    createElement: (tag: string) => new FakeEl(tag),
-    createTextNode: (text: string) => {
-      const node = new FakeEl("#text");
-      node.textContent = text;
-      return node;
+  const page = bootBoardPage({
+    ids: [...BOARD_PAGE_CORE_IDS, ...BOARD_PAGE_DEVICE_IDS],
+    roleValue: "worker",
+    fetchImpl: async (url: string) => {
+      if (String(url) === "/api/board") {
+        return { ok: true, status: 200, json: async () => data };
+      }
+      if (String(url) === "/api/board/kick") {
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return { ok: false, status: 404, json: async () => ({ error: "not found" }) };
     },
-    addEventListener: (_type: string, _fn: Listener) => {},
-  };
-  const windowStub = {
-    matchMedia: () => ({ matches: true }),
-    addEventListener: () => {},
-    crypto: { randomUUID: () => "00000000-0000-4000-8000-000000000000" },
-  };
-  const html = renderBoardPage("catalog123");
-  const start = html.indexOf("<script>");
-  const end = html.lastIndexOf("</script>");
-  const script = html.slice(start + "<script>".length, end);
-  const run = new Function("document", "window", "fetch", "setInterval", "clearInterval", script);
-  run(
-    documentStub,
-    windowStub,
-    fetchImpl,
-    () => 1,
-    () => {}
-  );
-  const walk = (el: FakeEl): FakeEl[] => [...el.children.flatMap((child) => [child, ...walk(child)])];
-  const roots = () => [byId.get("needs-groups")!, byId.get("waiting-groups")!, byId.get("run-lists")!];
+  });
+  const roots = () => [page.el("needs-groups"), page.el("waiting-groups"), page.el("run-lists")];
   return {
-    el: (id: string) => byId.get(id)!,
-    calls: () => calls,
-    async settle() {
-      for (let i = 0; i < 30; i += 1) await Promise.resolve();
-    },
+    el: page.el,
+    calls: page.calls,
+    settle: page.settle,
     rows() {
       return roots()
-        .flatMap((root) => walk(root))
-        .filter((el) => el.tag === "li");
+        .flatMap((root) => page.walk(root))
+        .filter((node) => node.tag === "li");
     },
-    buttons(root: FakeEl) {
-      return [root, ...walk(root)].filter((el) => el.tag === "button");
+    buttons(root: BoardPageEl) {
+      return page.buttons(root);
     },
-    text(root: FakeEl) {
+    text(root: BoardPageEl) {
       return root.textContent;
     },
   };

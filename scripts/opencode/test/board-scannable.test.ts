@@ -11,6 +11,7 @@ import {
 } from "../src/board.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { makeIssueJob, makeJob } from "./fixtures.ts";
+import { bootBoardPage as bootSharedBoardPage } from "./harness/board_page.ts";
 
 const EDGE_HEADERS = { "X-Forwarded-User": "operator" };
 const HEAD_SHA = "0123456789abcdef0123456789abcdef01234567";
@@ -23,104 +24,6 @@ function item(
   overrides: Partial<BoardItem> & { reason: string; owner: string; repo: string; number: number; kind: string }
 ): BoardItem {
   return { ...overrides } as BoardItem;
-}
-
-type BoardPageListener = (ev: { target?: BoardPageEl; stopPropagation: () => void }) => void;
-
-class BoardPageEl {
-  children: BoardPageEl[] = [];
-  className = "";
-  id = "";
-  type = "";
-  value = "";
-  hidden = false;
-  disabled = false;
-  checked = false;
-  tabIndex = 0;
-  dataset: Record<string, string> = {};
-  style: { display: string } = { display: "" };
-  attrs: Record<string, string> = {};
-  parentNode: BoardPageEl | null = null;
-  private text = "";
-  private listeners: Record<string, BoardPageListener[]> = {};
-
-  constructor(readonly tag: string) {}
-
-  get textContent(): string {
-    if (this.children.length === 0) return this.text;
-    return this.children.map((child) => child.textContent).join("");
-  }
-
-  set textContent(value: string) {
-    this.children = [];
-    this.text = value == null ? "" : String(value);
-  }
-
-  get firstChild(): BoardPageEl | null {
-    return this.children[0] ?? null;
-  }
-
-  appendChild(node: BoardPageEl): BoardPageEl {
-    node.parentNode = this;
-    this.children.push(node);
-    return node;
-  }
-
-  insertBefore(node: BoardPageEl, _before: BoardPageEl | null): BoardPageEl {
-    return this.appendChild(node);
-  }
-
-  removeChild(node: BoardPageEl): BoardPageEl {
-    this.children = this.children.filter((child) => child !== node);
-    return node;
-  }
-
-  setAttribute(name: string, value: string): void {
-    this.attrs[name] = value;
-  }
-
-  addEventListener(type: string, fn: BoardPageListener): void {
-    const list = this.listeners[type] ?? [];
-    list.push(fn);
-    this.listeners[type] = list;
-  }
-
-  emit(type: string, ev: Partial<Parameters<BoardPageListener>[0]> = {}): void {
-    const event = { stopPropagation: () => {}, ...ev };
-    for (const fn of [...(this.listeners[type] ?? [])]) fn(event);
-  }
-
-  querySelector(sel: string): BoardPageEl | null {
-    const match = /^\[data-([\w-]+)="([^"]*)"\]$/.exec(sel);
-    if (!match) return null;
-    const key = match[1]
-      .split("-")
-      .map((part, i) => (i === 0 ? part : part.charAt(0).toUpperCase() + part.slice(1)))
-      .join("");
-    const wanted = match[2];
-    const find = (el: BoardPageEl): BoardPageEl | null => {
-      for (const child of el.children) {
-        if (child.dataset[key] === wanted) return child;
-        const hit = find(child);
-        if (hit) return hit;
-      }
-      return null;
-    };
-    return find(this);
-  }
-
-  querySelectorAll(_sel: string): BoardPageEl[] {
-    return [];
-  }
-
-  focus(): void {}
-}
-
-function pageScriptOf(html: string): string {
-  const start = html.indexOf("<script>");
-  const end = html.lastIndexOf("</script>");
-  if (start < 0 || end < 0) throw new Error("board page is missing its script");
-  return html.slice(start + "<script>".length, end);
 }
 
 function boardPageRow(forge: string, number: number, reason: string): Record<string, unknown> {
@@ -148,94 +51,17 @@ function knownQuietRunnerState(): Record<string, unknown> {
 }
 
 function bootBoardPage(body: Record<string, unknown>) {
-  const ids = [
-    "forge-switch",
-    "refresh",
-    "sheet-backdrop",
-    "sheet-wrap",
-    "sheet",
-    "load-error",
-    "catalog-mismatch",
-    "stale",
-    "peer-note",
-    "grant",
-    "inspector",
-    "inprogress",
-    "sitting",
-    "needs-groups",
-    "run-counts",
-    "run-lists",
-    "waiting-groups",
-  ];
-  const byId = new Map<string, BoardPageEl>();
-  for (const id of ids) {
-    const el = new BoardPageEl("div");
-    el.id = id;
-    el.hidden = ["load-error", "catalog-mismatch", "stale", "peer-note", "grant", "sheet-wrap"].includes(id);
-    if (id === "forge-switch") el.value = "gitea";
-    byId.set(id, el);
-  }
-  const bulkDet = new BoardPageEl("details");
-  bulkDet.dataset.group = "needs-exec-failure";
-  const documentStub = {
-    getElementById: (id: string) => byId.get(id) ?? null,
-    querySelector: (sel: string) => (sel === '[data-group="needs-exec-failure"]' ? bulkDet : null),
-    querySelectorAll: (_sel: string) => [],
-    activeElement: null,
-    readyState: "complete",
-    createElement: (tag: string) => new BoardPageEl(tag),
-    createTextNode: (text: string) => {
-      const node = new BoardPageEl("#text");
-      node.textContent = text;
-      return node;
+  const page = bootSharedBoardPage({
+    body,
+    synthetic: (create) => {
+      const det = create("details");
+      det.dataset.group = "needs-exec-failure";
+      return { '[data-group="needs-exec-failure"]': det };
     },
-    addEventListener: (_type: string, _fn: BoardPageListener) => {},
-  };
-  const windowStub = {
-    matchMedia: () => ({ matches: true }),
-    addEventListener: () => {},
-    crypto: { randomUUID: () => "00000000-0000-4000-8000-000000000000" },
-  };
-  const fetchImpl = async (url: string) => {
-    if (url !== "/api/board") throw new Error(`unexpected fetch ${url}`);
-    return { ok: true, status: 200, json: async () => body };
-  };
-  const run = new Function(
-    "document",
-    "window",
-    "fetch",
-    "setInterval",
-    "clearInterval",
-    "setTimeout",
-    "clearTimeout",
-    pageScriptOf(renderBoardPage("catalog123"))
-  );
-  run(
-    documentStub,
-    windowStub,
-    fetchImpl,
-    () => 0,
-    () => {},
-    () => 0,
-    () => {}
-  );
-  const el = (id: string) => {
-    const found = byId.get(id);
-    if (!found) throw new Error(`missing #${id}`);
-    return found;
-  };
+  });
   return {
-    el,
-    bulkText: () => bulkDet.textContent,
-    text: (id: string) => el(id).textContent,
-    async settle() {
-      for (let i = 0; i < 30; i++) await Promise.resolve();
-    },
-    chooseForge(next: string) {
-      const forgeSwitch = el("forge-switch");
-      forgeSwitch.value = next;
-      forgeSwitch.emit("change", { target: forgeSwitch });
-    },
+    ...page,
+    bulkText: () => page.synthetic['[data-group="needs-exec-failure"]']!.textContent,
   };
 }
 

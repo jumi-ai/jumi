@@ -1,11 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import {
-  BOARD_KICK_CATALOG_VERSION,
-  buildBoardGroups,
-  createBoardFetchHandler,
-  PEER_FORGE,
-  renderBoardPage,
-} from "../src/board.ts";
+import { BOARD_KICK_CATALOG_VERSION, buildBoardGroups, createBoardFetchHandler, PEER_FORGE } from "../src/board.ts";
 import { encodeCiPendingWait } from "../src/ci.ts";
 import { encodeGithubRateLimitMarker } from "../src/github_rate_limit.ts";
 import { encodePiCreditDeferMarker } from "../src/pi_credit_marker.ts";
@@ -14,6 +8,13 @@ import { encodeConflictWait } from "../src/review_conflict.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { encodeStrictRefreshWait } from "../src/strict_refresh.ts";
 import { makeJob } from "./fixtures.ts";
+import {
+  BOARD_PAGE_CORE_IDS,
+  BOARD_PAGE_DEVICE_IDS,
+  BOARD_PAGE_REPAIR_IDS,
+  type BoardPageEl,
+  bootBoardPage,
+} from "./harness/board_page.ts";
 
 const EDGE_HEADERS = { "X-Forwarded-User": "operator" };
 const PEER_TOKEN = "peer-secret-token";
@@ -65,131 +66,16 @@ function emittedRunnerState(overrides: Record<string, unknown> = {}): Record<str
   };
 }
 
-function pageScript(html: string): string {
-  const start = html.indexOf("<script>");
-  const end = html.lastIndexOf("</script>");
-  if (start < 0 || end < 0) throw new Error("board page is missing its script");
-  return html.slice(start + "<script>".length, end);
-}
-
-class FakeEl {
-  children: FakeEl[] = [];
-  className = "";
-  dataset: Record<string, string> = {};
-  hidden = false;
-  href = "";
-  value = "";
-  id = "";
-  style: Record<string, string> = {};
-  private text = "";
-  constructor(readonly tag: string) {}
-  get textContent(): string {
-    return [this.text, ...this.children.map((child) => child.textContent)].join("");
-  }
-  set textContent(value: string) {
-    this.children = [];
-    this.text = value == null ? "" : String(value);
-  }
-  appendChild(node: FakeEl): FakeEl {
-    this.children.push(node);
-    return node;
-  }
-  addEventListener(): void {}
-  querySelector(): FakeEl | null {
-    return null;
-  }
-  focus(): void {}
-  click(): void {}
-}
-
-async function renderPage(payload: Record<string, unknown>): Promise<{ lists: FakeEl; counts: FakeEl; html: string }> {
-  const byId = new Map<string, FakeEl>();
-  const ids = [
-    "forge-switch",
-    "refresh",
-    "sheet-backdrop",
-    "sheet-wrap",
-    "sheet",
-    "load-error",
-    "catalog-mismatch",
-    "stale",
-    "peer-note",
-    "grant",
-    "inspector",
-    "inprogress",
-    "sitting",
-    "needs-groups",
-    "run-counts",
-    "run-lists",
-    "waiting-groups",
-    "repair-recovery",
-    "repair-note",
-    "grok",
-    "grok-role",
-    "grok-ordinal",
-    "grok-check",
-    "grok-start",
-    "grok-cancel",
-    "grok-note",
-    "grok-result",
-    "grok-link",
-    "grok-code",
-    "grok-expiry",
-    "grok-state",
-    "codex",
-    "codex-role",
-    "codex-ordinal",
-    "codex-check",
-    "codex-start",
-    "codex-cancel",
-    "codex-note",
-    "codex-result",
-    "codex-link",
-    "codex-code",
-    "codex-expiry",
-    "codex-state",
-  ];
-  for (const id of ids) {
-    const el = new FakeEl("div");
-    el.id = id;
-    if (id === "forge-switch") el.value = "gitea";
-    byId.set(id, el);
-  }
-  const documentStub = {
-    getElementById: (id: string) => byId.get(id) ?? null,
-    querySelector: () => null,
-    activeElement: null,
-    createElement: (tag: string) => new FakeEl(tag),
-    createTextNode: (text: string) => {
-      const node = new FakeEl("#text");
-      node.textContent = text;
-      return node;
-    },
-    addEventListener: () => {},
-  };
-  const windowStub = {
-    matchMedia: () => ({ matches: true }),
-    addEventListener: () => {},
-    crypto: { randomUUID: () => "00000000-0000-4000-8000-000000000000" },
-  };
-  const fetchImpl = async (url: string) => {
-    if (url === "/api/board") return { ok: true, status: 200, json: async () => payload };
-    throw new Error(`unexpected fetch ${url}`);
-  };
-  const html = renderBoardPage(BOARD_KICK_CATALOG_VERSION);
-  const run = new Function("document", "window", "fetch", "setInterval", "clearInterval", pageScript(html));
-  run(
-    documentStub,
-    windowStub,
-    fetchImpl,
-    () => 1,
-    () => {}
-  );
-  for (let i = 0; i < 30; i += 1) await Promise.resolve();
-  const lists = byId.get("run-lists");
-  const counts = byId.get("run-counts");
-  if (!lists || !counts) throw new Error("missing lists");
-  return { lists, counts, html };
+async function renderPage(
+  payload: Record<string, unknown>
+): Promise<{ lists: BoardPageEl; counts: BoardPageEl; html: string }> {
+  const page = bootBoardPage({
+    body: payload,
+    catalog: BOARD_KICK_CATALOG_VERSION,
+    ids: [...BOARD_PAGE_CORE_IDS, ...BOARD_PAGE_REPAIR_IDS, ...BOARD_PAGE_DEVICE_IDS],
+  });
+  await page.settle();
+  return { lists: page.el("run-lists"), counts: page.el("run-counts"), html: page.html };
 }
 
 describe("board runner state (#1524)", () => {
