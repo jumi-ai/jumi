@@ -234,6 +234,18 @@ function boardData(items: Record<string, unknown>[], catalog = CATALOG): Record<
   return { forge: "gitea", catalog, in_progress: [], needs_kick: items, sitting: [], grant: "" };
 }
 
+function findAnchor(root: FakeEl, text: string): FakeEl {
+  if (root.tag === "a" && root.textContent === text) return root;
+  for (const child of root.children) {
+    try {
+      return findAnchor(child, text);
+    } catch {
+      // keep searching the rest of the sheet
+    }
+  }
+  throw new Error(`missing anchor ${text}`);
+}
+
 function bootBoard(opts: { wide: boolean; bakedCatalog?: string; data: Record<string, unknown> }) {
   const html = renderBoardPage(opts.bakedCatalog ?? CATALOG);
   const roots = new Map<string, FakeEl>();
@@ -817,6 +829,67 @@ describe("board confirmation tied to its action (#1528)", () => {
     expect(page.kickKey(page.kickCalls()[1] as FetchCall)).toBe(firstKey);
     expect(JSON.parse(String(page.kickCalls()[1]?.init?.body)) as Record<string, unknown>).toEqual(firstBody);
     expect(page.el("sheet-msg").textContent).toBe("Peer unavailable");
+  });
+
+  test("phone: an unchanged refresh does not rebuild the sheet; a detail-only change rebuilds but keeps focus and scroll", async () => {
+    const withForgeUrl = (items: Record<string, unknown>[]) => ({
+      ...boardData(items),
+      forgeUrl: "https://gitea.example",
+    });
+    const page = bootBoard({ wide: false, data: withForgeUrl([reviewItem()]) });
+    await page.settle();
+    page.click(page.buttonIn(page.rowFor(7), "Requeue review"));
+    await page.settle();
+    expect(page.el("sheet-wrap").hidden).toBe(false);
+    const sheet = page.el("sheet") as FakeEl & { scrollTop: number };
+    sheet.scrollTop = 123;
+    const forgeLink = findAnchor(sheet, "Open in forge");
+    forgeLink.focus();
+    expect(page.documentStub.activeElement).toBe(forgeLink);
+    const confirmBefore = page.byIdOrNull("sheet-confirm");
+    expect(confirmBefore).not.toBeNull();
+
+    await page.refresh();
+    expect(page.el("sheet-wrap").hidden).toBe(false);
+    // Unchanged action: the sheet DOM is not rebuilt at all, so the same
+    // nodes keep focus and scroll instead of resetting every 15s.
+    expect(page.byIdOrNull("sheet-confirm")).toBe(confirmBefore);
+    expect(page.documentStub.activeElement).toBe(forgeLink);
+    expect(sheet.scrollTop).toBe(123);
+    expect(page.kickCalls()).toHaveLength(0);
+
+    // A detail-only change (same fingerprint) does rebuild the sheet, but
+    // focus lands on the replacement forge link and scroll survives.
+    page.setData(withForgeUrl([reviewItem({ message: "Review failed again" })]));
+    await page.refresh();
+    expect(page.el("sheet-wrap").hidden).toBe(false);
+    expect(page.byIdOrNull("sheet-confirm")).not.toBe(confirmBefore);
+    expect(sheet.textContent).toContain("Review failed again");
+    expect(page.documentStub.activeElement).toBe(findAnchor(sheet, "Open in forge"));
+    expect(sheet.scrollTop).toBe(123);
+    expect(page.kickCalls()).toHaveLength(0);
+  });
+
+  test("phone: a Sol sheet that replaced the board sheet content is not overwritten by the next refresh", async () => {
+    const page = bootBoard({ wide: false, data: boardData([reviewItem()]) });
+    await page.settle();
+    page.click(page.buttonIn(page.rowFor(7), "Requeue review"));
+    await page.settle();
+    expect(page.byIdOrNull("sheet-confirm")).not.toBeNull();
+
+    // The Sol builder replaces #sheet's content wholesale; the board
+    // marker (on the replaced wrapper) goes with it, with no clear needed.
+    page.click(page.el("sol-start"));
+    await page.settle();
+    expect(page.el("sheet-wrap").hidden).toBe(false);
+    expect(page.el("sheet").textContent).toContain("Continue with ChatGPT on control?");
+    expect(page.byIdOrNull("sheet-confirm")).toBeNull();
+
+    await page.refresh();
+    expect(page.el("sheet-wrap").hidden).toBe(false);
+    expect(page.el("sheet").textContent).toContain("Continue with ChatGPT on control?");
+    expect(page.byIdOrNull("sheet-confirm")).toBeNull();
+    expect(page.kickCalls()).toHaveLength(0);
   });
 
   test("desktop: a refusal that lands after a refresh during the kick replaces Working… immediately", async () => {

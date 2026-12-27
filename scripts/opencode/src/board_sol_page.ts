@@ -208,7 +208,7 @@ function mountSolSignIn() {
     const wrap = $("sheet-wrap");
     const sheet = $("sheet");
     if (!wrap || !sheet) return;
-    sheet.textContent = ""; if (sheet.dataset) sheet.dataset.boardConfirm = "";
+    sheet.textContent = "";
     const title = document.createElement("h2");
     title.textContent = "Continue with ChatGPT on control?";
     sheet.appendChild(title);

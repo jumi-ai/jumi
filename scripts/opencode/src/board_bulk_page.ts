@@ -117,14 +117,6 @@ export const BOARD_BULK_SCRIPT = `
     return true;
   }
 
-  function clearPreviewIfStale(box) {
-    if (bulkPreview && !previewStillFresh()) {
-      bulkPreview = null;
-      bulkError = "";
-      if (box) renderBulk(box);
-    }
-  }
-
   function newBatchKey() {
     try {
       if (window.crypto && window.crypto.randomUUID) return window.crypto.randomUUID();

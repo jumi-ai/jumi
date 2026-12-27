@@ -5,7 +5,8 @@
  * (state, $, forgeOf, render, selectedItem, shortStatus, headlineOf,
  * ageText, attentionKind, isActionable, isDismissal, kickLabelOf,
  * confirmBlock, narrow, keyOf). The confirm script's syncSheet rebuilds
- * an open phone sheet through buildSheet below. Keeps row rendering, the attention
+ * an open phone sheet through buildSheet below only when its signature
+ * changed. Keeps row rendering, the attention
  * and waiting groups, and the desktop/narrow detail construction together so
  * both details show the same facts: full message, relative age, and a forge
  * link only when the base URL is usable and the object type is known.
@@ -344,17 +345,22 @@ function renderInspector() {
   appendDetail(box, item, data);
   box.appendChild(confirmBlock(item, data, "insp"));
 }
-// The phone sheet is a board confirmation: marking it lets the confirm
-// script tell it apart from device/Sol sign-in sheets sharing the wrap,
-// so an unchanged refresh rebuilds it through syncSheet/buildSheet (same
-// confirmation, key and error) while Escape/backdrop dismiss it.
+// The phone sheet is a board confirmation: the marker lives on this
+// content wrapper (data-board-confirm), not on #sheet, so any other
+// builder that replaces the sheet content (device/Sol sign-in,
+// closeConfirm) drops the marker automatically and syncSheet leaves
+// that sheet alone. The wrapper also carries the sheet signature the
+// confirm script compares against on refresh to skip unchanged rebuilds.
 function buildSheet(item) {
   const sheet = $("sheet");
   const data = state.data;
   sheet.textContent = "";
-  if (sheet.dataset) sheet.dataset.boardConfirm = "1";
-  appendDetail(sheet, item, data);
-  sheet.appendChild(confirmBlock(item, data, "sheet"));
+  const content = document.createElement("div");
+  if (content.dataset) content.dataset.boardConfirm = "1";
+  content._sheetSignature = sheetSignature(item, data);
+  appendDetail(content, item, data);
+  content.appendChild(confirmBlock(item, data, "sheet"));
+  sheet.appendChild(content);
 }
 function openConfirm(item) {
   if (!narrow()) { render(); const btn = $("inspector").querySelector("button.primary, button.secondary"); if (btn) btn.focus(); return; }
