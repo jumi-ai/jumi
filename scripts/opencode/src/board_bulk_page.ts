@@ -31,6 +31,7 @@ export const BOARD_BULK_SCRIPT = `
   var bulkForge = null;
   var bulkPreview = null;
   var bulkResult = null;
+  var bulkError = "";
   var bulkBusy = false;
 
   function bulkState() { return window.__boardBulk || null; }
@@ -78,6 +79,7 @@ export const BOARD_BULK_SCRIPT = `
       bulkSelected = {};
       bulkPreview = null;
       bulkResult = null;
+      bulkError = "";
     }
   }
 
@@ -118,6 +120,7 @@ export const BOARD_BULK_SCRIPT = `
   function clearPreviewIfStale(box) {
     if (bulkPreview && !previewStillFresh()) {
       bulkPreview = null;
+      bulkError = "";
       if (box) renderBulk(box);
     }
   }
@@ -178,6 +181,7 @@ export const BOARD_BULK_SCRIPT = `
       ensureScope();
       bulkPreview = null;
       bulkResult = null;
+      bulkError = "";
       if (all.checked) {
         var next = {};
         for (var i = 0; i < eligible.length && Object.keys(next).length < BULK_MAX; i++) {
@@ -231,6 +235,7 @@ export const BOARD_BULK_SCRIPT = `
         }
         bulkPreview = { forge: currentForge(), items: snap, batchKey: newBatchKey() };
         bulkResult = null;
+        bulkError = "";
         render();
       });
       wrap.appendChild(prevBtn);
@@ -243,6 +248,7 @@ export const BOARD_BULK_SCRIPT = `
         bulkSelected = {};
         bulkPreview = null;
         bulkResult = null;
+        bulkError = "";
         render();
       });
       wrap.appendChild(document.createTextNode(" "));
@@ -284,11 +290,12 @@ export const BOARD_BULK_SCRIPT = `
         cancel.className = "secondary";
         cancel.textContent = "Cancel";
         cancel.disabled = bulkBusy;
-        cancel.addEventListener("click", function () { bulkPreview = null; render(); });
+        cancel.addEventListener("click", function () { bulkPreview = null; bulkError = ""; render(); });
         pv.appendChild(cancel);
         var msg = document.createElement("div");
         msg.className = "sub";
         msg.id = "bulk-msg";
+        msg.textContent = bulkBusy ? "Working…" : bulkError;
         pv.appendChild(msg);
       }
       wrap.appendChild(pv);
@@ -316,7 +323,7 @@ export const BOARD_BULK_SCRIPT = `
       dis.type = "button";
       dis.className = "secondary";
       dis.textContent = "Dismiss";
-      dis.addEventListener("click", function () { bulkResult = null; bulkPreview = null; bulkSelected = {}; render(); });
+      dis.addEventListener("click", function () { bulkResult = null; bulkPreview = null; bulkSelected = {}; bulkError = ""; render(); });
       res.appendChild(dis);
       wrap.appendChild(res);
     }
@@ -328,9 +335,8 @@ export const BOARD_BULK_SCRIPT = `
     if (!bulkPreview || !previewStillFresh() || bulkBusy) return;
     var preview = bulkPreview;
     bulkBusy = true;
+    bulkError = "";
     render();
-    var msg = document.getElementById("bulk-msg");
-    if (msg) msg.textContent = "Working…";
     var controller = null;
     var timer = 0;
     try { controller = new AbortController(); } catch (e) { controller = null; }
@@ -362,6 +368,7 @@ export const BOARD_BULK_SCRIPT = `
         bulkResult = { totals: totals, results: body.results };
         bulkPreview = null;
         bulkSelected = {};
+        bulkError = "";
         bulkBusy = false;
         render();
         try { await load(); } catch (e) {}
@@ -369,8 +376,7 @@ export const BOARD_BULK_SCRIPT = `
       }
       var detail = (body && typeof body.error === "string" && body.error.trim() !== "") ? body.error.trim() : ("Bulk did not land (" + res.status + ").");
       bulkBusy = false;
-      if (msg) msg.textContent = detail;
-      else bulkResult = { totals: { queued: 0, skipped: 0, failed: 0 }, results: [] };
+      if (bulkPreview === preview) bulkError = detail;
       render();
     } catch (err) {
       if (timer) clearTimeout(timer);
@@ -384,9 +390,10 @@ export const BOARD_BULK_SCRIPT = `
           })
         };
         bulkPreview = null;
+        bulkError = "";
         render();
       } else {
-        if (msg) msg.textContent = "Bulk did not land. Close and confirm again to try once more.";
+        if (bulkPreview === preview) bulkError = "Bulk did not land. Close and confirm again to try once more.";
         render();
       }
     }
@@ -401,6 +408,7 @@ export const BOARD_BULK_SCRIPT = `
           bulkSelected = {};
           bulkPreview = null;
           bulkResult = null;
+          bulkError = "";
           bulkForge = null;
         });
       }
@@ -419,7 +427,7 @@ export const BOARD_BULK_SCRIPT = `
               var oldPrev = det.querySelector('[data-bulk="preview"]');
               if (oldPrev && oldPrev.parentNode && oldPrev.parentNode !== det) oldPrev.parentNode.removeChild(oldPrev);
               var box = document.createElement("div");
-              if (bulkPreview && !previewStillFresh()) bulkPreview = null;
+              if (bulkPreview && !previewStillFresh()) { bulkPreview = null; bulkError = ""; }
               renderBulk(box);
               det.appendChild(box);
               var rows = det.querySelectorAll("ul.rows li.row");
@@ -449,6 +457,7 @@ export const BOARD_BULK_SCRIPT = `
                     ensureScope();
                     bulkPreview = null;
                     bulkResult = null;
+                    bulkError = "";
                     if (cb.checked) {
                       if (Object.keys(bulkSelected).length >= BULK_MAX && !bulkSelected[key]) {
                         cb.checked = false;

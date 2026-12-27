@@ -1413,7 +1413,8 @@ function withForgeGroups(groups: BoardGroups, forge: string): BoardGroups {
  * - Rows lead with repository, number, and short status. Raw reason,
  *   commit, timestamps, and consequence text stay in the desktop inspector
  *   or the phone detail sheet. Forge filtering, keyboard access, selection,
- *   focus, and disclosures survive refresh where possible. A failed refresh
+ *   focus, disclosures, and an unchanged confirmation's key and error
+ *   survive refresh; a changed target invalidates the confirmation. A failed refresh
  *   marks data stale and blocks actions until a fresh response; peer
  *   availability is tracked independently.
  * - Confirm names the server-provided side effect (`kick.effect`) before it
@@ -1423,8 +1424,8 @@ function withForgeGroups(groups: BoardGroups, forge: string): BoardGroups {
  * - Tablet widths and up are list plus detail, not a centered phone column.
  * - The grant notice is a single line.
  * - The embedded catalog version must match the API `catalog`; on mismatch
- *   the page hides kick buttons until refreshed, so an old page cannot
- *   outlive a new kick catalog.
+ *   the page hides kick buttons until the banner's Reload page control
+ *   reloads the full page, so an old page cannot outlive a new kick catalog.
  */
 export function renderBoardPage(catalog: string): string {
   return `<!doctype html>
@@ -1519,7 +1520,7 @@ button:disabled { opacity: 0.45; }
 <span id="catalog" class="catalog-note" title="Kick catalog baked into this page">catalog ${catalog.slice(0, 8)}</span>
 <div id="grant" class="grant" hidden></div>
 </header>
-<div id="catalog-mismatch" hidden>Board updated — refresh to get the latest kick list.</div>
+<div id="catalog-mismatch" hidden>Board updated — <button id="catalog-reload" type="button">Reload page</button> to get the latest kick list.</div>
 <div id="stale" hidden>Data is stale — actions are disabled until a fresh response loads. Use Refresh to load again.</div>
 <div id="load-error" hidden></div>
 <div id="peer-note" hidden></div>
@@ -1598,7 +1599,7 @@ const FOLLOWUP_REQUEUE_EFFECT = ${JSON.stringify(FOLLOWUP_REQUEUE_KICK_EFFECT)};
 const BLOCKED_EFFECT = ${JSON.stringify(BLOCKED_IMPLEMENT_KICK_EFFECT)};
 const QUEUE_COLLAPSE_AT = 10;
 const DISMISSAL_REASONS = { "foreign-branch": 1, "no-closer": 1, "no-write-access": 1, "not-labeled": 1 };
-const state = { data: null, selected: null, forge: "gitea", catalogOk: true, stale: false, openGroups: {} };
+const state = { data: null, selected: null, forge: "gitea", catalogOk: true, stale: false, openGroups: {}, confirm: null };
 const $ = (id) => document.getElementById(id);
 const narrow = () => !window.matchMedia("(min-width: 700px)").matches;
 function keyOf(item) { const forge = item.forge || (state.data && state.data.forge) || "gitea"; return forge + "/" + item.owner + "/" + item.repo + "/" + item.kind + "#" + item.number; }
@@ -1750,7 +1751,7 @@ async function load() {
   $("forge-switch").value = state.forge;
   state.catalogOk = data.catalog === PAGE_CATALOG;
   $("catalog-mismatch").hidden = state.catalogOk;
-  if (!state.catalogOk) closeConfirm();
+  if (!state.catalogOk) { state.confirm = null; closeConfirm(); }
   const grant = $("grant");
   if (typeof data.grant === "string" && data.grant.trim() !== "") {
     grant.hidden = false;
@@ -1806,7 +1807,7 @@ function rowItem(item, opts) {
   }
   const activate = () => { state.selected = keyOf(item); render(); const el = $("inspector").querySelector("button"); if (el && !narrow()) { } };
   li.addEventListener("click", activate);
-  li.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); activate(); } });
+  li.addEventListener("keydown", (ev) => { if ((ev.key === "Enter" || ev.key === " ") && (!ev.target || ev.target === li)) { ev.preventDefault(); activate(); } });
   return li;
 }
 function renderNeeds(groups, data, forge) {
@@ -1983,17 +1984,22 @@ function renderWaiting(groups, data, forge) {
 function render() {
   const data = state.data;
   if (!data) { $("inspector").textContent = "Select a row to see detail."; return; }
+  validateConfirm();
   const groups = groupsOf(data);
   const inList = $("inprogress");
   const sitList = $("sitting");
   if (inList) inList.textContent = "";
   if (sitList) sitList.textContent = "";
   const focusedKey = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.key : null;
+  const focusedId = document.activeElement && document.activeElement.id ? document.activeElement.id : null;
   renderNeeds(groups, data, state.forge);
   renderRunning(groups, data, state.forge);
   renderWaiting(groups, data, state.forge);
   renderInspector();
-  if (focusedKey) {
+  syncSheet();
+  const focusedEl = focusedId ? document.getElementById(focusedId) : null;
+  if (focusedEl && focusedEl.focus) { try { focusedEl.focus({ preventScroll: true }); } catch (e) { try { focusedEl.focus(); } catch (e2) {} } }
+  else if (focusedKey) {
     const next = document.querySelector('[data-key="' + focusedKey + '"]');
     if (next && document.activeElement !== next) { try { next.focus({ preventScroll: true }); } catch (e) {} }
   }
@@ -2005,11 +2011,37 @@ function selectedItem() {
   const all = [...groups.inProgress, ...groups.needsKick, ...groups.sitting];
   return all.find((item) => keyOf(item) === state.selected && forgeOf(item, data) === state.forge) || null;
 }
+function confirmFingerprint(item, data) {
+  const kick = (item && item.kick) || {};
+  const commit = typeof item.commit === "string" && item.commit.trim() !== "" ? item.commit : (typeof item.headSha === "string" ? item.headSha : "");
+  return JSON.stringify([forgeOf(item, data), item.owner, item.repo, item.number, item.kind, item.reason, commit, typeof kick.kick === "string" ? kick.kick.trim() : "", typeof kick.effect === "string" ? kick.effect : "", typeof kick.expectedSkipReason === "string" ? kick.expectedSkipReason.trim() : "", typeof kick.expectedGeneration === "number" ? kick.expectedGeneration : null]);
+}
+function confirmFor(item, data) {
+  const fingerprint = confirmFingerprint(item, data);
+  if (!state.confirm || state.confirm.fingerprint !== fingerprint) {
+    state.confirm = { fingerprint, idempotencyKey: (window.crypto && window.crypto.randomUUID ? window.crypto.randomUUID() : String(Date.now()) + "-" + Math.floor(Math.random() * 1e9)), error: "" };
+  }
+  return state.confirm;
+}
+function validateConfirm() {
+  if (!state.confirm) return;
+  const item = selectedItem();
+  if (!item || !state.data || confirmFingerprint(item, state.data) !== state.confirm.fingerprint) {
+    state.confirm = null; if (sheetIsBoardConfirm()) closeConfirm();
+  }
+}
+function dismissConfirm() { state.confirm = null; closeConfirm(); }
+function sheetIsBoardConfirm() {
+  const sheet = $("sheet");
+  if (!sheet) return false;
+  if (sheet.dataset && sheet.dataset.boardConfirm) return true;
+  const visit = (el) => { if (el.id === "sheet-confirm") return true; const kids = el.children || []; for (let i = 0; i < kids.length; i++) { if (visit(kids[i])) return true; } return false; };
+  return visit(sheet);
+}
 function confirmBlock(item, data, confirmIdPrefix) {
   const wrap = document.createElement("div");
   const hasKick = Boolean(item.kick && typeof item.kick.effect === "string");
   const kickId = item.kick && typeof item.kick.kick === "string" && item.kick.kick.trim() !== "" ? item.kick.kick.trim() : "";
-  const idempotencyKey = (window.crypto && window.crypto.randomUUID ? window.crypto.randomUUID() : String(Date.now()) + "-" + Math.floor(Math.random() * 1e9));
   if (state.stale) {
     const note = document.createElement("p");
     note.className = "consequence";
@@ -2017,7 +2049,7 @@ function confirmBlock(item, data, confirmIdPrefix) {
     wrap.appendChild(note);
     return wrap;
   }
-  if (hasKick && state.catalogOk) {
+  if (hasKick && state.catalogOk) { const confirm = confirmFor(item, data); const idempotencyKey = confirm.idempotencyKey;
     const note = document.createElement("p");
     note.className = "consequence";
     note.textContent = "This will: " + item.kick.effect;
@@ -2029,14 +2061,14 @@ function confirmBlock(item, data, confirmIdPrefix) {
     primary.textContent = kickLabelOf(item);
     const msg = document.createElement("div");
     msg.className = "sub";
-    msg.id = confirmIdPrefix + "-msg";
+    msg.id = confirmIdPrefix + "-msg"; msg.textContent = confirm.error || "";
     primary.addEventListener("click", async () => {
-      if (state.stale) { msg.textContent = "Data is stale — refresh before confirming."; return; }
-      if (!state.catalogOk) {
-        msg.textContent = "Board updated — refresh to get the latest kick list before confirming.";
-        return;
-      }
-      msg.textContent = "Working…";
+      const setErr = (text) => { confirm.error = text; msg.textContent = text; };
+      if (state.stale) { setErr("Data is stale — refresh before confirming."); return; }
+      if (!state.catalogOk) { setErr("Board updated — refresh to get the latest kick list before confirming."); return; }
+      const liveItem = selectedItem();
+      if (!liveItem || !state.data || state.confirm !== confirm || confirmFingerprint(liveItem, state.data) !== confirm.fingerprint) { state.confirm = null; closeConfirm(); render(); return; }
+      setErr("Working…");
       try {
         const payload = { owner: item.owner, repo: item.repo, number: item.number, forge: forgeOf(item, data) };
         if (typeof item.commit === "string" && item.commit.trim() !== "") payload.commit = item.commit;
@@ -2053,6 +2085,7 @@ function confirmBlock(item, data, confirmIdPrefix) {
           body: JSON.stringify(payload)
         });
         if (res.ok) {
+          if (state.confirm === confirm) state.confirm = null;
           closeConfirm();
           await load();
         } else if (res.status === 409 || res.status === 422 || res.status === 503) {
@@ -2062,31 +2095,31 @@ function confirmBlock(item, data, confirmIdPrefix) {
             if (data && typeof data.error === "string" && data.error.trim() !== "") detail = data.error.trim();
           } catch {}
           if (detail !== "") {
-            msg.textContent = detail;
+            setErr(detail);
           } else if (res.status === 409) {
-            msg.textContent = "That kick is no longer offered for this row.";
+            setErr("That kick is no longer offered for this row.");
           } else if (res.status === 503) {
-            msg.textContent = "Peer unavailable. Close and confirm again to try once more.";
+            setErr("Peer unavailable. Close and confirm again to try once more.");
           } else {
-            msg.textContent = "Kick did not land (422). Close and confirm again to try once more.";
+            setErr("Kick did not land (422). Close and confirm again to try once more.");
           }
         } else if (res.status === 404) {
-          msg.textContent = "That row is gone. Refresh to update the list.";
+          setErr("That row is gone. Refresh to update the list.");
         } else if (res.status === 401) {
-          msg.textContent = "Sign in via the edge proxy, then try again.";
+          setErr("Sign in via the edge proxy, then try again.");
         } else {
-          msg.textContent = "Kick did not land (" + res.status + "). Close and confirm again to try once more.";
+          setErr("Kick did not land (" + res.status + "). Close and confirm again to try once more.");
         }
       } catch (err) {
-        msg.textContent = "Kick did not land. Close and confirm again to try once more.";
+        setErr("Kick did not land. Close and confirm again to try once more.");
       }
     });
     wrap.appendChild(primary);
     const close = document.createElement("button");
     close.type = "button";
     close.className = "secondary";
-    close.textContent = "Close";
-    close.addEventListener("click", closeConfirm);
+    close.textContent = "Close"; close.id = confirmIdPrefix + "-close";
+    close.addEventListener("click", () => { dismissConfirm(); render(); });
     wrap.appendChild(document.createTextNode(" "));
     wrap.appendChild(close);
     wrap.appendChild(msg);
@@ -2132,26 +2165,28 @@ function renderInspector() {
   }
   box.appendChild(confirmBlock(item, data, "insp"));
 }
-function openConfirm(item) {
-  if (state.stale) { render(); return; }
-  if (!narrow()) { render(); const btn = $("inspector").querySelector("button.primary, button.secondary"); if (btn) btn.focus(); return; }
-  const wrap = $("sheet-wrap");
-  const sheet = $("sheet");
-  sheet.textContent = "";
-  const data = state.data;
+function buildSheet(item) {
+  const sheet = $("sheet"); const data = state.data; sheet.textContent = ""; if (sheet.dataset) sheet.dataset.boardConfirm = "1";
   const title = document.createElement("h2");
   title.textContent = item.owner + "/" + item.repo + "#" + item.number + " · " + shortStatus(item);
   sheet.appendChild(title);
-  const sub = document.createElement("div");
-  sub.className = "sub";
-  sub.textContent = item.owner + "/" + item.repo + "#" + item.number + " · " + forgeOf(item, data);
-  sheet.appendChild(sub);
-  const msg = document.createElement("div");
-  msg.className = "sub";
-  msg.textContent = headlineOf(item);
-  sheet.appendChild(msg);
+  const sub = document.createElement("div"); sub.className = "sub";
+  sub.textContent = item.owner + "/" + item.repo + "#" + item.number + " · " + forgeOf(item, data); sheet.appendChild(sub);
+  const msg = document.createElement("div"); msg.className = "sub"; msg.textContent = headlineOf(item); sheet.appendChild(msg);
   sheet.appendChild(confirmBlock(item, data, "sheet"));
-  wrap.hidden = false;
+}
+function syncSheet() {
+  const wrap = $("sheet-wrap");
+  if (!wrap || wrap.hidden || !sheetIsBoardConfirm()) return;
+  const item = selectedItem();
+  if (!item || !state.data || !state.catalogOk || (state.confirm && confirmFingerprint(item, state.data) !== state.confirm.fingerprint)) { state.confirm = null; wrap.hidden = true; return; }
+  buildSheet(item);
+}
+function openConfirm(item) {
+  if (state.stale) { render(); return; }
+  if (!narrow()) { render(); const btn = $("inspector").querySelector("button.primary, button.secondary"); if (btn) btn.focus(); return; }
+  buildSheet(item);
+  $("sheet-wrap").hidden = false;
 }
 function closeConfirm() { $("sheet-wrap").hidden = true; }
 $("forge-switch").addEventListener("change", (ev) => {
@@ -2159,12 +2194,14 @@ $("forge-switch").addEventListener("change", (ev) => {
   ev.target.dataset.touched = "1";
   const item = selectedItem();
   if (item && forgeOf(item, state.data) !== state.forge) state.selected = null;
-  closeConfirm();
+  state.confirm = null; closeConfirm();
   render();
 });
 $("refresh").addEventListener("click", load);
-$("sheet-backdrop").addEventListener("click", closeConfirm);
-document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") closeConfirm(); });
+const catalogReload = $("catalog-reload");
+if (catalogReload) catalogReload.addEventListener("click", () => window.location.reload());
+$("sheet-backdrop").addEventListener("click", () => { if (sheetIsBoardConfirm()) { dismissConfirm(); render(); } else closeConfirm(); });
+document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") { if (sheetIsBoardConfirm()) { dismissConfirm(); render(); } else closeConfirm(); } });
 window.addEventListener("resize", () => { if (!narrow()) closeConfirm(); });
 const DEVICE_LOGIN_STOP = ["signed-in", "expired", "denied", "error", "cancelled"];
 function mountDeviceLogin(cfg) {
@@ -2313,7 +2350,7 @@ function mountDeviceLogin(cfg) {
     const wrap = $("sheet-wrap");
     const sheet = $("sheet");
     if (!wrap || !sheet) return;
-    sheet.textContent = "";
+    sheet.textContent = ""; if (sheet.dataset) sheet.dataset.boardConfirm = "";
     const title = document.createElement("h2");
     title.textContent = cfg.confirmPrompt + ordinal + "?";
     sheet.appendChild(title);
