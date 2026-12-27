@@ -261,21 +261,45 @@ describe("board first screen", () => {
     expect(page.el("signin-alerts").textContent).toContain("refresh_token_reused");
   });
 
-  test("dead Codex flag is not reported while a sign-in is waiting or signed-in", async () => {
-    for (const firstState of ["waiting", "signed-in"] as const) {
-      const page = bootBoard({
-        codex: {
-          http: 200,
-          body: { ...healthyCodex(), state: firstState, loginDead: true, loginDeadReason: "invalid_grant" },
-        },
-      });
-      await page.settle();
-      expect(page.el("signin-alerts").hidden).toBe(true);
-      expect(page.el("signin-alerts").textContent).not.toContain("login dead");
-      expect(page.el("codex-note").textContent).not.toContain("login dead");
-    }
+  test("dead Codex flag is suppressed only while waiting; signed-in still reporting it shows the alert", async () => {
+    const waiting = bootBoard({
+      codex: {
+        http: 200,
+        body: { ...healthyCodex(), state: "waiting", loginDead: true, loginDeadReason: "invalid_grant" },
+      },
+    });
+    await waiting.settle();
+    expect(waiting.el("signin-alerts").hidden).toBe(true);
+    expect(waiting.el("signin-alerts").textContent).not.toContain("login dead");
+    expect(waiting.el("codex-note").textContent).not.toContain("login dead");
 
-    // A stale dead flag also clears once the fresh login completes.
+    // Control's device-login state stays signed-in after a completed login,
+    // so a dead flag reported with signed-in is the current grant. Credential
+    // presence must not be presented as health instead of the reason.
+    const sticky = bootBoard({
+      codex: {
+        http: 200,
+        body: {
+          ...healthyCodex(),
+          state: "signed-in",
+          loginDead: true,
+          loginDeadReason: "refresh_token_reused",
+        },
+      },
+    });
+    await sticky.settle();
+    const stickyAlerts = sticky.el("signin-alerts");
+    expect(stickyAlerts.hidden).toBe(false);
+    expect(stickyAlerts.textContent).toContain("Codex login dead");
+    expect(stickyAlerts.textContent).toContain("refresh_token_reused");
+    expect(sticky.el("codex-note").textContent).toContain("refresh_token_reused");
+    expect(sticky.el("codex-note").textContent).not.toContain("Control already has a Codex sign-in.");
+    sticky.press(buttonByText(stickyAlerts, "Show Codex sign-in"));
+    expect(sticky.el("signin-panel").open).toBe(true);
+    expect(sticky.el("codex").scrolled).toBe(true);
+
+    // A fresh signed-in with no dead flag (control clears the stale flag when
+    // the refresh token rotates) stays quiet.
     const page = bootBoard({
       codex: {
         http: 200,
@@ -286,7 +310,7 @@ describe("board first screen", () => {
     expect(page.el("signin-alerts").textContent).toContain("Codex login dead");
     page.setCodex({
       http: 200,
-      body: { ...healthyCodex(), state: "signed-in", loginDead: true, loginDeadReason: "invalid_grant" },
+      body: { ...healthyCodex(), state: "signed-in" },
     });
     page.press(page.el("codex-check"));
     await page.settle();

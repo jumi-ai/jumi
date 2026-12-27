@@ -2212,10 +2212,12 @@ function mountDeviceLogin(cfg) {
     }
     const deadReason = typeof status.loginDeadReason === "string" ? status.loginDeadReason.trim() : "";
     const deadLabel = cfg.id === "codex" ? "Codex" : "Grok";
-    // loginDead can stay set in control while a fresh sign-in is waiting or
-    // has just completed; never report a dead login in those states.
+    // loginDead can stay set in control while a fresh sign-in is waiting;
+    // suppress only then. A completed sign-in does not suppress it: control
+    // clears a stale flag when the refresh token rotates, so a dead flag
+    // reported as signed-in is the current grant, not credential presence.
     const deadText =
-      status.loginDead === true && status.state !== "waiting" && status.state !== "signed-in"
+      status.loginDead === true && status.state !== "waiting"
         ? deadLabel + " login dead" + (deadReason ? " (" + deadReason + ")" : "") + " — run sign-in again."
         : "";
     if (typeof setBoardSigninAlert === "function") setBoardSigninAlert(cfg.id, deadText !== "" ? deadText : null);

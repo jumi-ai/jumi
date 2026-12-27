@@ -208,6 +208,51 @@ async function publishAuthDoc(
 }
 
 /**
+ * Clear a recorded login death once the auth file carries a different
+ * refresh token (a new device login). Returns true when the stale flag
+ * was cleared; a missing, unreadable, or unchanged refresh token keeps
+ * the death, so credential presence alone never reads as healthy.
+ */
+function clearStaleLoginDead(
+  state: ControlRuntimeState,
+  currentRefresh: string | undefined,
+  logger: (message: string) => void
+): boolean {
+  if (!state.loginDead || !currentRefresh || !state.deadRefreshHash) return false;
+  if (refreshHash(currentRefresh) === state.deadRefreshHash) return false;
+  state.loginDead = false;
+  state.loginDeadReason = undefined;
+  state.deadRefreshHash = undefined;
+  setCodexControlSnapshot({ loginDead: false, loginDeadReason: undefined });
+  logger("control: new Codex login detected; clearing login death");
+  return true;
+}
+
+/**
+ * Login-death status for the board's device-login status endpoint. The
+ * same rotation check the tick runs, applied on read so a status reported
+ * after a fresh sign-in (the device-login manager stays `signed-in`
+ * indefinitely) does not carry the previous grant's death, while a death
+ * recorded against the current refresh token is reported as-is. A read
+ * failure keeps the last known death instead of inventing health.
+ */
+export async function currentControlLoginDead(
+  state: ControlRuntimeState,
+  home: string,
+  logger: (message: string) => void = () => {}
+): Promise<{ dead: boolean; reason?: string }> {
+  if (!state.loginDead) return { dead: false };
+  try {
+    const path = await durableCodexAuthPath(home);
+    const auth = await readCodexAuthFile(path);
+    clearStaleLoginDead(state, readTokensRefresh(auth), logger);
+  } catch {
+    // Keep the last known death; the next tick reconciles from the file.
+  }
+  return state.loginDead ? { dead: true, reason: state.loginDeadReason } : { dead: false };
+}
+
+/**
  * One control tick: refresh when the remaining access-token life drops below
  * the lifetime fraction, write the rotated pair durably, then ensure the
  * token-only Secret holds the current access token. Publish is decoupled
@@ -230,18 +275,9 @@ export async function runControlTick(state: ControlRuntimeState, deps: ControlTi
   });
 
   const currentRefresh = readTokensRefresh(auth);
-  if (state.loginDead) {
-    // A new device login writes a different refresh token: clear the death.
-    if (currentRefresh && state.deadRefreshHash && refreshHash(currentRefresh) !== state.deadRefreshHash) {
-      state.loginDead = false;
-      state.loginDeadReason = undefined;
-      state.deadRefreshHash = undefined;
-      setCodexControlSnapshot({ loginDead: false, loginDeadReason: undefined });
-      logger("control: new Codex login detected; clearing login death");
-    } else {
-      setCodexControlSnapshot({ loginDead: true, loginDeadReason: state.loginDeadReason });
-      return { refreshed: false, published: false, loginDead: true, loginDeadReason: state.loginDeadReason };
-    }
+  if (state.loginDead && !clearStaleLoginDead(state, currentRefresh, logger)) {
+    setCodexControlSnapshot({ loginDead: true, loginDeadReason: state.loginDeadReason });
+    return { refreshed: false, published: false, loginDead: true, loginDeadReason: state.loginDeadReason };
   }
 
   if (!currentRefresh) {
@@ -497,7 +533,7 @@ export async function startControl(
         hasXaiRunner: false,
         hasCodexRunner: true,
         isLeased: () => false,
-        isLoginDead: () => (state.loginDead ? { dead: true, reason: state.loginDeadReason } : { dead: false }),
+        isLoginDead: () => currentControlLoginDead(state, config.home, logger),
         solSignin,
         logger,
         onResult: deviceLoginResultLogger(logger),
