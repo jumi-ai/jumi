@@ -664,6 +664,27 @@ function refreshHash(refresh: string): string {
   return tokenHash(refresh);
 }
 
+/**
+ * Clear a recorded login death once the grant carries a different refresh
+ * token (a completed reauthorization). Returns true when the stale flag
+ * was cleared; a missing or unchanged refresh token keeps the death, so
+ * credential presence alone never reads as healthy.
+ */
+export function clearStaleSolLoginDead(
+  state: SolControlRuntimeState,
+  currentRefresh: string | undefined,
+  logger: (message: string) => void
+): boolean {
+  if (!state.loginDead || !currentRefresh || !state.deadRefreshHash) return false;
+  if (refreshHash(currentRefresh) === state.deadRefreshHash) return false;
+  state.loginDead = false;
+  state.loginDeadReason = undefined;
+  state.deadRefreshHash = undefined;
+  setSolControlSnapshot({ loginDead: false, loginDeadReason: undefined });
+  logger("control: new Sol login detected; clearing login death");
+  return true;
+}
+
 export interface SolTickDeps {
   home: string;
   grantFile?: string;
@@ -820,23 +841,15 @@ async function runSolControlTickLocked(state: SolControlRuntimeState, deps: SolT
   });
 
   const currentRefresh = record.refreshToken;
-  if (state.loginDead) {
-    if (currentRefresh && state.deadRefreshHash && refreshHash(currentRefresh) !== state.deadRefreshHash) {
-      state.loginDead = false;
-      state.loginDeadReason = undefined;
-      state.deadRefreshHash = undefined;
-      setSolControlSnapshot({ loginDead: false, loginDeadReason: undefined });
-      logger("control: new Sol login detected; clearing login death");
-    } else {
-      setSolControlSnapshot({ loginDead: true, loginDeadReason: state.loginDeadReason });
-      return {
-        enabled: true,
-        refreshed: false,
-        published: false,
-        loginDead: true,
-        loginDeadReason: state.loginDeadReason,
-      };
-    }
+  if (state.loginDead && !clearStaleSolLoginDead(state, currentRefresh, logger)) {
+    setSolControlSnapshot({ loginDead: true, loginDeadReason: state.loginDeadReason });
+    return {
+      enabled: true,
+      refreshed: false,
+      published: false,
+      loginDead: true,
+      loginDeadReason: state.loginDeadReason,
+    };
   }
 
   if (!currentRefresh || !isIssuedChatGptClientId(record.clientId)) {

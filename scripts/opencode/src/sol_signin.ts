@@ -33,6 +33,7 @@ import {
   validateChatGptCredential,
 } from "./pi_chatgpt.ts";
 import {
+  clearStaleSolLoginDead,
   durableSolGrantPath,
   readSolGrantFile,
   type SolControlRuntimeState,
@@ -581,6 +582,10 @@ export function createSolSigninHandler(options: SolSigninOptions): (request: Req
     }
     const nowMs = now();
     pruneExpired(nowMs);
+    // Clear a stale login death on read (same rotation check as the Sol
+    // tick) so a status after a fresh sign-in does not keep raising
+    // reauthorization_required until the next tick.
+    clearStaleSolLoginDead(options.state, grant?.refreshToken, logger);
     const saved = grant !== undefined;
     const bearerPublished =
       saved &&

@@ -197,6 +197,11 @@ function renderRunnerState(lists, data) {
           link.className = "forge-link";
           link.href = href;
           link.textContent = "Runner sign-in";
+          // The target card sits inside the collapsed sign-in panel, so
+          // the hash alone does not open it; reveal it like the header link.
+          link.addEventListener("click", () => {
+            if (typeof revealBoardSigninCard === "function") revealBoardSigninCard(href.slice(1));
+          });
           line.appendChild(document.createTextNode(" · "));
           line.appendChild(link);
         }

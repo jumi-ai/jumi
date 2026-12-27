@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { BOARD_KICK_CATALOG_VERSION, buildBoardGroups, createBoardFetchHandler, PEER_FORGE } from "../src/board.ts";
+import {
+  BOARD_KICK_CATALOG_VERSION,
+  buildBoardGroups,
+  createBoardFetchHandler,
+  PEER_FORGE,
+  renderBoardPage,
+} from "../src/board.ts";
 import { encodeCiPendingWait } from "../src/ci.ts";
 import { encodeGithubRateLimitMarker } from "../src/github_rate_limit.ts";
 import { encodePiCreditDeferMarker } from "../src/pi_credit_marker.ts";
@@ -8,13 +14,7 @@ import { encodeConflictWait } from "../src/review_conflict.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { encodeStrictRefreshWait } from "../src/strict_refresh.ts";
 import { makeJob } from "./fixtures.ts";
-import {
-  BOARD_PAGE_CORE_IDS,
-  BOARD_PAGE_DEVICE_IDS,
-  BOARD_PAGE_REPAIR_IDS,
-  type BoardPageEl,
-  bootBoardPage,
-} from "./harness/board_page.ts";
+import { bootBoardPage, type FakeEl } from "./harness/board_page.ts";
 
 const EDGE_HEADERS = { "X-Forwarded-User": "operator" };
 const PEER_TOKEN = "peer-secret-token";
@@ -66,16 +66,14 @@ function emittedRunnerState(overrides: Record<string, unknown> = {}): Record<str
   };
 }
 
-async function renderPage(
-  payload: Record<string, unknown>
-): Promise<{ lists: BoardPageEl; counts: BoardPageEl; html: string }> {
-  const page = bootBoardPage({
-    body: payload,
-    catalog: BOARD_KICK_CATALOG_VERSION,
-    ids: [...BOARD_PAGE_CORE_IDS, ...BOARD_PAGE_REPAIR_IDS, ...BOARD_PAGE_DEVICE_IDS],
-  });
+async function renderPage(payload: Record<string, unknown>): Promise<{ lists: FakeEl; counts: FakeEl; html: string }> {
+  const page = bootBoardPage({ wide: true, catalog: BOARD_KICK_CATALOG_VERSION, boardBody: payload });
   await page.settle();
-  return { lists: page.el("run-lists"), counts: page.el("run-counts"), html: page.html };
+  return {
+    lists: page.el("run-lists"),
+    counts: page.el("run-counts"),
+    html: renderBoardPage(BOARD_KICK_CATALOG_VERSION),
+  };
 }
 
 describe("board runner state (#1524)", () => {

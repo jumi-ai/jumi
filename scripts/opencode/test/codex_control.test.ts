@@ -22,7 +22,12 @@ import {
   writeCodexAuthDurably,
 } from "../src/codex_control.ts";
 import { probeAccessToken, probeIdToken, tokenOnlyAuth } from "../src/codex_token_probe.ts";
-import { newControlRuntimeState, publishCurrentToken, runControlTick } from "../src/control.ts";
+import {
+  currentControlLoginDead,
+  newControlRuntimeState,
+  publishCurrentToken,
+  runControlTick,
+} from "../src/control.ts";
 
 function b64url(value: unknown): string {
   return Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -431,6 +436,61 @@ describe("codex publish retry and login death", () => {
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
+    }
+  });
+
+  test("status read clears a stale login death only once the refresh token rotates", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "jumi-codex-dead-status-"));
+    try {
+      const home = join(dir, "home");
+      await mkdir(join(home, ".codex"), { recursive: true });
+      const nowSec = Math.floor(Date.now() / 1000);
+      await writeFile(
+        join(home, ".codex", "auth.json"),
+        JSON.stringify(
+          fullAuth({ accessExp: nowSec + 60, lastRefresh: new Date((nowSec - 3540) * 1000).toISOString() })
+        ),
+        "utf8"
+      );
+      const fetchImpl = async (input: string): Promise<Response> => {
+        if (String(input).includes("/oauth/token")) {
+          return new Response('{"error":"refresh_token_reused"}', { status: 401 });
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      };
+      resetCodexControlMetricsForTests();
+      const state = newControlRuntimeState();
+      const first = await runControlTick(state, {
+        home,
+        now: () => nowSec * 1000,
+        fetchImpl,
+        publish: false,
+      });
+      expect(first.loginDead).toBe(true);
+      expect(state.loginDead).toBe(true);
+
+      // Same grant still on disk: the status read keeps reporting the death
+      // (credential presence is not health, and no token is leaked).
+      const stillDead = await currentControlLoginDead(state, home);
+      expect(stillDead).toEqual({ dead: true, reason: "refresh_token_reused" });
+      expect(state.loginDead).toBe(true);
+
+      // A new device login writes a different refresh token: the status read
+      // clears the stale flag even though the device-login manager state
+      // stays signed-in indefinitely.
+      await writeFile(
+        join(home, ".codex", "auth.json"),
+        JSON.stringify(fullAuth({ accessExp: nowSec + 3600, refresh: "refresh-after-new-login" })),
+        "utf8"
+      );
+      const cleared = await currentControlLoginDead(state, home);
+      expect(cleared).toEqual({ dead: false });
+      expect(state.loginDead).toBe(false);
+      expect(state.loginDeadReason).toBeUndefined();
+      expect(state.deadRefreshHash).toBeUndefined();
+      expect(getCodexControlSnapshot().loginDead).toBe(false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 

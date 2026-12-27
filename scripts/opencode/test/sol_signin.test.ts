@@ -1465,7 +1465,7 @@ describe("sol sign-in commit serialization and storage uncertainty", () => {
     expect((await readSolGrantFile(env.grantFile))?.accessToken).toBe("sol-access-replacement");
   });
 
-  test("latched refresh token: changed token clears the latch on the next tick; identical token is rejected", async () => {
+  test("latched refresh token: changed token clears the latch on status read; identical token is rejected", async () => {
     resetSolControlMetricsForTests();
     const env = await makeEnv();
     const old = grantRecord({
@@ -1516,7 +1516,12 @@ describe("sol sign-in commit serialization and storage uncertainty", () => {
     await finish(env, callbackUrl(started2, { code: "c2", state: started2.state }));
     const saved = await waitStatus(env, (body) => attemptState(body).state === "saved");
     expect(attemptState(saved).state).toBe("saved");
-    expect(env.state.loginDead).toBe(true);
+    // The status read that reported "saved" already cleared the stale latch
+    // (the saved grant's refresh token differs from the dead hash), so the
+    // grant reads healthy without waiting for the next control tick.
+    expect(grantState(saved).state).toBe("saved");
+    expect(env.state.loginDead).toBe(false);
+    expect(env.state.deadRefreshHash).toBeUndefined();
     const tick = await runSolControlTick(env.state, tickDeps(env, { now: () => env.nowMs + 1 }));
     expect(tick.loginDead).toBe(false);
     expect(tick.published).toBe(true);

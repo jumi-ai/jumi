@@ -27,7 +27,7 @@ import {
   runSolControlTick,
 } from "../src/sol_control.ts";
 import { createSolSigninHandler } from "../src/sol_signin.ts";
-import { BoardPageEl as FakeEl } from "./harness/board_page.ts";
+import { bootBoardPage } from "./harness/board_page.ts";
 
 const KEY = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const PUBLIC_JWK = {
@@ -462,8 +462,8 @@ describe("board Sol sign-in proxy", () => {
     expect(html).toContain('target="_blank"');
     expect(html).toContain('rel="noopener"');
     expect(html).toContain("connection error");
-    expect(html).toContain("manual import");
-    expect(html).toContain("host ID");
+    expect(html).toContain("authorize ChatGPT in your browser");
+    expect(html).not.toContain("Jumi adaptation");
     expect(html).toContain("replace control's Sol grant");
     expect(html).toContain("authorize eligible jobs to use the operator's ChatGPT plan");
     expect(html).toContain("Codex sign-in cannot authorize Sol");
@@ -482,39 +482,7 @@ describe("board Sol sign-in proxy", () => {
   });
 });
 
-type FetchCall = { url: string; init?: RequestInit };
-
-function jsonResponse(status: number, body: unknown) {
-  return { ok: status >= 200 && status < 300, status, json: async () => body };
-}
-
 function bootSolClient(initialStatus: Record<string, unknown>) {
-  const byId = new Map<string, FakeEl>();
-  const ids = [
-    "sol",
-    "sol-start",
-    "sol-cancel",
-    "sol-note",
-    "sol-grant-state",
-    "sol-publish-state",
-    "sol-state",
-    "sol-result",
-    "sol-link",
-    "sol-redirect",
-    "sol-expiry",
-    "sol-callback",
-    "sol-submit",
-    "sheet-wrap",
-    "sheet",
-    "forge-switch",
-  ];
-  for (const id of ids) {
-    const el = new FakeEl("div");
-    el.id = id;
-    if (id === "sol-result" || id === "sheet-wrap") el.hidden = true;
-    byId.set(id, el);
-  }
-  const calls: FetchCall[] = [];
   let statusBody = initialStatus;
   let finishResult: { status: number; body: unknown; throw?: boolean } = {
     status: 202,
@@ -532,75 +500,22 @@ function bootSolClient(initialStatus: Record<string, unknown>) {
     },
   };
   let cancelResult: { status: number; body: unknown } = { status: 200, body: { ok: true, state: "cancelled" } };
-  const fetchImpl = async (url: string, init?: RequestInit) => {
-    calls.push({ url, init });
-    if (url === "/api/board/sol-signin/status") return jsonResponse(200, statusBody);
-    if (url === "/api/board/sol-signin/start") {
-      if (startResult.throw) throw new Error("network");
-      return jsonResponse(startResult.status, startResult.body);
-    }
-    if (url === "/api/board/sol-signin/finish") {
-      if (finishResult.throw) throw new Error("network");
-      return jsonResponse(finishResult.status, finishResult.body);
-    }
-    if (url === "/api/board/sol-signin/cancel") return jsonResponse(cancelResult.status, cancelResult.body);
-    throw new Error(`unexpected fetch ${url}`);
-  };
-  const documentStub = {
-    getElementById: (id: string) => byId.get(id) ?? null,
-    createElement: (tag: string) => new FakeEl(tag),
-    addEventListener: () => {},
-  };
-  const state = { data: { forge: "gitea" }, forge: "gitea" };
-  const render = () => {};
-  const timers: number[] = [];
-  let nextTimer = 1;
-  const run = new Function(
-    "$",
-    "document",
-    "state",
-    "render",
-    "fetch",
-    "setTimeout",
-    "clearTimeout",
-    BOARD_SOL_SIGNIN_SCRIPT
-  );
-  run(
-    (id: string) => byId.get(id) ?? null,
-    documentStub,
-    state,
-    () => {
-      render();
+  const page = bootBoardPage({
+    fetchHandler(url) {
+      if (url === "/api/board/sol-signin/status") return { http: 200, body: statusBody };
+      if (url === "/api/board/sol-signin/start") {
+        return { http: startResult.status, body: startResult.body, throw: startResult.throw };
+      }
+      if (url === "/api/board/sol-signin/finish") {
+        return { http: finishResult.status, body: finishResult.body, throw: finishResult.throw };
+      }
+      if (url === "/api/board/sol-signin/cancel") return { http: cancelResult.status, body: cancelResult.body };
+      return undefined;
     },
-    fetchImpl,
-    () => {
-      const id = nextTimer++;
-      timers.push(id);
-      return id;
-    },
-    (id: number) => {
-      const index = timers.indexOf(id);
-      if (index >= 0) timers.splice(index, 1);
-    }
-  );
-  const el = (id: string) => {
-    const found = byId.get(id);
-    if (!found) throw new Error(`missing #${id}`);
-    return found;
-  };
-  const sheet = () => el("sheet");
+  });
   return {
-    calls,
-    el,
-    sheet,
-    timers,
-    state,
-    async settle() {
-      for (let i = 0; i < 30; i++) await Promise.resolve();
-    },
-    press(target: FakeEl) {
-      target.emit("click");
-    },
+    ...page,
+    timers: page.timeouts,
     setStatus(body: Record<string, unknown>) {
       statusBody = body;
     },
@@ -612,11 +527,6 @@ function bootSolClient(initialStatus: Record<string, unknown>) {
     },
     setCancel(result: { status: number; body: unknown }) {
       cancelResult = result;
-    },
-    primary() {
-      const button = sheet().querySelector("button.primary");
-      if (!button) throw new Error("no primary button");
-      return button;
     },
   };
 }
@@ -745,9 +655,7 @@ describe("board Sol sign-in page client", () => {
     const page = bootSolClient(baseStatus);
     await page.settle();
     expect(page.el("sol").style.display).toBe("");
-    page.state.forge = "github";
-    const switchEl = page.el("forge-switch");
-    switchEl.emit("change", { target: switchEl });
+    page.chooseForge("github");
     expect(page.el("sol").style.display).toBe("none");
   });
 });

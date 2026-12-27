@@ -9,13 +9,7 @@ import {
   sanitizeDeviceLoginStatus,
 } from "../src/board_device_login.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
-import {
-  BOARD_PAGE_CORE_IDS,
-  BOARD_PAGE_DEVICE_IDS,
-  type BoardPageEl,
-  bootBoardPage,
-  pageScriptOf,
-} from "./harness/board_page.ts";
+import { bootBoardPage, type Endpoint, FakeEl, type FetchCall, pageScript } from "./harness/board_page.ts";
 
 describe("board device login proxy", () => {
   test("paths are not the kick route", () => {
@@ -314,7 +308,7 @@ const PROVIDERS: readonly ProviderCase[] = [
     authField: "authPresent",
     otherAuthField: "codexAuthPresent",
     unavailable: "Grok sign-in is unavailable on this ordinal (no OpenCode xAI runner in its chain).",
-    authNote: "That ordinal already holds an xAI oauth entry (presence is not a healthy grant).",
+    authNote: "That ordinal already has an xAI sign-in.",
     effect: "This will: run a Grok device login on that pod and write that pod's Grok auth file.",
   },
   {
@@ -326,24 +320,12 @@ const PROVIDERS: readonly ProviderCase[] = [
     authField: "codexAuthPresent",
     otherAuthField: "authPresent",
     unavailable: "Codex sign-in is unavailable on control (the control role owns the Codex login).",
-    authNote: "Control already holds a Codex ChatGPT credential (presence is not a healthy grant).",
+    authNote: "Control already has a Codex sign-in.",
     effect: "This will: run a Codex device login on control and write control's retained Codex auth file.",
     fixedOrdinal: "control",
     fixedRole: "control",
   },
 ];
-
-type FetchCall = { url: string; init?: RequestInit };
-
-type Endpoint = { http: number; body: Record<string, unknown>; throw: boolean };
-
-function jsonResponse(status: number, body: unknown) {
-  return {
-    ok: status >= 200 && status < 300,
-    status,
-    json: async () => body,
-  };
-}
 
 function baseStatus(): Record<string, unknown> {
   return {
@@ -380,52 +362,22 @@ function bootBoard(forge: string) {
   };
   const owners = new Map<number, ProviderName>();
   const page = bootBoardPage({
-    ids: [...BOARD_PAGE_CORE_IDS, ...BOARD_PAGE_DEVICE_IDS],
-    roleValue: "worker",
-    fetchImpl: async (url: string, init?: RequestInit) => {
-      if (url === "/api/board") {
-        return jsonResponse(200, {
-          forge,
-          catalog: "catalog123",
-          in_progress: [],
-          sitting: [],
-          needs_kick: [],
-          grant: "",
-        });
-      }
+    wide: true,
+    forge,
+    fetchHandler(url, init) {
       if (url.startsWith("/api/board/device-login/status")) {
         const id: ProviderName = url.includes("provider=codex") ? "codex" : "grok";
-        const spec = statusSpec[id];
-        if (spec.throw) throw new Error("network");
-        return jsonResponse(spec.http, spec.body);
+        return statusSpec[id];
       }
       if (url === "/api/board/device-login/start" || url === "/api/board/device-login/cancel") {
         const id = providerFromBody(init?.body);
-        const spec = url.endsWith("/start") ? startSpec[id] : cancelSpec[id];
-        if (spec.throw) throw new Error("network");
-        return jsonResponse(spec.http, spec.body);
+        return url.endsWith("/start") ? startSpec[id] : cancelSpec[id];
       }
-      throw new Error(`unexpected fetch ${url}`);
+      return undefined;
     },
   });
-  const calls: FetchCall[] = page.calls;
-  const timers = page.timers;
-  const el = page.el;
-  const sheet = () => el("sheet");
   return {
-    calls,
-    el,
-    async settle() {
-      for (let i = 0; i < 20; i++) await Promise.resolve();
-    },
-    press(target: BoardPageEl) {
-      target.emit("click");
-    },
-    chooseForge(next: string) {
-      const forgeSwitch = el("forge-switch");
-      forgeSwitch.value = next;
-      forgeSwitch.emit("change", { target: forgeSwitch });
-    },
+    ...page,
     setStatus(id: ProviderName, body: Record<string, unknown>, http = 200) {
       statusSpec[id] = { http, body, throw: false };
     },
@@ -445,7 +397,7 @@ function bootBoard(forge: string) {
       cancelSpec[id] = { http: 200, body: { ok: true }, throw: true };
     },
     pollIds() {
-      return timers.filter((timer) => timer.ms === 5000).map((timer) => timer.id);
+      return page.intervals.filter((timer) => timer.ms === 5000).map((timer) => timer.id);
     },
     notePoll(id: ProviderName, before: ReadonlySet<number>) {
       const added = this.pollIds().filter((timerId) => !before.has(timerId));
@@ -455,23 +407,12 @@ function bootBoard(forge: string) {
       owners.set(timerId, id);
     },
     pollsFor(id: ProviderName) {
-      return timers.filter((timer) => timer.ms === 5000 && owners.get(timer.id) === id).length;
+      return page.intervals.filter((timer) => timer.ms === 5000 && owners.get(timer.id) === id).length;
     },
     async firePolls() {
-      const fns = timers.filter((timer) => timer.ms === 5000).map((timer) => timer.fn);
+      const fns = page.intervals.filter((timer) => timer.ms === 5000).map((timer) => timer.fn);
       for (const fn of fns) fn();
-      await this.settle();
-    },
-    primary() {
-      const button = sheet().querySelector("button.primary");
-      if (!button) throw new Error("confirm sheet has no primary button");
-      return button;
-    },
-    message() {
-      const subs = sheet().children.filter((child) => child.className === "sub");
-      const msg = subs[subs.length - 1];
-      if (!msg) throw new Error("confirm sheet has no message");
-      return msg;
+      await page.settle();
     },
   };
 }
@@ -490,10 +431,11 @@ function writeCalls(calls: FetchCall[], path: string, id: ProviderName): FetchCa
 
 describe("board device login page client", () => {
   test("the page ships one device-login client and still posts kicks", () => {
-    const script = pageScriptOf(renderBoardPage("catalog123"));
+    const script = pageScript(renderBoardPage("catalog123"));
     expect(script.match(/setInterval\(/g)).toHaveLength(2);
     expect(script.match(/\["signed-in", "expired", "denied", "error", "cancelled"\]/g)).toHaveLength(1);
-    expect(script.match(/signed-in/g)).toHaveLength(1);
+    // One in the shared stop list, one in the dead-login gate that must not fire while signed in.
+    expect(script.match(/signed-in/g)).toHaveLength(2);
     expect(script.match(/mountDeviceLogin\(/g)).toHaveLength(3);
     expect(script.match(/\/api\/board\/device-login\/start/g)).toHaveLength(1);
     expect(script.match(/\/api\/board\/device-login\/cancel/g)).toHaveLength(1);
@@ -676,13 +618,13 @@ describe("board device login page client", () => {
       page.setStatus(provider.id, { ...baseStatus() }, 502);
       page.press(page.el(`${provider.id}-check`));
       await page.settle();
-      expect(note.textContent).toBe("Ordinal unavailable (502). The router reaches it once the chart change lands.");
+      expect(note.textContent).toBe("Ordinal unavailable (502).");
       expect(result.hidden).toBe(true);
 
       page.setStatusThrow(provider.id);
       page.press(page.el(`${provider.id}-check`));
       await page.settle();
-      expect(note.textContent).toBe("Ordinal unavailable. The router reaches it once the chart change lands.");
+      expect(note.textContent).toBe("Ordinal unavailable.");
 
       page.setStatus(provider.id, { ...baseStatus(), state: "idle" });
       if (provider.fixedOrdinal) {
@@ -710,7 +652,7 @@ describe("board device login page client", () => {
       expect(primaryButtons[0]?.textContent).toBe(`Start ${provider.label} sign-in on ${expectedTarget}`);
       expect(primaryButtons[0]?.type).toBe("button");
       expect(closeButtons[0]?.textContent).toBe("Close");
-      page.press(closeButtons[0] as BoardPageEl);
+      page.press(closeButtons[0] as FakeEl);
       expect(page.el("sheet-wrap").hidden).toBe(true);
 
       page.press(start);

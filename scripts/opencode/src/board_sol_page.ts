@@ -17,7 +17,7 @@ export const SOL_SIGNIN_CARD_HTML = `
 </style>
 <section class="list" aria-label="Sol sign-in" id="sol">
 <h2>Sol sign-in</h2>
-<div class="sub">Authorize ChatGPT in a browser for the Sol route on control. This paste flow is a Jumi adaptation, not OpenAI's documented VM flow: the loopback callback page may show a connection error, so copy the final callback URL from the address bar. If the full URL isn't available, cancel and use manual import separately, preserving control's host ID.</div>
+<div class="sub">Open the authorization page, authorize ChatGPT in your browser, then paste the callback URL here. If the browser shows a connection error, copy the URL from the address bar and paste that.</div>
 <div class="sub">Continue with ChatGPT replaces control's Sol grant and authorizes eligible jobs to use the operator's ChatGPT plan. Codex sign-in cannot authorize Sol.</div>
 <div class="sol-controls">
 <button id="sol-start" class="primary" type="button">Continue with ChatGPT</button>
@@ -38,10 +38,9 @@ export const SOL_SIGNIN_CARD_HTML = `
 
 export const BOARD_SOL_SIGNIN_SCRIPT = `
 function mountSolSignIn() {
-  const client = { status: null, pollTimer: 0, starting: false, submitting: false };
+  const client = { status: null, pollTimer: 0, starting: false, submitting: false, savedRechecked: false };
   function els() {
     return {
-      section: $("sol"),
       start: $("sol-start"),
       cancel: $("sol-cancel"),
       note: $("sol-note"),
@@ -60,6 +59,9 @@ function mountSolSignIn() {
   if (!box.start) return;
   function note(text) {
     if (box.note) box.note.textContent = text;
+  }
+  function reportAlert(text) {
+    if (typeof setBoardSigninAlert === "function") setBoardSigninAlert("sol", text || null);
   }
   function stopPoll() {
     if (client.pollTimer) {
@@ -105,7 +107,10 @@ function mountSolSignIn() {
     return "Callback was not accepted (" + status + ").";
   }
   function renderUnavailable(message) {
-    stopPoll();
+    // Keep rechecking: a transient control restart must clear this alert
+    // (and restore Start/Cancel) once control answers again.
+    schedulePoll();
+    reportAlert(message);
     note(message);
     if (box.start) { box.start.style.display = "none"; box.start.disabled = true; }
     if (box.cancel) box.cancel.style.display = "none";
@@ -120,6 +125,12 @@ function mountSolSignIn() {
     if (s.available === false) {
       renderUnavailable("Control unavailable.");
       return;
+    }
+    if (grant.state === "reauthorization_required") {
+      const why = grant.reason === "manual_reimport_required" ? "manual import required" : grant.reason || "reauthorization required";
+      reportAlert("Sol grant: reauthorization required (" + why + ") — open Sol sign-in to authorize again.");
+    } else {
+      reportAlert(null);
     }
     if (s.enabled === false) {
       note("Sol sign-in is disabled on control (CONTROL_SOL_SECRET_NAME is unset).");
@@ -178,8 +189,16 @@ function mountSolSignIn() {
       box.start.style.display = s.canStart === true ? "" : "none";
       box.start.disabled = !(s.canStart === true);
     }
-    if (waiting || attempt.state === "finishing") schedulePoll();
-    else stopPoll();
+    if (waiting || attempt.state === "finishing") {
+      client.savedRechecked = false;
+      schedulePoll();
+    } else if (attempt.state === "saved" && grant.state === "reauthorization_required" && !client.savedRechecked) {
+      // A just-saved sign-in can be reported before control reconsiders the
+      // old grant's death. One confirming recheck lets the alert and card
+      // clear together with "Sign-in: saved" instead of stranding both.
+      client.savedRechecked = true;
+      schedulePoll();
+    } else stopPoll();
   }
   async function fetchStatus(showErrors) {
     try {
@@ -339,17 +358,6 @@ function mountSolSignIn() {
   box.start.addEventListener("click", openConfirm);
   if (box.submit) box.submit.addEventListener("click", submitCallback);
   if (box.cancel) box.cancel.addEventListener("click", cancel);
-  const switchEl = $("forge-switch");
-  function updateVisibility() {
-    const data = state.data;
-    const forge = (data && data.forge) || state.forge || "gitea";
-    const isGithub = forge === "github" || state.forge === "github";
-    if (box.section) box.section.style.display = isGithub ? "none" : "";
-  }
-  if (switchEl) switchEl.addEventListener("change", updateVisibility);
-  const previousRender = render;
-  render = function () { previousRender(); updateVisibility(); };
-  updateVisibility();
   fetchStatus(false);
 }
 mountSolSignIn();

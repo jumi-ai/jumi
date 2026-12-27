@@ -10,7 +10,7 @@ import {
 } from "../src/board.ts";
 import { PUSH_DETAIL_LAST_ERROR_MAX } from "../src/board_sit_kicks.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
-import { BOARD_PAGE_CORE_IDS, BOARD_PAGE_DEVICE_IDS, type BoardPageEl, bootBoardPage } from "./harness/board_page.ts";
+import { bootBoardPage, type FakeEl } from "./harness/board_page.ts";
 
 const EDGE_HEADERS = { "X-Forwarded-User": "operator" };
 const EXPECTED = "0123456789abcdef0123456789abcdef01234567";
@@ -386,7 +386,7 @@ describe("board rows needing a person (#1527)", () => {
     expect(confirmBtn?.className).toContain("secondary");
     confirmBtn!.emit("click");
     await page.settle();
-    const post = page.calls.find((call) => call.url === "/api/board/kick");
+    const post = page.calls().find((call) => call.url === "/api/board/kick");
     expect(post).toBeDefined();
     const payload = JSON.parse(String(post?.init?.body)) as Record<string, unknown>;
     expect(payload.commit).toBeUndefined();
@@ -430,32 +430,28 @@ describe("board rows needing a person (#1527)", () => {
 
 function bootPage(data: Record<string, unknown>) {
   const page = bootBoardPage({
-    ids: [...BOARD_PAGE_CORE_IDS, ...BOARD_PAGE_DEVICE_IDS],
-    roleValue: "worker",
-    fetchImpl: async (url: string) => {
-      if (String(url) === "/api/board") {
-        return { ok: true, status: 200, json: async () => data };
-      }
-      if (String(url) === "/api/board/kick") {
-        return { ok: true, status: 200, json: async () => ({ ok: true }) };
-      }
-      return { ok: false, status: 404, json: async () => ({ error: "not found" }) };
+    wide: true,
+    boardBody: data,
+    fetchHandler(url) {
+      if (url === "/api/board/kick") return { http: 200, body: { ok: true } };
+      return undefined;
     },
   });
+  const walk = (el: FakeEl): FakeEl[] => [...el.children.flatMap((child) => [child, ...walk(child)])];
   const roots = () => [page.el("needs-groups"), page.el("waiting-groups"), page.el("run-lists")];
   return {
     el: page.el,
-    calls: page.calls,
+    calls: () => page.calls,
     settle: page.settle,
     rows() {
       return roots()
-        .flatMap((root) => page.walk(root))
-        .filter((node) => node.tag === "li");
+        .flatMap((root) => walk(root))
+        .filter((el) => el.tag === "li");
     },
-    buttons(root: BoardPageEl) {
-      return page.buttons(root);
+    buttons(root: FakeEl) {
+      return [root, ...walk(root)].filter((el) => el.tag === "button");
     },
-    text(root: BoardPageEl) {
+    text(root: FakeEl) {
       return root.textContent;
     },
   };

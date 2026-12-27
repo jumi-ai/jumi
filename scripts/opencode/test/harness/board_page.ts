@@ -1,25 +1,44 @@
 /**
  * Shared operator-board page test harness.
  *
- * One DOM/page-script stub for every board page test, replacing the copies
- * that lived in `board-scannable.test.ts`, `board-needs-person.test.ts`,
- * `board_runner_state.test.ts`, and `board_device_login.test.ts` (the Sol
- * partial-script test shares `BoardPageEl` but keeps its own thin boot,
- * because it boots only `BOARD_SOL_SIGNIN_SCRIPT` with `state`/`render`
- * stubs rather than the full page). Each full-page test passes only its
- * `/api/board` fixture (or a custom `fetchImpl` for tests that also drive
- * kick/device-login endpoints) and any synthetic element the page script
- * looks up by selector, such as the bulk-requeue
+ * One DOM/page-script stub for every board page test (first-screen,
+ * confirmation, scannable, rows, needs-person, runner state, device
+ * login, and Sol sign-in), so page code touching a new element works in
+ * all of them instead of silently no-oping where the id was never created.
+ * (The Sol partial-script test shares `BoardPageEl` but keeps its own thin
+ * boot, because it boots only `BOARD_SOL_SIGNIN_SCRIPT` with
+ * `state`/`render` stubs rather than the full page.) Each full-page test
+ * passes only its `/api/board` fixture (or a custom `fetchImpl` for tests
+ * that also drive kick/device-login endpoints) and any synthetic element
+ * the page script looks up by selector, such as the bulk-requeue
  * `[data-group="needs-exec-failure"]` details element.
  *
- * The stub mirrors the browser behaviour the page flows rely on:
- * events bubble (and honour `stopPropagation`), `focus()` tracks
- * `document.activeElement`, `getElementById` walks elements the page
- * created (not just the booted roots), selectors support descendant
- * chains and tag+attribute compounds, and the window stub carries a
- * mutable wide/narrow `matchMedia`, resize listeners, `location.reload`
- * (counted in `reloads`), and `confirm`. Boot wide by default; pass
- * `wide: false` for the phone sheet flows.
+ * This superset boot supports both call styles that arrived with #1530
+ * (first screen) and #1536 (confirmation):
+ *
+ * - First-screen style: `bootBoardPage({ wide, hash, forge, catalog,
+ *   boardBody, boardHttp, fetchHandler })` boots every board id, defaults
+ *   the device and Sol status routes to healthy bodies, records window
+ *   listeners (so `setHash` fires `hashchange`), and returns `intervals`,
+ *   `byId`, `sheet`, `primary`, and `message`.
+ * - Confirmation/main style: `bootBoardPage({ body, fetchImpl, ids,
+ *   roleValue, synthetic })` boots only the requested ids (core ids by
+ *   default), uses the caller's `fetchImpl` verbatim, resolves
+ *   `document.querySelector` through `synthetic` first, and returns
+ *   `timers`, `walk`, `buttons`, `text`, and `html`.
+ *
+ * When a caller mixes styles, explicit options win: `ids` beats the
+ * style-derived default id list, `fetchImpl` beats `fetchHandler`, and
+ * `boardBody` beats `body`. The stub mirrors the browser behaviour the
+ * page flows rely on: events bubble (and honour `stopPropagation`),
+ * `focus()` tracks `document.activeElement` through `ownerDocument`,
+ * `getElementById` walks elements the page created (not just the booted
+ * roots), selectors support descendant chains and tag+attribute
+ * compounds, and the window stub carries a mutable wide/narrow
+ * `matchMedia`, resize and hashchange listeners, `location.hash` and
+ * counted `location.reload`, `confirm`, and unique idempotency keys.
+ * `wide` starts narrow for a first-screen-style call that omits it and
+ * wide otherwise; `resize(toWide)` flips it and fires resize listeners.
  */
 import { renderBoardPage } from "../../src/board.ts";
 
@@ -77,7 +96,7 @@ export const BOARD_PAGE_CORE_IDS: readonly string[] = [
 ];
 
 /** Grok/Codex device-login card ids, for tests that boot those mounts. */
-export const BOARD_PAGE_DEVICE_IDS: readonly string[] = [
+const BOARD_PAGE_DEVICE_IDS: readonly string[] = [
   "grok",
   "grok-role",
   "grok-ordinal",
@@ -105,7 +124,7 @@ export const BOARD_PAGE_DEVICE_IDS: readonly string[] = [
 ];
 
 /** Repair card ids, for tests that boot the repair mount. */
-export const BOARD_PAGE_REPAIR_IDS: readonly string[] = ["repair-recovery", "repair-note"];
+const BOARD_PAGE_REPAIR_IDS: readonly string[] = ["repair-recovery", "repair-note"];
 
 /** Sol sign-in card ids, for tests that boot the Sol mount. */
 export const BOARD_PAGE_SOL_IDS: readonly string[] = [
@@ -124,6 +143,23 @@ export const BOARD_PAGE_SOL_IDS: readonly string[] = [
   "sol-submit",
 ];
 
+/** First-screen ids (attention summary, collapsed sign-in panel, header link). */
+const BOARD_PAGE_FIRST_SCREEN_IDS: readonly string[] = [
+  "signin-alerts",
+  "signin-link",
+  "signin-panel",
+  "attention-summary",
+];
+
+/** Every id the served page can look up. */
+const BOARD_PAGE_IDS: readonly string[] = [
+  ...BOARD_PAGE_CORE_IDS,
+  ...BOARD_PAGE_FIRST_SCREEN_IDS,
+  ...BOARD_PAGE_REPAIR_IDS,
+  ...BOARD_PAGE_DEVICE_IDS,
+  ...BOARD_PAGE_SOL_IDS,
+];
+
 /** Elements the page starts hidden (mirrors the real board markup). */
 const HIDDEN_IDS = new Set([
   "load-error",
@@ -131,6 +167,7 @@ const HIDDEN_IDS = new Set([
   "stale",
   "peer-note",
   "grant",
+  "signin-alerts",
   "grok-result",
   "codex-result",
   "sol-result",
@@ -140,7 +177,8 @@ const HIDDEN_IDS = new Set([
 /**
  * Minimal element stub: children/text, attributes, bubbling listeners
  * (`dispatch`, with `emit` kept as the local-call spelling), focus
- * tracking through `ownerDocument.activeElement`, and selector matching
+ * tracking through `ownerDocument.activeElement`, `scrollIntoView`
+ * recording `scrolled`, and selector matching
  * (comma alternatives, descendant chains, `.class`, `#id`, `tag.class`,
  * and `[data-key="value"]` alone or after a tag).
  */
@@ -158,6 +196,7 @@ export class BoardPageEl {
   hidden = false;
   disabled = false;
   checked = false;
+  scrolled = false;
   tabIndex = 0;
   scrollTop = 0;
   dataset: Record<string, string> = {};
@@ -275,6 +314,10 @@ export class BoardPageEl {
   blur(): void {
     if (this.ownerDocument && this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = null;
   }
+
+  scrollIntoView(): void {
+    this.scrolled = true;
+  }
 }
 
 function datasetKeyOf(attr: string): string {
@@ -311,6 +354,10 @@ function matchesCompound(el: BoardPageEl, part: string): boolean {
   return true;
 }
 
+/** HEAD-style alias for the shared element stub. */
+export const FakeEl = BoardPageEl;
+export type FakeEl = BoardPageEl;
+
 function matchesBoardPageEl(el: BoardPageEl, selector: string): boolean {
   for (const rawPart of selector.split(",")) {
     const parts = rawPart
@@ -334,44 +381,81 @@ function matchesBoardPageEl(el: BoardPageEl, selector: string): boolean {
 }
 
 /** Extract the single inline page script from rendered board HTML. */
-export function pageScriptOf(html: string): string {
+function pageScriptOf(html: string): string {
   const start = html.indexOf("<script>");
   const end = html.lastIndexOf("</script>");
   if (start < 0 || end < 0) throw new Error("board page is missing its script");
   return html.slice(start + "<script>".length, end);
 }
 
-interface BoardPageBootOptions {
-  /** `/api/board` fixture returned by the default fetch route. */
+/** HEAD-style alias for `pageScriptOf`. */
+export const pageScript = pageScriptOf;
+
+export type FetchCall = { url: string; init?: RequestInit };
+
+export type Endpoint = { http: number; body: unknown; throw?: boolean };
+
+function jsonResponse(status: number, body: unknown) {
+  return { ok: status >= 200 && status < 300, status, json: async () => body };
+}
+
+export interface BootBoardPageOptions {
+  /** `/api/board` fixture returned by the default fetch route (main style). */
   body?: Record<string, unknown>;
-  /** Custom fetch routing for tests that drive more than `/api/board`. */
+  /** Custom fetch routing for tests that drive more than `/api/board` (main style). */
   fetchImpl?: (url: string, init?: RequestInit) => Promise<unknown>;
-  /** Catalog string handed to `renderBoardPage`. Defaults to `catalog123`. */
-  catalog?: string;
-  /** Element ids to create up front. Defaults to `BOARD_PAGE_CORE_IDS`. */
+  /** Element ids to create up front. Defaults by call style (see header). */
   ids?: readonly string[];
   /** Initial value for ids ending in `-role`, when the test boots sign-in cards. */
   roleValue?: string;
   /** Synthetic elements `document.querySelector` can find, keyed by selector. */
   synthetic?: (create: (tag: string) => BoardPageEl) => Record<string, BoardPageEl>;
-  /** `matchMedia("(min-width: 700px)")` result: wide (desktop) by default. */
+  /**
+   * Wide-viewport fixture: `matchMedia("(min-width: 700px)")` matches.
+   * A first-screen-style call omitting it starts narrow; a main-style call
+   * omitting it starts wide. `resize(toWide)` flips it later.
+   */
   wide?: boolean;
+  /** Initial `window.location.hash` (first-screen style). */
+  hash?: string;
+  /** Local forge for the default board body (first-screen style). */
+  forge?: string;
+  /** Catalog string handed to `renderBoardPage`. Defaults to `catalog123`. */
+  catalog?: string;
+  /** `/api/board` fixture returned by the default fetch route (first-screen style). */
+  boardBody?: Record<string, unknown>;
+  /** HTTP status for the default `/api/board` route (first-screen style). */
+  boardHttp?: number;
+  /** Route specs; returning `undefined` falls back to the healthy defaults (first-screen style). */
+  fetchHandler?: (url: string, init?: RequestInit) => Endpoint | undefined;
 }
 
 /**
  * Boot the full board page script against stub elements and a stub fetch.
- * Intervals are captured (never fired) in `timers`; timeouts are captured
- * and never fired, matching the earlier per-test stubs. Calls are recorded
- * in `calls` before routing to `fetchImpl` or the `/api/board` fixture.
+ * Intervals are captured (never fired) in `timers`/`intervals`; timeouts
+ * are captured and never fired. Calls are recorded in `calls` before
+ * routing.
  */
-export function bootBoardPage(options: BoardPageBootOptions = {}) {
+export function bootBoardPage(options: BootBoardPageOptions = {}) {
+  const headStyle =
+    options.wide !== undefined ||
+    options.hash !== undefined ||
+    options.forge !== undefined ||
+    options.boardBody !== undefined ||
+    options.boardHttp !== undefined ||
+    options.fetchHandler !== undefined;
+  const ids =
+    options.ids ??
+    (headStyle || (options.body === undefined && options.fetchImpl === undefined && options.synthetic === undefined)
+      ? BOARD_PAGE_IDS
+      : BOARD_PAGE_CORE_IDS);
   const byId = new Map<string, BoardPageEl>();
-  for (const id of options.ids ?? BOARD_PAGE_CORE_IDS) {
+  for (const id of ids) {
     const el = new BoardPageEl("div");
     el.id = id;
     el.hidden = HIDDEN_IDS.has(id);
     if (id === "forge-switch") el.value = "gitea";
-    if (options.roleValue !== undefined && id.endsWith("-role")) el.value = options.roleValue;
+    if (id.endsWith("-role")) el.value = options.roleValue ?? "worker";
     byId.set(id, el);
   }
   const synthetic = options.synthetic ? options.synthetic((tag) => new BoardPageEl(tag)) : {};
@@ -437,7 +521,9 @@ export function bootBoardPage(options: BoardPageBootOptions = {}) {
   for (const root of byId.values()) root.ownerDocument = documentStub;
   for (const pinned of Object.values(synthetic)) pinned.ownerDocument = documentStub;
   const windowListeners: Record<string, BoardPageListener[]> = {};
-  let wide = options.wide ?? true;
+  // First-screen-style calls start narrow unless `wide` is set; main-style
+  // calls (no first-screen-only option) start wide. `resize` flips this.
+  let wide = headStyle ? options.wide === true : true;
   let reloads = 0;
   let keyCounter = 0;
   const windowStub = {
@@ -450,28 +536,68 @@ export function bootBoardPage(options: BoardPageBootOptions = {}) {
     crypto: { randomUUID: () => `00000000-0000-4000-8000-${String(++keyCounter).padStart(12, "0")}` },
     confirm: () => true,
     location: {
+      hash: options.hash ?? "",
       reload: () => {
         reloads += 1;
       },
     },
   };
-  const calls: Array<{ url: string; init?: RequestInit }> = [];
-  const routeFetch =
-    options.fetchImpl ??
-    (async (url: string) => {
-      if (url === "/api/board" && options.body !== undefined) {
-        return { ok: true, status: 200, json: async () => options.body };
-      }
-      throw new Error(`unexpected fetch ${url}`);
-    });
+  const calls: FetchCall[] = [];
+  const catalog = options.catalog ?? "catalog123";
+  const boardBody: Record<string, unknown> = options.boardBody ??
+    options.body ?? {
+      forge: options.forge ?? "gitea",
+      catalog,
+      in_progress: [],
+      sitting: [],
+      needs_kick: [],
+      grant: "",
+    };
+  const defaultRoute = (url: string): Endpoint | undefined => {
+    if (url === "/api/board") return { http: options.boardHttp ?? 200, body: boardBody };
+    if (url.startsWith("/api/board/device-login/status")) {
+      return {
+        http: 200,
+        body: {
+          available: true,
+          state: "idle",
+          hasXaiRunner: true,
+          hasCodexRunner: true,
+          authPresent: false,
+          codexAuthPresent: false,
+          leased: false,
+        },
+      };
+    }
+    if (url === "/api/board/sol-signin/status") {
+      return {
+        http: 200,
+        body: {
+          ok: true,
+          target: "control",
+          available: true,
+          enabled: true,
+          grant: { state: "saved", saved: true, pending: false, bearerPublished: true },
+          attempt: { state: "idle" },
+          canStart: true,
+        },
+      };
+    }
+    return undefined;
+  };
   const fetchImpl = async (url: string, init?: RequestInit) => {
     calls.push({ url: String(url), init });
-    return routeFetch(String(url), init);
+    if (options.fetchImpl) return options.fetchImpl(String(url), init);
+    const spec =
+      (options.fetchHandler ? options.fetchHandler(String(url), init) : undefined) ?? defaultRoute(String(url));
+    if (!spec) throw new Error(`unexpected fetch ${url}`);
+    if (spec.throw) throw new Error("network");
+    return jsonResponse(spec.http, spec.body);
   };
-  const timers: Array<{ id: number; ms: number; fn: () => void }> = [];
+  const intervals: Array<{ id: number; ms: number; fn: () => void }> = [];
   const timeouts: Array<{ id: number; ms: number; fn: () => void }> = [];
   let nextTimer = 1;
-  const html = renderBoardPage(options.catalog ?? "catalog123");
+  const html = renderBoardPage(catalog);
   const run = new Function(
     "document",
     "window",
@@ -488,15 +614,16 @@ export function bootBoardPage(options: BoardPageBootOptions = {}) {
     fetchImpl,
     (fn: () => void, ms: number) => {
       const id = nextTimer++;
-      timers.push({ id, ms, fn });
+      intervals.push({ id, ms, fn });
       return id;
     },
     (id: number) => {
-      const index = timers.findIndex((timer) => timer.id === id);
-      if (index >= 0) timers.splice(index, 1);
+      const index = intervals.findIndex((timer) => timer.id === id);
+      if (index >= 0) intervals.splice(index, 1);
     },
     (fn: () => void, ms: number) => {
       const id = nextTimer++;
+      // Record only; page timers must not fire unless a suite fires them.
       timeouts.push({ id, ms, fn });
       return id;
     },
@@ -511,15 +638,19 @@ export function bootBoardPage(options: BoardPageBootOptions = {}) {
     return found;
   };
   const walk = (root: BoardPageEl): BoardPageEl[] => root.children.flatMap((child) => [child, ...walk(child)]);
+  const sheet = () => el("sheet");
   return {
     el,
+    byId,
     documentStub,
     calls,
-    timers,
+    intervals,
+    timers: intervals,
     timeouts,
     synthetic,
     html,
     walk,
+    sheet,
     get reloads() {
       return reloads;
     },
@@ -564,10 +695,25 @@ export function bootBoardPage(options: BoardPageBootOptions = {}) {
     buttons(root: BoardPageEl): BoardPageEl[] {
       return [root, ...walk(root)].filter((node) => node.tag === "button");
     },
+    setHash(hash: string) {
+      windowStub.location.hash = hash;
+      for (const fn of [...(windowListeners.hashchange ?? [])]) fn({ stopPropagation: () => {} });
+    },
     chooseForge(next: string) {
       const forgeSwitch = el("forge-switch");
       forgeSwitch.value = next;
       forgeSwitch.emit("change", { target: forgeSwitch });
+    },
+    primary() {
+      const button = sheet().querySelector("button.primary");
+      if (!button) throw new Error("confirm sheet has no primary button");
+      return button;
+    },
+    message() {
+      const subs = sheet().children.filter((child) => child.className === "sub");
+      const msg = subs[subs.length - 1];
+      if (!msg) throw new Error("confirm sheet has no message");
+      return msg;
     },
   };
 }
