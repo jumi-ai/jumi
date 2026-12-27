@@ -307,7 +307,7 @@ const PROVIDERS: readonly ProviderCase[] = [
     authField: "authPresent",
     otherAuthField: "codexAuthPresent",
     unavailable: "Grok sign-in is unavailable on this ordinal (no OpenCode xAI runner in its chain).",
-    authNote: "That ordinal already holds an xAI oauth entry (presence is not a healthy grant).",
+    authNote: "That ordinal already has an xAI sign-in.",
     effect: "This will: run a Grok device login on that pod and write that pod's Grok auth file.",
   },
   {
@@ -319,7 +319,7 @@ const PROVIDERS: readonly ProviderCase[] = [
     authField: "codexAuthPresent",
     otherAuthField: "authPresent",
     unavailable: "Codex sign-in is unavailable on control (the control role owns the Codex login).",
-    authNote: "Control already holds a Codex ChatGPT credential (presence is not a healthy grant).",
+    authNote: "Control already has a Codex sign-in.",
     effect: "This will: run a Codex device login on control and write control's retained Codex auth file.",
     fixedOrdinal: "control",
     fixedRole: "control",
@@ -837,13 +837,13 @@ describe("board device login page client", () => {
       page.setStatus(provider.id, { ...baseStatus() }, 502);
       page.press(page.el(`${provider.id}-check`));
       await page.settle();
-      expect(note.textContent).toBe("Ordinal unavailable (502). The router reaches it once the chart change lands.");
+      expect(note.textContent).toBe("Ordinal unavailable (502).");
       expect(result.hidden).toBe(true);
 
       page.setStatusThrow(provider.id);
       page.press(page.el(`${provider.id}-check`));
       await page.settle();
-      expect(note.textContent).toBe("Ordinal unavailable. The router reaches it once the chart change lands.");
+      expect(note.textContent).toBe("Ordinal unavailable.");
 
       page.setStatus(provider.id, { ...baseStatus(), state: "idle" });
       if (provider.fixedOrdinal) {

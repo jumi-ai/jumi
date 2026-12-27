@@ -8,6 +8,7 @@ import {
   handleDeviceLoginStatus,
 } from "./board_device_login.ts";
 import { FOLLOWUP_REQUEUE_KICK_EFFECT, failedFollowUpKickItems } from "./board_failed_followup.ts";
+import { BOARD_FIRST_SCREEN_SCRIPT } from "./board_first_screen_page.ts";
 import {
   applyMaintainerWaitDecoration,
   loadMaintainerWaitIndex,
@@ -1408,8 +1409,12 @@ function withForgeGroups(groups: BoardGroups, forge: string): BoardGroups {
  * - Waiting / ignored is collapsed by reason. A dismissal-only action says
  *   Remove from board, lives in secondary controls, and keeps the same
  *   effect and confirmation.
- * - Runner sign-in is reachable from the header without scrolling through
- *   jobs; its effects and access rules are unchanged.
+ * - Runner sign-in is collapsed below the job lists and reachable from
+ *   the header in one control. A refused xAI grant, a dead Codex login,
+ *   or a Sol reauthorization/status problem appears above the lists with
+ *   a control that opens the matching sign-in card.
+ * - The needs-attention heading carries the attention-row count for the
+ *   selected forge (dismissal rows excluded), or says none need attention.
  * - Rows lead with repository, number, and short status. Raw reason,
  *   commit, timestamps, and consequence text stay in the desktop inspector
  *   or the phone detail sheet. Forge filtering, keyboard access, selection,
@@ -1421,7 +1426,8 @@ function withForgeGroups(groups: BoardGroups, forge: string): BoardGroups {
  *   confirm in the inspector. Actionable confirms keep one primary control;
  *   dismissal-only confirms use secondary controls.
  * - Tablet widths and up are list plus detail, not a centered phone column.
- * - The grant notice is a single line.
+ * - The catalog version rides in page metadata for the mismatch check;
+ *   it is not shown as page text.
  * - The embedded catalog version must match the API `catalog`; on mismatch
  *   the page hides kick buttons until refreshed, so an old page cannot
  *   outlive a new kick catalog.
@@ -1442,8 +1448,8 @@ header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding:
 header h1 { font-size: 17px; margin: 0 8px 0 0; }
 header nav { display: flex; flex-wrap: wrap; gap: 8px; font-size: 13px; }
 header nav a { padding: 4px 8px; }
-.grant { flex-basis: 100%; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0.85; }
-.catalog-note { font-size: 12px; opacity: 0.7; }
+#signin-alerts .signin-alert { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; font-size: 13px; font-weight: 650; background: #f8d7da; color: #58151c; border-bottom: 1px solid #8884; }
+#signin-alerts .signin-alert button { margin-left: auto; }
 #catalog-mismatch { padding: 8px 12px; font-size: 13px; background: #fff3cd; color: #442d00; }
 #load-error { padding: 8px 12px; font-size: 13px; }
 #stale { padding: 8px 12px; font-size: 13px; background: #f8d7da; color: #58151c; }
@@ -1473,8 +1479,8 @@ button:disabled { opacity: 0.45; }
 #inspector h2 { font-size: 15px; margin: 0 0 4px; overflow-wrap: anywhere; }
 .consequence { font-size: 13px; border-left: 3px solid #0b5fff; padding-left: 8px; }
 .forge-link { font-size: 13px; }
-#signin-panel { border-bottom: 1px solid #8884; padding: 8px 12px; }
-#signin-panel h2 { font-size: 14px; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.75; margin: 8px 0; }
+#signin-panel { border-top: 1px solid #8884; padding: 8px 12px; }
+#signin-panel summary { font-size: 14px; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.75; margin: 8px 0; cursor: pointer; font-weight: 650; }
 #grok { border-top: 1px solid #8884; }
 #grok .grok-controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 #grok input, #grok select { font: inherit; padding: 6px 8px; border-radius: 6px; border: 1px solid #8888; background: transparent; max-width: 100%; }
@@ -1507,7 +1513,7 @@ button:disabled { opacity: 0.45; }
 <a href="#needs-attention">Needs attention</a>
 <a href="#running">Running &amp; queued</a>
 <a href="#waiting">Waiting / ignored</a>
-<a href="#signin-panel">Runner sign-in</a>
+<a href="#signin-panel" id="signin-link">Runner sign-in</a>
 </nav>
 <label>Forge <select id="forge-switch" aria-label="Forge">
 <option value="gitea">gitea</option>
@@ -1516,19 +1522,38 @@ button:disabled { opacity: 0.45; }
 <button id="refresh" class="secondary" type="button">Refresh</button>
 <button id="repair-recovery" class="secondary" type="button">Clear closed</button>
 <span id="repair-note" class="sub" aria-live="polite"></span>
-<span id="catalog" class="catalog-note" title="Kick catalog baked into this page">catalog ${catalog.slice(0, 8)}</span>
-<div id="grant" class="grant" hidden></div>
 </header>
 <div id="catalog-mismatch" hidden>Board updated — refresh to get the latest kick list.</div>
 <div id="stale" hidden>Data is stale — actions are disabled until a fresh response loads. Use Refresh to load again.</div>
 <div id="load-error" hidden></div>
 <div id="peer-note" hidden></div>
-<section id="signin-panel" aria-label="Runner sign-in">
-<h2>Runner sign-in</h2>
-<div class="sub">Runner sign-in lives here so it stays reachable without scrolling through jobs. Effects and access rules are unchanged.</div>
+<div id="signin-alerts" aria-live="polite" hidden></div>
+<main id="layout">
+<div id="lists">
+<section class="list" aria-label="Needs attention" id="needs-attention">
+<h2>Needs attention</h2>
+<div id="attention-summary" class="group-count" aria-live="polite">Loading board…</div>
+<div id="needs-groups"></div>
+</section>
+<section class="list" aria-label="Running and queued" id="running">
+<h2>Running &amp; queued</h2>
+<div id="run-counts" class="group-count"></div>
+<div id="run-lists"></div>
+</section>
+<section class="list" aria-label="Waiting or ignored" id="waiting">
+<h2>Waiting / ignored</h2>
+<div id="waiting-groups"></div>
+</section>
+<ul id="inprogress" class="rows" hidden></ul>
+<ul id="sitting" class="rows" hidden></ul>
+</div>
+<aside id="inspector" aria-live="polite" aria-label="Detail"></aside>
+</main>
+<details id="signin-panel" aria-label="Runner sign-in">
+<summary>Runner sign-in</summary>
 <section class="list" aria-label="Grok sign-in" id="grok">
 <h2>Grok sign-in</h2>
-<div class="sub">Start a Grok device login on one homelab engine or worker ordinal. No exec into the pod.</div>
+<div class="sub">Enter the ordinal, start sign-in, then enter the code on the provider page.</div>
 <div class="grok-controls">
 <label>Role <select id="grok-role" aria-label="Ordinal role">
 <option value="worker">worker</option>
@@ -1549,7 +1574,7 @@ button:disabled { opacity: 0.45; }
 </section>
 <section class="list" aria-label="Codex sign-in" id="codex">
 <h2>Codex sign-in</h2>
-<div class="sub">Start a Codex device login on the always-on control role. No exec into the pod. Long-running per-ordinal logins keep working until they move.</div>
+<div class="sub">Start sign-in on control, then enter the code on the provider page.</div>
 <div class="codex-controls">
 <label>Role <input id="codex-role" value="control" disabled aria-label="Control role"></label>
 <label>Target <input id="codex-ordinal" value="control" disabled aria-label="Control host"></label>
@@ -1566,27 +1591,7 @@ button:disabled { opacity: 0.45; }
 </div>
 </section>
 ${SOL_SIGNIN_CARD_HTML}
-</section>
-<main id="layout">
-<div id="lists">
-<section class="list" aria-label="Needs attention" id="needs-attention">
-<h2>Needs attention</h2>
-<div id="needs-groups"></div>
-</section>
-<section class="list" aria-label="Running and queued" id="running">
-<h2>Running &amp; queued</h2>
-<div id="run-counts" class="group-count"></div>
-<div id="run-lists"></div>
-</section>
-<section class="list" aria-label="Waiting or ignored" id="waiting">
-<h2>Waiting / ignored</h2>
-<div id="waiting-groups"></div>
-</section>
-<ul id="inprogress" class="rows" hidden></ul>
-<ul id="sitting" class="rows" hidden></ul>
-</div>
-<aside id="inspector" aria-live="polite" aria-label="Detail"></aside>
-</main>
+</details>
 <div id="sheet-wrap" hidden>
 <div id="sheet-backdrop"></div>
 <div id="sheet" role="dialog" aria-modal="true" aria-label="Confirm action"></div>
@@ -1751,14 +1756,9 @@ async function load() {
   state.catalogOk = data.catalog === PAGE_CATALOG;
   $("catalog-mismatch").hidden = state.catalogOk;
   if (!state.catalogOk) closeConfirm();
-  const grant = $("grant");
-  if (typeof data.grant === "string" && data.grant.trim() !== "") {
-    grant.hidden = false;
-    grant.textContent = data.grant.split("\\n")[0];
-    grant.title = grant.textContent;
-  } else {
-    grant.hidden = true;
-    grant.textContent = "";
+  if (typeof setBoardSigninAlert === "function") {
+    const grantText = typeof data.grant === "string" ? data.grant.trim() : "";
+    setBoardSigninAlert("grant", grantText !== "" ? grantText.split("\\n")[0] : null);
   }
   if (state.selected) {
     const all = [...groupsOf(data).inProgress, ...groupsOf(data).needsKick, ...groupsOf(data).sitting];
@@ -1989,7 +1989,7 @@ function render() {
   if (inList) inList.textContent = "";
   if (sitList) sitList.textContent = "";
   const focusedKey = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.key : null;
-  renderNeeds(groups, data, state.forge);
+  state.attentionCount = renderNeeds(groups, data, state.forge);
   renderRunning(groups, data, state.forge);
   renderWaiting(groups, data, state.forge);
   renderInspector();
@@ -2205,6 +2205,13 @@ function mountDeviceLogin(cfg) {
       box.result.hidden = true;
       return;
     }
+    const deadReason = typeof status.loginDeadReason === "string" ? status.loginDeadReason.trim() : "";
+    const deadLabel = cfg.id === "codex" ? "Codex" : "Grok";
+    const deadText =
+      status.loginDead === true
+        ? deadLabel + " login dead" + (deadReason ? " (" + deadReason + ")" : "") + " — run sign-in again."
+        : "";
+    if (typeof setBoardSigninAlert === "function") setBoardSigninAlert(cfg.id, deadText !== "" ? deadText : null);
     const hasRunner = status[cfg.runnerField] === true;
     if (box.start) box.start.style.display = hasRunner ? "" : "none";
     if (!hasRunner) {
@@ -2212,7 +2219,9 @@ function mountDeviceLogin(cfg) {
       box.result.hidden = true;
       return;
     }
-    if (status.leased === true) {
+    if (deadText !== "") {
+      note(deadText);
+    } else if (status.leased === true) {
       note("That ordinal holds a leased job; sign-in is refused until the job finishes.");
     } else if (status[cfg.authField] === true) {
       note(cfg.authPresentNote);
@@ -2270,7 +2279,7 @@ function mountDeviceLogin(cfg) {
         return null;
       }
       if (!res.ok) {
-        if (showErrors) note("Ordinal unavailable (" + res.status + "). The router reaches it once the chart change lands.");
+        if (showErrors) note("Ordinal unavailable (" + res.status + ").");
         renderStatus({ available: false });
         return null;
       }
@@ -2279,7 +2288,7 @@ function mountDeviceLogin(cfg) {
       if (status && DEVICE_LOGIN_STOP.includes(status.state)) stopPoll();
       return status;
     } catch (err) {
-      if (showErrors) note("Ordinal unavailable. The router reaches it once the chart change lands.");
+      if (showErrors) note("Ordinal unavailable.");
       renderStatus({ available: false });
       return null;
     }
@@ -2426,13 +2435,15 @@ function mountDeviceLogin(cfg) {
   const previousRender = render;
   render = function () { previousRender(); updateVisibility(); };
   updateVisibility();
+  if (cfg.checkOnLoad) fetchStatus(false);
 }
+${BOARD_FIRST_SCREEN_SCRIPT}
 mountDeviceLogin({
   id: "grok",
   runnerField: "hasXaiRunner",
   authField: "authPresent",
   unavailableNote: "Grok sign-in is unavailable on this ordinal (no OpenCode xAI runner in its chain).",
-  authPresentNote: "That ordinal already holds an xAI oauth entry (presence is not a healthy grant).",
+  authPresentNote: "That ordinal already has an xAI sign-in.",
   confirmPrompt: "Start Grok sign-in on ",
   confirmEffect: "This will: run a Grok device login on that pod and write that pod's Grok auth file.",
 });
@@ -2444,7 +2455,8 @@ mountDeviceLogin({
   runnerField: "hasCodexRunner",
   authField: "codexAuthPresent",
   unavailableNote: "Codex sign-in is unavailable on control (the control role owns the Codex login).",
-  authPresentNote: "Control already holds a Codex ChatGPT credential (presence is not a healthy grant).",
+  checkOnLoad: true,
+  authPresentNote: "Control already has a Codex sign-in.",
   confirmPrompt: "Start Codex sign-in on ",
   confirmEffect: "This will: run a Codex device login on control and write control's retained Codex auth file.",
 });

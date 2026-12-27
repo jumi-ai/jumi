@@ -461,8 +461,8 @@ describe("board Sol sign-in proxy", () => {
     expect(html).toContain('target="_blank"');
     expect(html).toContain('rel="noopener"');
     expect(html).toContain("connection error");
-    expect(html).toContain("manual import");
-    expect(html).toContain("host ID");
+    expect(html).toContain("authorize ChatGPT in your browser");
+    expect(html).not.toContain("Jumi adaptation");
     expect(html).toContain("replace control's Sol grant");
     expect(html).toContain("authorize eligible jobs to use the operator's ChatGPT plan");
     expect(html).toContain("Codex sign-in cannot authorize Sol");

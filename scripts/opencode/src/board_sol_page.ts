@@ -17,7 +17,7 @@ export const SOL_SIGNIN_CARD_HTML = `
 </style>
 <section class="list" aria-label="Sol sign-in" id="sol">
 <h2>Sol sign-in</h2>
-<div class="sub">Authorize ChatGPT in a browser for the Sol route on control. This paste flow is a Jumi adaptation, not OpenAI's documented VM flow: the loopback callback page may show a connection error, so copy the final callback URL from the address bar. If the full URL isn't available, cancel and use manual import separately, preserving control's host ID.</div>
+<div class="sub">Open the authorization page, authorize ChatGPT in your browser, then paste the callback URL here. If the browser shows a connection error, copy the URL from the address bar and paste that.</div>
 <div class="sub">Continue with ChatGPT replaces control's Sol grant and authorizes eligible jobs to use the operator's ChatGPT plan. Codex sign-in cannot authorize Sol.</div>
 <div class="sol-controls">
 <button id="sol-start" class="primary" type="button">Continue with ChatGPT</button>
@@ -60,6 +60,9 @@ function mountSolSignIn() {
   if (!box.start) return;
   function note(text) {
     if (box.note) box.note.textContent = text;
+  }
+  function reportAlert(text) {
+    if (typeof setBoardSigninAlert === "function") setBoardSigninAlert("sol", text || null);
   }
   function stopPoll() {
     if (client.pollTimer) {
@@ -106,6 +109,7 @@ function mountSolSignIn() {
   }
   function renderUnavailable(message) {
     stopPoll();
+    reportAlert(message);
     note(message);
     if (box.start) { box.start.style.display = "none"; box.start.disabled = true; }
     if (box.cancel) box.cancel.style.display = "none";
@@ -120,6 +124,12 @@ function mountSolSignIn() {
     if (s.available === false) {
       renderUnavailable("Control unavailable.");
       return;
+    }
+    if (grant.state === "reauthorization_required") {
+      const why = grant.reason === "manual_reimport_required" ? "manual import required" : grant.reason || "reauthorization required";
+      reportAlert("Sol grant: reauthorization required (" + why + ") — open Sol sign-in to authorize again.");
+    } else {
+      reportAlert(null);
     }
     if (s.enabled === false) {
       note("Sol sign-in is disabled on control (CONTROL_SOL_SECRET_NAME is unset).");
