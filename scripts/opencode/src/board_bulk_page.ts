@@ -3,7 +3,7 @@
  *
  * Injected after the main board script in the same page scope. It shares the
  * page's global lexical bindings (`state`, `render`, `keyOf`, `forgeOf`,
- * `groupsOf`, `attentionKind`) and adds scoped bulk selection for the
+ * `groupsOf`, `forgeInfo`, `attentionKind`) and adds scoped bulk selection for the
  * visible review-execution-failure group only.
  *
  * Rules enforced here (server re-validates everything):
@@ -133,12 +133,9 @@ export const BOARD_BULK_SCRIPT = `
 
   function peerUnavailable() {
     try {
-      var data = state.data;
-      var forge = currentForge();
-      if (!data || forge === (data.forge || "gitea")) return false;
-      var peers = data.peers || {};
-      var peer = peers[forge];
-      return !peer || peer.available !== true;
+      var groups = dataGroups();
+      if (!groups) return false;
+      return forgeInfo(groups, state.data, currentForge()).available !== true;
     } catch (e) { return true; }
   }
 

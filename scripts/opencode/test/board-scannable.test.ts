@@ -90,8 +90,23 @@ class BoardPageEl {
     for (const fn of [...(this.listeners[type] ?? [])]) fn(event);
   }
 
-  querySelector(_sel: string): BoardPageEl | null {
-    return null;
+  querySelector(sel: string): BoardPageEl | null {
+    const match = /^\[data-([\w-]+)="([^"]*)"\]$/.exec(sel);
+    if (!match) return null;
+    const key = match[1]
+      .split("-")
+      .map((part, i) => (i === 0 ? part : part.charAt(0).toUpperCase() + part.slice(1)))
+      .join("");
+    const wanted = match[2];
+    const find = (el: BoardPageEl): BoardPageEl | null => {
+      for (const child of el.children) {
+        if (child.dataset[key] === wanted) return child;
+        const hit = find(child);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    return find(this);
   }
 
   querySelectorAll(_sel: string): BoardPageEl[] {
@@ -147,9 +162,11 @@ function bootBoardPage(body: Record<string, unknown>) {
     if (id === "forge-switch") el.value = "gitea";
     byId.set(id, el);
   }
+  const bulkDet = new BoardPageEl("details");
+  bulkDet.dataset.group = "needs-exec-failure";
   const documentStub = {
     getElementById: (id: string) => byId.get(id) ?? null,
-    querySelector: (_sel: string) => null,
+    querySelector: (sel: string) => (sel === '[data-group="needs-exec-failure"]' ? bulkDet : null),
     querySelectorAll: (_sel: string) => [],
     activeElement: null,
     readyState: "complete",
@@ -196,6 +213,7 @@ function bootBoardPage(body: Record<string, unknown>) {
   };
   return {
     el,
+    bulkText: () => bulkDet.textContent,
     text: (id: string) => el(id).textContent,
     async settle() {
       for (let i = 0; i < 30; i++) await Promise.resolve();
@@ -555,6 +573,40 @@ describe("scannable board grouping (#774)", () => {
     expect(page.text("run-lists")).toContain("None — nothing running or queued on this forge.");
     expect(page.text("waiting-groups")).toContain("None — nothing waiting on this forge.");
     expect(page.el("peer-note").hidden).toBe(true);
+  });
+
+  test("bulk controls agree with the sections on peer availability", async () => {
+    const body = {
+      forge: "gitea",
+      catalog: "catalog123",
+      in_progress: [],
+      needs_kick: [{ ...boardPageRow("gitea", 2, "review failed"), bulkEligible: true }],
+      sitting: [],
+      peers: {
+        github: {
+          // Truthy but not `true`: groupsOf (!p.available) reads this peer as
+          // available, so the bulk controls must not read it as unavailable.
+          available: 1,
+          forge: "github",
+          in_progress: [],
+          needs_kick: [{ ...boardPageRow("github", 12, "review failed"), bulkEligible: true }],
+          sitting: [],
+        },
+      },
+    };
+    const page = bootBoardPage(body);
+    await page.settle();
+    expect(page.bulkText()).toContain("Select all eligible (1 of 1 visible)");
+    expect(page.bulkText()).toContain("Scoped to gitea");
+    expect(page.bulkText()).not.toContain("Bulk requeue is unavailable");
+    page.chooseForge("github");
+    expect(page.text("needs-groups")).toContain("Review execution failed (1)");
+    expect(page.bulkText()).toContain("Select all eligible (1 of 1 visible)");
+    expect(page.bulkText()).toContain("Scoped to github");
+    expect(page.bulkText()).not.toContain("Bulk requeue is unavailable");
+    page.chooseForge("gitea");
+    expect(page.bulkText()).toContain("Scoped to gitea");
+    expect(page.bulkText()).not.toContain("Bulk requeue is unavailable");
   });
 
   test("REST stays compatible: aliases match and additive fields survive", async () => {
