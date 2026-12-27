@@ -208,9 +208,16 @@ describe("board first screen", () => {
     expect(page.el("attention-summary").textContent).toBe(
       "Attention count unavailable: the github peer is unreachable."
     );
+    // The board's forge-switch render hides every local sign-in section.
+    expect(page.el("grok").style.display).toBe("none");
+    expect(page.el("codex").style.display).toBe("none");
+    expect(page.el("sol").style.display).toBe("none");
     page.chooseForge("gitea");
     await page.settle();
     expect(page.el("attention-summary").textContent).toBe("1 item needs attention on this forge.");
+    expect(page.el("grok").style.display).toBe("");
+    expect(page.el("codex").style.display).toBe("");
+    expect(page.el("sol").style.display).toBe("");
   });
 
   test("selected peer forge with no peer entry shows the attention count as unavailable, not zero", async () => {

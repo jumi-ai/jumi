@@ -10,10 +10,11 @@
  *   the board grant notice. Each alert carries a control that opens the
  *   collapsed runner sign-in panel at the matching local card.
  *
- * Alerts and the sign-in panel stay hidden on the GitHub forge view: the
- * peer offers no local sign-in. This module never fetches sign-in status
- * itself and never invents an ordinal; the Codex mount performs the one
- * read-only status check on page load through its existing status path.
+ * Alerts, the sign-in panel, and the grok/codex/sol sections stay hidden
+ * on the GitHub forge view: the peer offers no local sign-in. This module
+ * never fetches sign-in status itself and never invents an ordinal; the
+ * Codex mount performs the one read-only status check on page load through
+ * its existing status path.
  */
 
 export const BOARD_FIRST_SCREEN_SCRIPT = `
@@ -55,6 +56,10 @@ function renderBoardSigninAlerts() {
   if (isGithub && panel) panel.open = false;
   const link = $("signin-link");
   if (link && link.style) link.style.display = isGithub ? "none" : "";
+  for (const sectionId of ["grok", "codex", "sol"]) {
+    const section = $(sectionId);
+    if (section && section.style) section.style.display = isGithub ? "none" : "";
+  }
   if (!box) return;
   const defs = [
     { key: "grant", section: "grok", show: "Show Grok sign-in" },
@@ -99,9 +104,8 @@ function updateBoardAttentionSummary() {
   const data = state.data;
   const localForge = (data && data.forge) || "gitea";
   if (data && state.forge && state.forge !== localForge) {
-    const peer = data.peers && data.peers[state.forge];
-    let unavailable = Boolean(peer && peer.available === false);
-    if (!unavailable && typeof forgeInfo === "function" && typeof groupsOf === "function") {
+    let unavailable = false;
+    if (typeof forgeInfo === "function" && typeof groupsOf === "function") {
       try { unavailable = forgeInfo(groupsOf(data), data, state.forge).available === false; } catch (e) {}
     }
     if (unavailable) {

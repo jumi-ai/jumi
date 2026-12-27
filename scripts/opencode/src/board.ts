@@ -1955,7 +1955,6 @@ function mountDeviceLogin(cfg) {
   const client = { status: null, pollTimer: 0, starting: false, alertText: "" };
   function els() {
     return {
-      section: $(cfg.id),
       role: $(cfg.id + "-role"),
       ordinal: $(cfg.id + "-ordinal"),
       check: $(cfg.id + "-check"),
@@ -2195,11 +2194,6 @@ function mountDeviceLogin(cfg) {
     sheet.appendChild(msg);
     wrap.hidden = false;
   }
-  function updateVisibility() {
-    const box = els();
-    if (!box.section) return;
-    box.section.style.display = boardSigninIsGithubForge() ? "none" : "";
-  }
   const box = els();
   if (!box.start) return;
   if (box.role) box.role.addEventListener("change", () => { fetchStatus(false); });
@@ -2236,11 +2230,6 @@ function mountDeviceLogin(cfg) {
     }
     openConfirm(picked.role, picked.ordinal);
   });
-  const switchEl = $("forge-switch");
-  if (switchEl) switchEl.addEventListener("change", updateVisibility);
-  const previousRender = render;
-  render = function () { previousRender(); updateVisibility(); };
-  updateVisibility();
   if (cfg.checkOnLoad) fetchStatus(false);
 }
 ${BOARD_FIRST_SCREEN_SCRIPT}

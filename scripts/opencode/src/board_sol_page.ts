@@ -41,7 +41,6 @@ function mountSolSignIn() {
   const client = { status: null, pollTimer: 0, starting: false, submitting: false, savedRechecked: false };
   function els() {
     return {
-      section: $("sol"),
       start: $("sol-start"),
       cancel: $("sol-cancel"),
       note: $("sol-note"),
@@ -359,14 +358,6 @@ function mountSolSignIn() {
   box.start.addEventListener("click", openConfirm);
   if (box.submit) box.submit.addEventListener("click", submitCallback);
   if (box.cancel) box.cancel.addEventListener("click", cancel);
-  const switchEl = $("forge-switch");
-  function updateVisibility() {
-    if (box.section) box.section.style.display = boardSigninIsGithubForge() ? "none" : "";
-  }
-  if (switchEl) switchEl.addEventListener("change", updateVisibility);
-  const previousRender = render;
-  render = function () { previousRender(); updateVisibility(); };
-  updateVisibility();
   fetchStatus(false);
 }
 mountSolSignIn();
