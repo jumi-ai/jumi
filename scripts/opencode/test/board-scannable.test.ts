@@ -134,6 +134,19 @@ function boardPageRow(forge: string, number: number, reason: string): Record<str
   return row;
 }
 
+function knownQuietRunnerState(): Record<string, unknown> {
+  return {
+    known: true,
+    available: true,
+    status: "known",
+    cooldowns: [],
+    quotaResets: [],
+    githubRateLimitWaits: { count: 0, bounded: true, exhaustive: false },
+    githubAppWarnings: [],
+    githubAppSubscriptions: { status: "clean", warnings: [] },
+  };
+}
+
 function bootBoardPage(body: Record<string, unknown>) {
   const ids = [
     "forge-switch",
@@ -560,7 +573,17 @@ describe("scannable board grouping (#774)", () => {
       in_progress: [boardPageRow("gitea", 1, "review leased")],
       needs_kick: [boardPageRow("gitea", 2, "review failed")],
       sitting: [boardPageRow("gitea", 3, "draft-wip")],
-      peers: { github: { available: true, forge: "github", in_progress: [], needs_kick: [], sitting: [] } },
+      runnerState: knownQuietRunnerState(),
+      peers: {
+        github: {
+          available: true,
+          forge: "github",
+          in_progress: [],
+          needs_kick: [],
+          sitting: [],
+          runnerState: knownQuietRunnerState(),
+        },
+      },
     };
     const page = bootBoardPage(body);
     await page.settle();
