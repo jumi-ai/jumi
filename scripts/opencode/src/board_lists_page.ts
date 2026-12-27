@@ -80,6 +80,10 @@ function noActionText(item) {
   if (kind === "queued") return "Queued — no board action";
   return "Waiting — no board action";
 }
+function showsNoAction(item) {
+  if (isActionable(item)) return false;
+  return attentionKind(item) === "dismissal" || !item.kick;
+}
 function rowItem(item, opts) {
   const li = document.createElement("li");
   li.className = "row" + (state.selected === keyOf(item) ? " selected" : "");
@@ -126,7 +130,7 @@ function rowItem(item, opts) {
     btn.addEventListener("click", (ev) => { ev.stopPropagation(); if (state.stale) return; state.selected = keyOf(item); render(); openConfirm(item); });
     actions.appendChild(btn);
     li.appendChild(actions);
-  } else if (attentionKind(item) === "dismissal" || !item.kick) {
+  } else if (showsNoAction(item)) {
     const line = document.createElement("div");
     line.className = "status-line";
     line.textContent = noActionText(item);
@@ -298,7 +302,7 @@ function appendDetail(container, item, data) {
     link.textContent = "Open in forge";
     container.appendChild(link);
   }
-  if (!isActionable(item)) {
+  if (showsNoAction(item)) {
     const line = document.createElement("div");
     line.className = "status-line";
     line.textContent = noActionText(item);

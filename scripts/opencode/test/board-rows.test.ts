@@ -127,7 +127,7 @@ const IDS = [
   "waiting-groups",
 ];
 
-function bootBoard(data: Record<string, unknown>, opts: { narrow?: boolean } = {}) {
+function bootBoard(data: Record<string, unknown>, opts: { narrow?: boolean; failAfterFirst?: boolean } = {}) {
   const byId = new Map<string, FakeEl>();
   const hidden = new Set(["load-error", "catalog-mismatch", "stale", "peer-note", "grant", "sheet-wrap"]);
   for (const id of IDS) {
@@ -157,8 +157,13 @@ function bootBoard(data: Record<string, unknown>, opts: { narrow?: boolean } = {
     crypto: { randomUUID: () => "00000000-0000-4000-8000-000000000000" },
     confirm: () => true,
   };
+  let boardFetches = 0;
   const fetchImpl = async (url: string) => {
-    if (url === "/api/board") return jsonResponse(200, data);
+    if (url === "/api/board") {
+      boardFetches += 1;
+      if (opts.failAfterFirst && boardFetches > 1) throw new Error("network down");
+      return jsonResponse(200, data);
+    }
     throw new Error(`unexpected fetch ${url}`);
   };
   const run = new Function(
@@ -197,6 +202,9 @@ function bootBoard(data: Record<string, unknown>, opts: { narrow?: boolean } = {
     if (!found) throw new Error(`missing row ${label}`);
     return found;
   };
+  const settle = async () => {
+    for (let i = 0; i < 30; i++) await Promise.resolve();
+  };
   return {
     el,
     allRows,
@@ -210,8 +218,10 @@ function bootBoard(data: Record<string, unknown>, opts: { narrow?: boolean } = {
       forgeSwitch.value = next;
       forgeSwitch.emit("change", { target: forgeSwitch });
     },
-    async settle() {
-      for (let i = 0; i < 30; i++) await Promise.resolve();
+    settle,
+    async refresh() {
+      el("refresh").emit("click");
+      await settle();
     },
   };
 }
@@ -384,6 +394,42 @@ describe("operator board rows and links (#1525)", () => {
     const runningRow = probe.row("kirmanak/demo#50");
     expect(runningRow.textContent).not.toContain("Waiting");
     expect(runningRow.textContent).toContain("Running — no board action");
+  });
+
+  test("detail omits the no-action line on kickable rows when the row is conflict-ignored, stale, or catalog-mismatched", async () => {
+    // A production conflict-ignored sit has a kick whose effect and button the
+    // server answers with 409; the detail must not label it "no board action".
+    const probe = bootBoard(await fixtureData());
+    await probe.settle();
+    const conflictDetail = probe.select("acme/demo#25");
+    expect(findClass(conflictDetail, "status-line")).toHaveLength(0);
+    expect(conflictDetail.textContent).not.toContain("no board action");
+    expect(conflictDetail.textContent).toContain("Report conflict left to author (no job queued)");
+    expect(descendants(conflictDetail).filter((el) => el.tag === "button")).toHaveLength(2);
+
+    // A kickable failed row stays actionable once data is fresh; a stale page
+    // explains the block in confirmBlock and does not call the row inactive.
+    const stale = bootBoard(await fixtureData(), { failAfterFirst: true });
+    await stale.settle();
+    await stale.refresh();
+    const staleDetail = stale.select("kirmanak/demo#7");
+    expect(findClass(staleDetail, "status-line")).toHaveLength(0);
+    expect(staleDetail.textContent).not.toContain("no board action");
+    expect(staleDetail.textContent).toContain("Data is stale");
+    expect(findClass(staleDetail, "detail-message")[0]?.textContent).toBe("Review failed: boom — ready to requeue.");
+
+    // A kick-catalog mismatch also reports the refresh needed instead of a
+    // contradictory no-action line under the failure headline.
+    const mismatch = bootBoard({ ...(await fixtureData()), catalog: "old-catalog" });
+    await mismatch.settle();
+    const mismatchDetail = mismatch.select("kirmanak/demo#7");
+    expect(findClass(mismatchDetail, "status-line")).toHaveLength(0);
+    expect(mismatchDetail.textContent).not.toContain("no board action");
+    expect(mismatchDetail.textContent).toContain("refresh to get the latest kick list");
+
+    // Rows with no usable kick still carry the status line in the detail.
+    const runningDetail = probe.select("kirmanak/demo#50");
+    expect(findClass(runningDetail, "status-line")[0]?.textContent).toBe("Running — no board action");
   });
 
   test("empty attention groups stay closed without a none sentence; waiting groups use plain sentences in person-first order", async () => {
