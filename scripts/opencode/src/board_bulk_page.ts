@@ -126,27 +126,9 @@ export const BOARD_BULK_SCRIPT = `
 
   function shortHead(sha) { return String(sha || "").slice(0, 8); }
 
-  function peerUnavailable() {
-    try {
-      var data = state.data;
-      var forge = currentForge();
-      if (!data || forge === (data.forge || "gitea")) return false;
-      var peers = data.peers || {};
-      var peer = peers[forge];
-      return !peer || peer.available !== true;
-    } catch (e) { return true; }
-  }
-
   function renderBulk(box) {
     ensureScope();
     box.textContent = "";
-    if (peerUnavailable()) {
-      var off = document.createElement("div");
-      off.className = "sub";
-      off.textContent = "Bulk requeue is unavailable on " + currentForge() + " — showing local rows only.";
-      box.appendChild(off);
-      return;
-    }
     var items = visibleExecItems();
     var eligible = items.filter(isBulkEligible);
     var ineligibleCount = items.length - eligible.length;

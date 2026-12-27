@@ -11,6 +11,7 @@ import {
   handleDeviceLoginStatus,
 } from "./board_device_login.ts";
 import { FOLLOWUP_REQUEUE_KICK_EFFECT, failedFollowUpKickItems } from "./board_failed_followup.ts";
+import { BOARD_FORGE_SCRIPT } from "./board_forge_page.ts";
 import { BOARD_LISTS_SCRIPT } from "./board_lists_page.ts";
 import {
   applyMaintainerWaitDecoration,
@@ -1378,8 +1379,9 @@ function withForgeGroups(groups: BoardGroups, forge: string): BoardGroups {
  *   selection, focus, disclosures, and an unchanged confirmation's key and
  *   error survive refresh; a changed target invalidates the confirmation.
  *   A failed refresh marks data stale and blocks actions until a fresh
- *   response; peer
- *   availability is tracked independently.
+ *   response; peer availability is tracked independently. An unavailable
+ *   selected forge reads unknown, not empty, and each cap note counts only
+ *   the selected forge's own rows and overflow.
  * - Confirm names the server-provided side effect (`kick.effect`) before it
  *   commits. Narrow viewports open row detail and confirm in a bottom sheet;
  *   wide viewports confirm in the inspector. Actionable confirms keep one
@@ -1571,27 +1573,7 @@ ${BOARD_ROW_ATTENTION_SCRIPT}
 ${BOARD_CONFIRM_SCRIPT}
 const narrow = () => !window.matchMedia("(min-width: 700px)").matches;
 function keyOf(item) { const forge = item.forge || (state.data && state.data.forge) || "gitea"; return forge + "/" + item.owner + "/" + item.repo + "/" + item.kind + "#" + item.number; }
-function groupsOf(data) {
-  const inProgress = [...(data.in_progress || data.inProgress || [])];
-  const needsKick = [...(data.needs_kick || data.needsKick || [])];
-  const sitting = [...(data.sitting || data.sitting_on_purpose || [])];
-  let needsKickOverflow = data.needs_kick_overflow || data.needsKickOverflow || 0;
-  let inProgressOverflow = data.in_progress_overflow || data.inProgressOverflow || 0;
-  const peers = data.peers && typeof data.peers === "object" ? Object.values(data.peers) : [];
-  let peerAvailable = true;
-  let peerNote = "";
-  for (const p of peers) {
-    if (!p || typeof p !== "object") continue;
-    if (!p.available) { peerAvailable = false; peerNote = "Peer (" + (p.forge || "github") + ") unavailable — showing local rows only."; continue; }
-    inProgress.push(...(p.in_progress || p.inProgress || []));
-    needsKick.push(...(p.needs_kick || p.needsKick || []));
-    sitting.push(...(p.sitting || p.sitting_on_purpose || []));
-    needsKickOverflow += p.needs_kick_overflow || p.needsKickOverflow || 0;
-    inProgressOverflow += p.in_progress_overflow || p.inProgressOverflow || 0;
-    peerNote = "";
-  }
-  return { inProgress, needsKick, sitting, needsKickOverflow, inProgressOverflow, peerAvailable, peerNote };
-}
+${BOARD_FORGE_SCRIPT}
 function forgeOf(item, data) { return item.forge || data.forge || "gitea"; }
 function isDismissal(item) { return Boolean(item.kick) && DISMISSAL_REASONS[item.reason]; }
 function attentionKind(item) {
@@ -1722,6 +1704,22 @@ function renderRunning(groups, data, forge) {
   const lists = $("run-lists");
   counts.textContent = "";
   lists.textContent = "";
+  const info = forgeInfo(groups, data, forge);
+  const peerNote = $("peer-note");
+  if (!info.available) {
+    counts.textContent = "Running unknown · Queued unknown — " + forge + " unavailable";
+    peerNote.hidden = false;
+    peerNote.textContent = "Peer (" + forge + ") unavailable — counts for this forge are unknown.";
+    renderRunnerState(lists, data);
+    const p = document.createElement("div");
+    p.className = "sub";
+    p.textContent = unknownNote(forge);
+    lists.appendChild(p);
+    return;
+  }
+  if (!groups.peerAvailable) { peerNote.hidden = false; peerNote.textContent = groups.peerNote; }
+  else if (groups.peerNote) { peerNote.hidden = false; peerNote.textContent = groups.peerNote; }
+  else { peerNote.hidden = true; peerNote.textContent = ""; }
   const all = groups.inProgress.filter((item) => forgeOf(item, data) === forge);
   const running = all.filter((i) => attentionKind(i) === "running");
   const queued = all.filter((i) => attentionKind(i) !== "running");
@@ -1729,14 +1727,10 @@ function renderRunning(groups, data, forge) {
   const oldest = queuedAges.length > 0 ? Math.max.apply(null, queuedAges) : 0;
   let text = "Running (" + running.length + ") · Queued (" + queued.length + ")";
   if (queued.length > 0) text += oldest > 0 ? " · Oldest queued " + ageText(oldest) : " · Oldest queued unknown";
-  if (groups.inProgressOverflow > 0) text += " · Showing " + all.length + " of " + (all.length + groups.inProgressOverflow) + " — capped, not exhaustive";
+  if (info.inProgressOverflow > 0) text += " · Showing " + all.length + " of " + (all.length + info.inProgressOverflow) + " — capped, not exhaustive";
   const stateSummary = runnerStateSummaryText(data, forge);
   if (stateSummary !== "") text += " · " + stateSummary;
   counts.textContent = text;
-  const peerNote = $("peer-note");
-  if (!groups.peerAvailable) { peerNote.hidden = false; peerNote.textContent = groups.peerNote; }
-  else if (groups.peerNote) { peerNote.hidden = false; peerNote.textContent = groups.peerNote; }
-  else { peerNote.hidden = true; peerNote.textContent = ""; }
   renderRunnerState(lists, data);
   if (all.length === 0) {
     const li = document.createElement("div");
@@ -1793,7 +1787,7 @@ function renderRunning(groups, data, forge) {
     det.appendChild(rUl);
     lists.appendChild(det);
   }
-  if (groups.inProgressOverflow > 0) {
+  if (info.inProgressOverflow > 0) {
     const p = document.createElement("div");
     p.className = "sub";
     p.textContent = "Capped view: oldest queued age covers visible rows only.";

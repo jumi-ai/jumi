@@ -27,6 +27,7 @@ import {
   runSolControlTick,
 } from "../src/sol_control.ts";
 import { createSolSigninHandler } from "../src/sol_signin.ts";
+import { BoardPageEl as FakeEl } from "./harness/board_page.ts";
 
 const KEY = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const PUBLIC_JWK = {
@@ -480,56 +481,6 @@ describe("board Sol sign-in proxy", () => {
     expect(script).not.toContain("signed-in");
   });
 });
-
-type Listener = (ev: { target?: FakeEl; key?: string; stopPropagation: () => void }) => void;
-
-class FakeEl {
-  children: FakeEl[] = [];
-  className = "";
-  id = "";
-  type = "";
-  value = "";
-  href = "";
-  title = "";
-  hidden = false;
-  disabled = false;
-  dataset: Record<string, string> = {};
-  style: { display: string } = { display: "" };
-  private text = "";
-  private listeners: Record<string, Listener[]> = {};
-  constructor(readonly tag: string) {}
-  get textContent(): string {
-    if (this.children.length === 0) return this.text;
-    return this.children.map((child) => child.textContent).join("");
-  }
-  set textContent(value: string) {
-    this.children = [];
-    this.text = value == null ? "" : String(value);
-  }
-  appendChild(node: FakeEl): FakeEl {
-    this.children.push(node);
-    return node;
-  }
-  addEventListener(type: string, fn: Listener): void {
-    const list = this.listeners[type] ?? [];
-    list.push(fn);
-    this.listeners[type] = list;
-  }
-  emit(type: string, ev: Partial<Parameters<Listener>[0]> = {}): void {
-    const event = { stopPropagation: () => {}, ...ev };
-    for (const fn of [...(this.listeners[type] ?? [])]) fn(event);
-  }
-  querySelector(sel: string): FakeEl | null {
-    for (const child of this.children) {
-      const classes = child.className.split(/\s+/);
-      if (sel === "button.primary" && child.tag === "button" && classes.includes("primary")) return child;
-      const found = child.querySelector(sel);
-      if (found) return found;
-    }
-    return null;
-  }
-  focus(): void {}
-}
 
 type FetchCall = { url: string; init?: RequestInit };
 

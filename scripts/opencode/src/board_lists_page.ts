@@ -2,12 +2,13 @@
  * Operator board list, row, and detail page script.
  *
  * Injected into the main board page script; shares its lexical scope
- * (state, $, forgeOf, render, selectedItem, shortStatus, headlineOf,
- * ageText, attentionKind, isActionable, isDismissal, kickLabelOf,
- * confirmBlock, narrow, keyOf). The confirm script's syncSheet rebuilds
- * an open phone sheet through buildSheet below only when its signature
- * changed. Keeps row rendering, the attention
- * and waiting groups, and the desktop/narrow detail construction together so
+ * (`state`, $, `forgeOf`, `forgeInfo`, `unknownNote`, `render`,
+ * `selectedItem`, `shortStatus`, `headlineOf`, `ageText`, `attentionKind`,
+ * `isActionable`, `isDismissal`, `kickLabelOf`, `confirmBlock`, `narrow`,
+ * `keyOf`). The confirm script's syncSheet rebuilds an open phone sheet
+ * through buildSheet below only when its signature changed. Keeps row
+ * rendering, the attention and waiting groups, and the desktop/narrow
+ * detail construction together so
  * both details show the same facts: full message, relative age, and a forge
  * link only when the base URL is usable and the object type is known.
  */
@@ -170,6 +171,14 @@ function rowItem(item, opts) {
 function renderNeeds(groups, data, forge) {
   const box = $("needs-groups");
   box.textContent = "";
+  const info = forgeInfo(groups, data, forge);
+  if (!info.available) {
+    const p = document.createElement("div");
+    p.className = "sub";
+    p.textContent = unknownNote(forge);
+    box.appendChild(p);
+    return 0;
+  }
   const needs = groups.needsKick.filter((item) => forgeOf(item, data) === forge);
   const waitingMaintainer = groups.sitting.filter((item) => forgeOf(item, data) === forge && item.reason === "waiting-maintainer" && item.unverified !== true);
   const needsPerson = [...groups.needsKick, ...groups.sitting].filter((item) => forgeOf(item, data) === forge && attentionKind(item) === "needs-person");
@@ -214,10 +223,10 @@ function renderNeeds(groups, data, forge) {
     }
     box.appendChild(det);
   }
-  if (groups.needsKickOverflow > 0) {
+  if (info.needsKickOverflow > 0) {
     const p = document.createElement("div");
     p.className = "sub";
-    p.textContent = "Showing " + needs.length + " of " + (needs.length + groups.needsKickOverflow) + " — capped, not exhaustive. Refresh shows the latest.";
+    p.textContent = "Showing " + needs.length + " of " + (needs.length + info.needsKickOverflow) + " — capped, not exhaustive. Refresh shows the latest.";
     box.appendChild(p);
   }
   return total;
@@ -234,6 +243,13 @@ function waitingGroupSentence(items) {
 function renderWaiting(groups, data, forge) {
   const box = $("waiting-groups");
   box.textContent = "";
+  if (!forgeInfo(groups, data, forge).available) {
+    const p = document.createElement("div");
+    p.className = "sub";
+    p.textContent = unknownNote(forge);
+    box.appendChild(p);
+    return;
+  }
   const waiting = [...groups.sitting.filter((i) => (i.reason !== "waiting-maintainer" || i.unverified === true) && attentionKind(i) !== "needs-person"), ...groups.needsKick.filter((i) => attentionKind(i) === "dismissal" || attentionKind(i) === "waiting")];
   const filtered = waiting.filter((item) => forgeOf(item, data) === forge);
   const byReason = {};
