@@ -315,7 +315,7 @@ const SIT_MESSAGES: Record<string, string> = {
   "repo-mutex": "Already working on this pull in another job.",
   "no-write-access": "Sender lacks write access for this pull.",
   "not-labeled": "Pull is not labeled for pickup.",
-  "conflict-ignored": "Conflicted, left to author (ignore label).",
+  "conflict-ignored": "conflicted, left to author (ignore label)",
   "waiting-maintainer": "Waiting on a maintainer answer.",
   "shared-ci-wait": "Waiting on another PR's fix to land.",
   "push-unregistered": "Jumi pushed a commit the forge did not register.",

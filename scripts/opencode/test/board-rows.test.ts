@@ -420,7 +420,7 @@ describe("operator board rows and links (#1525)", () => {
       for (const title of titles) expect(title).not.toContain(code);
     }
     const personIndex = titles.findIndex((title) => title.includes("Pull is not labeled for pickup."));
-    const conflictIndex = titles.findIndex((title) => title.includes("Conflicted, left to author (ignore label)."));
+    const conflictIndex = titles.findIndex((title) => title.includes("conflicted, left to author (ignore label)"));
     const finishedIndex = titles.findIndex((title) => title.includes("Finished with nothing to ship."));
     expect(personIndex).toBeGreaterThanOrEqual(0);
     expect(conflictIndex).toBeGreaterThan(personIndex);
