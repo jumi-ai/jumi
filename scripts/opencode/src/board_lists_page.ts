@@ -82,6 +82,7 @@ function noActionText(item) {
 }
 function showsNoAction(item) {
   if (isActionable(item)) return false;
+  if (hasUsableKick(item)) return false;
   const kind = attentionKind(item);
   return kind === "dismissal" || kind === "needs-person" || kind === "waiting" || !item.kick;
 }

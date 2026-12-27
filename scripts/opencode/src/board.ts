@@ -1626,7 +1626,7 @@ function headlineOf(item) { return rowHeadlineText(item); }
 function isActionable(item) {
   if (state.stale) return false;
   if (!state.catalogOk) return false;
-  if (!item.kick || typeof item.kick.effect !== "string" || item.kick.effect.trim() === "") return false;
+  if (!hasUsableKick(item)) return false;
   if (item.reason === "conflict-ignored") return false;
   if (item.reason === "strict-refresh-needs-kick") return false;
   return true;

@@ -416,6 +416,16 @@ describe("operator board rows and links (#1525)", () => {
     expect(staleDetail.textContent).toContain("Data is stale");
     expect(findClass(staleDetail, "detail-message")[0]?.textContent).toBe("Review failed: boom — ready to requeue.");
 
+    // A kickable dismissal sit is not called "Waiting — no board action"
+    // merely because the page is stale; confirmBlock explains the block.
+    const staleSitRow = stale.row("acme/demo#26");
+    expect(staleSitRow.textContent).not.toContain("no board action");
+    const staleSitDetail = stale.select("acme/demo#26");
+    expect(findClass(staleSitDetail, "status-line")).toHaveLength(0);
+    expect(staleSitDetail.textContent).not.toContain("no board action");
+    expect(staleSitDetail.textContent).not.toContain("Waiting");
+    expect(staleSitDetail.textContent).toContain("Data is stale");
+
     // A kick-catalog mismatch also reports the refresh needed instead of a
     // contradictory no-action line under the failure headline.
     const mismatch = bootBoard({ ...(await fixtureData()), catalog: "old-catalog" });
@@ -424,6 +434,16 @@ describe("operator board rows and links (#1525)", () => {
     expect(findClass(mismatchDetail, "status-line")).toHaveLength(0);
     expect(mismatchDetail.textContent).not.toContain("no board action");
     expect(mismatchDetail.textContent).toContain("refresh to get the latest kick list");
+
+    // The same dismissal sit under a catalog mismatch also omits the
+    // contradictory no-action line and explains the refresh instead.
+    const mismatchSitRow = mismatch.row("acme/demo#26");
+    expect(mismatchSitRow.textContent).not.toContain("no board action");
+    const mismatchSitDetail = mismatch.select("acme/demo#26");
+    expect(findClass(mismatchSitDetail, "status-line")).toHaveLength(0);
+    expect(mismatchSitDetail.textContent).not.toContain("no board action");
+    expect(mismatchSitDetail.textContent).not.toContain("Waiting");
+    expect(mismatchSitDetail.textContent).toContain("refresh to get the latest kick list");
 
     // Rows with no usable kick still carry the status line in the detail.
     const runningDetail = probe.select("kirmanak/demo#50");
