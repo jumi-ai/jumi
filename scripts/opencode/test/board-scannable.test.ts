@@ -11,6 +11,7 @@ import {
 } from "../src/board.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { makeIssueJob, makeJob } from "./fixtures.ts";
+import { bootBoardPage as bootSharedBoardPage } from "./harness/board_page.ts";
 
 const EDGE_HEADERS = { "X-Forwarded-User": "operator" };
 const HEAD_SHA = "0123456789abcdef0123456789abcdef01234567";
@@ -23,6 +24,45 @@ function item(
   overrides: Partial<BoardItem> & { reason: string; owner: string; repo: string; number: number; kind: string }
 ): BoardItem {
   return { ...overrides } as BoardItem;
+}
+
+function boardPageRow(forge: string, number: number, reason: string): Record<string, unknown> {
+  const row: Record<string, unknown> = { forge, owner: "o", repo: "r", number, kind: "review", reason };
+  if (reason === "review failed") {
+    row.kind = "review";
+    row.commit = HEAD_SHA;
+    row.kick = { effect: "Rerun the review on the same commit, with no push and no CI rerun", kick: "requeue" };
+  }
+  if (reason === "draft-wip") row.kind = "sit";
+  return row;
+}
+
+function knownQuietRunnerState(): Record<string, unknown> {
+  return {
+    known: true,
+    available: true,
+    status: "known",
+    cooldowns: [],
+    quotaResets: [],
+    githubRateLimitWaits: { count: 0, bounded: true, exhaustive: false },
+    githubAppWarnings: [],
+    githubAppSubscriptions: { status: "clean", warnings: [] },
+  };
+}
+
+function bootBoardPage(body: Record<string, unknown>) {
+  const page = bootSharedBoardPage({
+    body,
+    synthetic: (create) => {
+      const det = create("details");
+      det.dataset.group = "needs-exec-failure";
+      return { '[data-group="needs-exec-failure"]': det };
+    },
+  });
+  return {
+    ...page,
+    bulkText: () => page.synthetic['[data-group="needs-exec-failure"]']!.textContent,
+  };
 }
 
 describe("scannable board grouping (#774)", () => {
@@ -231,10 +271,211 @@ describe("scannable board grouping (#774)", () => {
     expect(groups.sitting.some((row) => row.number === last)).toBe(false);
   });
 
-  test("page merges peer overflow counts into the capped-view disclosure", () => {
-    const html = renderBoardPage("catalog123");
-    expect(html).toContain("needsKickOverflow += p.needs_kick_overflow || p.needsKickOverflow || 0");
-    expect(html).toContain("inProgressOverflow += p.in_progress_overflow || p.inProgressOverflow || 0");
+  test("page cap notes use only the selected forge's rows and overflow, and switching updates them", async () => {
+    const body = {
+      forge: "gitea",
+      catalog: "catalog123",
+      in_progress: [boardPageRow("gitea", 1, "review leased")],
+      needs_kick: [boardPageRow("gitea", 2, "review failed")],
+      sitting: [boardPageRow("gitea", 3, "draft-wip")],
+      needs_kick_overflow: 2,
+      in_progress_overflow: 3,
+      peers: {
+        github: {
+          available: true,
+          forge: "github",
+          in_progress: [boardPageRow("github", 11, "review leased"), boardPageRow("github", 12, "review queued")],
+          needs_kick: [boardPageRow("github", 13, "review failed"), boardPageRow("github", 14, "review failed")],
+          sitting: [boardPageRow("github", 15, "draft-wip")],
+          needs_kick_overflow: 5,
+          in_progress_overflow: 7,
+        },
+      },
+    };
+    const page = bootBoardPage(body);
+    await page.settle();
+    // gitea selected first: 1 visible needs row + gitea's own 2 hidden, 1 + 3 in progress.
+    expect(page.text("needs-groups")).toContain("Showing 1 of 3 — capped, not exhaustive");
+    expect(page.text("needs-groups")).not.toContain("Showing 1 of 8");
+    expect(page.text("run-counts")).toContain("Showing 1 of 4 — capped, not exhaustive");
+    expect(page.text("run-counts")).not.toContain("Showing 1 of 11");
+    // Switching to github swaps in github's own overflow and drops gitea's.
+    page.chooseForge("github");
+    expect(page.text("needs-groups")).toContain("Showing 2 of 7 — capped, not exhaustive");
+    expect(page.text("needs-groups")).not.toContain("Showing 2 of 9");
+    expect(page.text("run-counts")).toContain("Running (1) · Queued (1)");
+    expect(page.text("run-counts")).toContain("Showing 2 of 9 — capped, not exhaustive");
+    expect(page.text("run-counts")).not.toContain("Showing 2 of 12");
+    // Switching back restores the gitea sentence without keeping github's hidden rows.
+    page.chooseForge("gitea");
+    expect(page.text("needs-groups")).toContain("Showing 1 of 3 — capped, not exhaustive");
+    expect(page.text("run-counts")).toContain("Showing 1 of 4 — capped, not exhaustive");
+  });
+
+  test("page discloses overflow only while the overflowing factory is selected", async () => {
+    const mkBody = (localNeeds: number, localInProgress: number, peerNeeds: number, peerInProgress: number) => ({
+      forge: "gitea",
+      catalog: "catalog123",
+      in_progress: [boardPageRow("gitea", 1, "review leased")],
+      needs_kick: [boardPageRow("gitea", 2, "review failed")],
+      sitting: [],
+      ...(localNeeds ? { needs_kick_overflow: localNeeds } : {}),
+      ...(localInProgress ? { in_progress_overflow: localInProgress } : {}),
+      peers: {
+        github: {
+          available: true,
+          forge: "github",
+          in_progress: [boardPageRow("github", 11, "review leased")],
+          needs_kick: [boardPageRow("github", 12, "review failed")],
+          sitting: [],
+          ...(peerNeeds ? { needs_kick_overflow: peerNeeds } : {}),
+          ...(peerInProgress ? { in_progress_overflow: peerInProgress } : {}),
+        },
+      },
+    });
+    // Overflow only on the peer: hidden while gitea is selected, shown on github.
+    const peerOnly = bootBoardPage(mkBody(0, 0, 4, 6));
+    await peerOnly.settle();
+    expect(peerOnly.text("needs-groups")).not.toContain("capped, not exhaustive");
+    expect(peerOnly.text("run-counts")).not.toContain("capped, not exhaustive");
+    peerOnly.chooseForge("github");
+    expect(peerOnly.text("needs-groups")).toContain("Showing 1 of 5 — capped, not exhaustive");
+    expect(peerOnly.text("run-counts")).toContain("Showing 1 of 7 — capped, not exhaustive");
+    // Overflow only on gitea: shown there, absent after switching to github.
+    const localOnly = bootBoardPage(mkBody(2, 3, 0, 0));
+    await localOnly.settle();
+    expect(localOnly.text("needs-groups")).toContain("Showing 1 of 3 — capped, not exhaustive");
+    expect(localOnly.text("run-counts")).toContain("Showing 1 of 4 — capped, not exhaustive");
+    localOnly.chooseForge("github");
+    expect(localOnly.text("needs-groups")).not.toContain("capped, not exhaustive");
+    expect(localOnly.text("run-counts")).not.toContain("capped, not exhaustive");
+  });
+
+  test("page reads an unavailable selected peer as unknown, not empty", async () => {
+    const body = {
+      forge: "gitea",
+      catalog: "catalog123",
+      in_progress: [boardPageRow("gitea", 1, "review leased")],
+      needs_kick: [boardPageRow("gitea", 2, "review failed")],
+      sitting: [boardPageRow("gitea", 3, "draft-wip")],
+      runnerState: {
+        ...knownQuietRunnerState(),
+        cooldowns: [
+          {
+            role: "engine",
+            runner: "opencode",
+            reason: "credit",
+            source: "default",
+            untilMs: Date.now() + 3_600_000,
+          },
+        ],
+        githubAppWarnings: ["local subscription warning"],
+      },
+      signInAnchors: { opencode: "#grok" },
+      peers: { github: { available: false, forge: "github", error: "peer unavailable" } },
+    };
+    const page = bootBoardPage(body);
+    await page.settle();
+    // Available local factory still presents its real counts; the peer note is separate.
+    expect(page.text("run-counts")).toContain("Running (1) · Queued (0)");
+    expect(page.el("peer-note").hidden).toBe(false);
+    expect(page.text("peer-note")).toContain("Peer (github) unavailable");
+    page.chooseForge("github");
+    expect(page.text("needs-groups")).toContain("counts unknown");
+    expect(page.text("needs-groups")).not.toContain("(0)");
+    expect(page.text("needs-groups")).not.toContain("None — nothing in this group.");
+    expect(page.text("needs-groups")).not.toContain("Review execution failed (");
+    expect(page.text("run-counts")).toContain("Running unknown");
+    expect(page.text("run-counts")).toContain("Queued unknown");
+    expect(page.text("run-counts")).not.toContain("Running (0)");
+    expect(page.text("run-counts")).not.toContain("Queued (0)");
+    expect(page.text("run-counts")).not.toContain("Showing");
+    expect(page.text("run-lists")).toContain("counts unknown");
+    expect(page.text("run-lists")).not.toContain("None running.");
+    expect(page.text("run-lists")).not.toContain("None queued.");
+    expect(page.text("run-lists")).not.toContain("Running first (0)");
+    expect(page.text("run-lists")).not.toContain("Queued (0)");
+    expect(page.text("waiting-groups")).toContain("counts unknown");
+    expect(page.text("waiting-groups")).not.toContain("None — nothing waiting on this forge.");
+    expect(page.text("waiting-groups")).not.toContain("(0)");
+    expect(page.text("peer-note")).toContain("counts for this forge are unknown");
+    expect(page.text("peer-note")).not.toContain("showing local rows only");
+    // Runner state is per-factory: selecting the unavailable peer must not
+    // drop the local factory's active cooldown, sign-in link, or warnings.
+    expect(page.text("run-lists")).toContain("engine credit cooldown — runner opencode");
+    expect(page.text("run-lists")).toContain("(local) runner state");
+    expect(page.text("run-lists")).toContain("Runner sign-in");
+    expect(page.text("run-lists")).toContain("local subscription warning");
+    expect(page.text("run-lists")).toContain("github runner state unknown — peer unavailable");
+    // Switching back to the available factory restores its factual counts.
+    page.chooseForge("gitea");
+    expect(page.text("run-counts")).toContain("Running (1) · Queued (0)");
+    expect(page.text("needs-groups")).toContain("Review execution failed (1)");
+  });
+
+  test("page still shows zero for an available empty peer", async () => {
+    const body = {
+      forge: "gitea",
+      catalog: "catalog123",
+      in_progress: [boardPageRow("gitea", 1, "review leased")],
+      needs_kick: [boardPageRow("gitea", 2, "review failed")],
+      sitting: [boardPageRow("gitea", 3, "draft-wip")],
+      runnerState: knownQuietRunnerState(),
+      peers: {
+        github: {
+          available: true,
+          forge: "github",
+          in_progress: [],
+          needs_kick: [],
+          sitting: [],
+          runnerState: knownQuietRunnerState(),
+        },
+      },
+    };
+    const page = bootBoardPage(body);
+    await page.settle();
+    page.chooseForge("github");
+    expect(page.text("needs-groups")).toContain("Review execution failed (0)");
+    // Empty groups stay closed with their (0) counts; no per-group none sentence.
+    expect(page.text("needs-groups")).not.toContain("None — nothing in this group.");
+    expect(page.text("needs-groups")).not.toContain("Showing");
+    expect(page.text("run-counts")).toContain("Running (0) · Queued (0)");
+    expect(page.text("run-counts")).not.toContain("unknown");
+    expect(page.text("run-lists")).toContain("None — nothing running or queued on this forge.");
+    expect(page.text("waiting-groups")).toContain("None — nothing waiting on this forge.");
+    expect(page.el("peer-note").hidden).toBe(true);
+  });
+
+  test("bulk controls agree with the sections on peer availability", async () => {
+    const body = {
+      forge: "gitea",
+      catalog: "catalog123",
+      in_progress: [],
+      needs_kick: [{ ...boardPageRow("gitea", 2, "review failed"), bulkEligible: true }],
+      sitting: [],
+      peers: {
+        github: {
+          available: true,
+          forge: "github",
+          in_progress: [],
+          needs_kick: [{ ...boardPageRow("github", 12, "review failed"), bulkEligible: true }],
+          sitting: [],
+        },
+      },
+    };
+    const page = bootBoardPage(body);
+    await page.settle();
+    expect(page.bulkText()).toContain("Select all eligible (1 of 1 visible)");
+    expect(page.bulkText()).toContain("Scoped to gitea");
+    expect(page.bulkText()).not.toContain("Bulk requeue is unavailable");
+    page.chooseForge("github");
+    expect(page.text("needs-groups")).toContain("Review execution failed (1)");
+    expect(page.bulkText()).toContain("Select all eligible (1 of 1 visible)");
+    expect(page.bulkText()).toContain("Scoped to github");
+    expect(page.bulkText()).not.toContain("Bulk requeue is unavailable");
+    page.chooseForge("gitea");
+    expect(page.bulkText()).toContain("Scoped to gitea");
+    expect(page.bulkText()).not.toContain("Bulk requeue is unavailable");
   });
 
   test("REST stays compatible: aliases match and additive fields survive", async () => {
