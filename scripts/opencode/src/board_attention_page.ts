@@ -9,6 +9,9 @@ function isNeedsPersonReason(reason) {
   var r = (reason || "").trim();
   return r === "strict-refresh-needs-kick" || r === "push-unregistered";
 }
+function hasUsableKick(item) {
+  return Boolean(item && item.kick && typeof item.kick.effect === "string" && item.kick.effect.trim() !== "");
+}
 function pushDetailOf(item) {
   var source = item.pushConfirm && typeof item.pushConfirm === "object" ? item.pushConfirm : item;
   var expected = "";

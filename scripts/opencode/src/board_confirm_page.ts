@@ -10,7 +10,9 @@
  * Injected into the page script in the same scope
  * as the confirm block and sheet builders; all functions are plain
  * declarations so they hoist regardless of injection point, like the
- * row-attention script.
+ * row-attention script. Opening/building the sheet (`openConfirm`/
+ * `buildSheet`, via `appendDetail`) lives in `board_lists_page.ts`;
+ * `syncSheet` here rebuilds an open sheet through it on refresh.
  */
 export const BOARD_CONFIRM_SCRIPT = `
 function kickActionOf(item, data) {
@@ -54,12 +56,6 @@ function syncSheet() {
   const item = selectedItem();
   if (!item || !state.data || !state.catalogOk || (state.confirm && confirmFingerprint(item, state.data) !== state.confirm.fingerprint)) { state.confirm = null; wrap.hidden = true; return; }
   buildSheet(item);
-}
-function openConfirm(item) {
-  if (state.stale) { render(); return; }
-  if (!narrow()) { render(); const btn = $("inspector").querySelector("button.primary, button.secondary"); if (btn) btn.focus(); return; }
-  buildSheet(item);
-  $("sheet-wrap").hidden = false;
 }
 function closeConfirm() { const wrap = $("sheet-wrap"); if (wrap) wrap.hidden = true; const sheet = $("sheet"); if (sheet && sheetIsBoardConfirm()) { sheet.textContent = ""; if (sheet.dataset) delete sheet.dataset.boardConfirm; } }
 `;
