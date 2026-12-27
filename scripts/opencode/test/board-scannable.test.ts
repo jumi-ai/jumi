@@ -436,7 +436,8 @@ describe("scannable board grouping (#774)", () => {
     await page.settle();
     page.chooseForge("github");
     expect(page.text("needs-groups")).toContain("Review execution failed (0)");
-    expect(page.text("needs-groups")).toContain("None — nothing in this group.");
+    // Empty groups stay closed with their (0) counts; no per-group none sentence.
+    expect(page.text("needs-groups")).not.toContain("None — nothing in this group.");
     expect(page.text("needs-groups")).not.toContain("Showing");
     expect(page.text("run-counts")).toContain("Running (0) · Queued (0)");
     expect(page.text("run-counts")).not.toContain("unknown");
