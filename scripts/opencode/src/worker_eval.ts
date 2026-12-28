@@ -23,7 +23,12 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { type Engine, EngineFailedError } from "./engine.ts";
 import { registeredEngine } from "./engine_dispatch.ts";
-import { createEvalGoSpendCapture, type EvalGoRequestReceipt, evalSpendFromGoReceipts } from "./eval_go_spend.ts";
+import {
+  createEvalGoSpendCapture,
+  type EvalGoRequestReceipt,
+  type EvalSpendDiagnostic,
+  evalSpendFromGoReceipts,
+} from "./eval_go_spend.ts";
 import {
   EVAL_BUDGET_EXHAUSTED_REASON,
   EVAL_BUDGET_UNMEASURABLE_REASON,
@@ -66,6 +71,7 @@ import {
   writeEvalRehearsalResults,
   writeEvalResultsFiles,
 } from "./eval_rehearsal.ts";
+import { collectEvalGoSpend } from "./eval_spend_diagnostic.ts";
 import { makeIssueApi } from "./forge_fake.ts";
 import { closesIssuePattern, refsIssuePattern, visibleClosingText } from "./gitea_issues.ts";
 import { buildPullRequestBody, implementIssue, jumiPrBodyRegion, wrapJumiPrBody } from "./implement.ts";
@@ -240,6 +246,8 @@ export interface WorkerEvalRecord {
   usage: unknown;
   spendUsd: number | null;
   spendSource: EvalSpendSource;
+  /** Raw unknown-spend explanation; present only when receipt capture ran and spend is null. */
+  spendDiagnostic?: EvalSpendDiagnostic;
   inconclusiveReason?: string;
   imageDigest: string | null;
   effectiveModel: string;
@@ -961,8 +969,11 @@ export async function runWorkerEvalCase(opts: RunWorkerEvalCaseOptions): Promise
 export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promise<WorkerEvalRecord> {
   const log = opts.logger ?? (() => undefined);
   const started = Date.now();
+  let captureRan = false;
+  let spendDiagnostic: EvalSpendDiagnostic | undefined;
   const finish = (partial: Omit<WorkerEvalRecord, "durationMs">): WorkerEvalRecord => ({
     ...partial,
+    ...(captureRan && partial.spendUsd === null && spendDiagnostic ? { spendDiagnostic } : {}),
     durationMs: Date.now() - started,
   });
   const deployment = opts.piDeployment ?? loadEvalPiDeployment();
@@ -1107,6 +1118,7 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
           `Implement the change in the worktree. Do not commit, push, or open pulls. Record results only through the jumi_* tools.`;
         const previousFetch = globalThis.fetch;
         const capture = createEvalGoSpendCapture(previousFetch);
+        captureRan = true;
         globalThis.fetch = capture.fetch;
         let hop: Awaited<ReturnType<typeof runPiHop>>;
         try {
@@ -1154,11 +1166,9 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
           });
         } finally {
           globalThis.fetch = previousFetch;
-          try {
-            goReceipts = await capture.receipts();
-          } catch {
-            goReceipts = [];
-          }
+          const captured = await collectEvalGoSpend(capture);
+          goReceipts = captured.receipts;
+          spendDiagnostic = captured.spendDiagnostic;
         }
         piFlags = { tokenComplete: hop.result?.tokenComplete, allowanceComplete: hop.result?.allowanceComplete };
         if (hop.status !== "ok" || !hop.result) {
@@ -1626,7 +1636,7 @@ export async function runWorkerEval(opts: RunWorkerEvalOptions): Promise<WorkerE
   if (unmeasurable) {
     if (spendFile) await writeEvalSpendUnmeasurable(spendFile);
     throw new Error(
-      `eval budget unmeasurable: a run reported neither an allowance figure nor stated usage, so --budget-usd ${budgetUsd} cannot be enforced`
+      `eval budget unmeasurable: incomplete spend evidence from a run (token counts may be partial), so --budget-usd ${budgetUsd} cannot be enforced`
     );
   }
   if (spendFile) await writeEvalSpendFile(spendFile, spendSoFar);
@@ -1655,8 +1665,9 @@ is just that endpoint.
 --budget-usd <n> stops starting new runs once spend reaches the budget; a run
 already in progress is never killed, so the overshoot is at most one run.
 Runs never started record inconclusive with inconclusiveReason
-budget-exhausted (a run with no allowance figure and no stated usage instead
-stops with budget-unmeasurable and a non-zero exit). Spend prefers the
+budget-exhausted; a run with incomplete spend evidence (missing or unusable
+allowance and possibly partial token counts) instead stops with
+budget-unmeasurable and a non-zero exit. Spend prefers the
 provider's opencode.allowance figure, else a conservative list-price estimate
 for muse-spark-1.3-contributor ($0.10/1M input incl. cached input, $0.20/1M
 output incl. reasoning). --spend-file <path> shares one budget across evals:
@@ -1810,7 +1821,7 @@ async function main(): Promise<void> {
   const summary = records.map((r) => `${r.fixture}/${r.harness}/${r.runner}#${r.trial}:${r.verdict}`).join(" ");
   console.log(`[worker-eval] done: ${records.length} records -> ${args.out}/results.jsonl${budgetSuffix} ${summary}`);
   if (records.some((r) => r.inconclusiveReason === EVAL_BUDGET_UNMEASURABLE_REASON)) {
-    throw new Error("eval budget unmeasurable: a run reported neither an allowance figure nor stated usage");
+    throw new Error("eval budget unmeasurable: incomplete spend evidence from a run (token counts may be partial)");
   }
 }
 

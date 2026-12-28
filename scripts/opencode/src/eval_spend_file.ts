@@ -56,7 +56,7 @@ export async function readEvalSpendFile(
   if (trimmed.toLowerCase() === EVAL_SPEND_UNMEASURABLE_MARKER) {
     if (opts?.allowUnmeasurableMarker) return Number.NaN;
     throw new Error(
-      "eval budget unmeasurable: a previous run reported neither an allowance figure nor stated usage, so --budget-usd cannot be enforced"
+      "eval budget unmeasurable: incomplete spend evidence from a previous run (token counts may be partial), so --budget-usd cannot be enforced"
     );
   }
   const value = Number(trimmed);
