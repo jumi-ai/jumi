@@ -21,12 +21,12 @@ import {
 export const RUNNER_QUOTA_READINGS_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS runner_quota_readings (
   account TEXT NOT NULL,
-  window TEXT NOT NULL,
+  window_name TEXT NOT NULL,
   percent DOUBLE PRECISION NOT NULL,
   reset_at TIMESTAMPTZ NOT NULL,
   observed_at TIMESTAMPTZ NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  PRIMARY KEY (account, window)
+  PRIMARY KEY (account, window_name)
 );
 `;
 
@@ -58,9 +58,9 @@ export async function pgRecordRunnerQuotaReading(sql: SqlClient, raw: QuotaReadi
   if (!reading) return;
   try {
     await sql.unsafe(
-      `INSERT INTO runner_quota_readings (account, window, percent, reset_at, observed_at, updated_at)
+      `INSERT INTO runner_quota_readings (account, window_name, percent, reset_at, observed_at, updated_at)
        VALUES ($1, $2, $3, $4::timestamptz, $5::timestamptz, NOW())
-       ON CONFLICT (account, window) DO UPDATE SET
+       ON CONFLICT (account, window_name) DO UPDATE SET
          percent = EXCLUDED.percent,
          reset_at = EXCLUDED.reset_at,
          observed_at = EXCLUDED.observed_at,
@@ -89,14 +89,14 @@ function timeToMs(raw: unknown): number {
 export async function pgListRunnerQuotaReadings(sql: SqlClient): Promise<QuotaReading[]> {
   try {
     const result = await sql.unsafe(
-      `SELECT account, window, percent, reset_at, observed_at FROM runner_quota_readings ORDER BY account, window`
+      `SELECT account, window_name, percent, reset_at, observed_at FROM runner_quota_readings ORDER BY account, window_name`
     );
     const rows = Array.isArray(result) ? (result as Array<Record<string, unknown>>) : [];
     const out: QuotaReading[] = [];
     for (const row of rows) {
       const reading = normalizeQuotaReading({
         account: typeof row.account === "string" ? row.account : undefined,
-        window: typeof row.window === "string" ? row.window : undefined,
+        window: typeof row.window_name === "string" ? row.window_name : undefined,
         percent: typeof row.percent === "number" ? row.percent : Number(row.percent),
         resetAtMs: timeToMs(row.reset_at),
         observedAtMs: timeToMs(row.observed_at),
