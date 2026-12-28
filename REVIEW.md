@@ -63,9 +63,11 @@ When several bypasses or symptoms share a mechanism, report the mechanism once w
 - A first-run implement that exits 0 with neither commits nor a skip artifact is incomplete and hops. Follow-up and conflict no-ops stay valid (#114).
 - A provider failure leaves the CI failure it was fixing unhandled, so the retry still runs (#258).
 - Provenance records only runners that wrote pushed code, so independent review keeps an eligible reviewer for a pull's whole life, including under `random-start` (#277).
+- A cooldown filter after the independent-first order is chosen can redraw it under `random-start`. Check that removing a cooled runner keeps the healthy survivors in their relative order through the spawn (#1061).
 - Argv and child env match what the pinned binary accepts and keeps, including resume flags and env filtering (#155).
 - A config file the parent writes for a runner (Codex `config.toml`, OpenCode `opencode.json`, Claude MCP JSON) is built with that format's serializer or quoting helper, and a test parses the written file with a real parser for that format. `JSON.stringify` of an object is not TOML (#562, #603).
 - A hop-yes quota abort stays out of the pageable `143` exit class (#66).
+- A chain cut to one runner (cooldown, allow-list) looks usable but can lose to the compatibility `fallbackModel`. Follow it through `withEngineChain` to the spawn: the surviving runner keeps its name, type, model and credentials (#528).
 
 ## *_webhook.ts, api.ts, github_api.ts, ci.ts, permissions.ts, forge.ts, pickup.ts
 
@@ -125,6 +127,7 @@ Renovate PRs automerge behind the required checks, so this review is their only 
 ## strict_refresh_terminal.ts, ports.ts, api.ts, github_api.ts
 
 - For strict-refresh admit-next, follow the SHA through `getBranchHeadSha` on both forges. The `getBranch` fake must return protection only; test that an unreadable tip defers the obligation rather than hammering the next tick.
+- Backoff can hide a dead strict-refresh target. For a free slot, either proof is enough: the forge confirms the branch is absent, or a complete open-PR list has no PR on that base. Test that each one stops an unknown-policy push from recording `admit-next` and retires a due one, and that inconclusive reads keep it (#1376).
 
 ## scripts/opencode/test/**
 

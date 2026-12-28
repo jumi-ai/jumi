@@ -332,7 +332,9 @@ function gitOut(cwd: string, args: string[], env?: Record<string, string>): stri
 /**
  * Run one Pi worker tick on a scripted loopback session and capture the
  * first prompt (jumi#1466 task-check tests). `feedbackComment` stages a
- * writer comment on the PR; `redCi` makes head `abc123` fail its check.
+ * writer comment on the PR; `reviewFinding` stages a Jumi sticky review
+ * finding on head `abc123`; `redCi` makes head `abc123` fail its check;
+ * `forge` selects the fake forge shape and worker config (jumi#1493).
  */
 async function capturePiWorkerPrompt(opts: {
   home: string;
@@ -341,17 +343,21 @@ async function capturePiWorkerPrompt(opts: {
   seed: string;
   job: ReturnType<typeof makeIssueJob>;
   feedbackComment?: string;
+  reviewFinding?: string;
   redCi?: boolean;
+  forge?: "gitea" | "github";
 }) {
   await seedBare(opts.bare, opts.seed);
   const store = new MemoryReviewJobStore();
   await store.enqueueIssue(opts.job);
+  const host = opts.forge === "github" ? "github.example" : "gitea.example";
+  const prPath = opts.forge === "github" ? "pull" : "pulls";
   const api = makeIssueApi({
     getRepo: async () => ({
       name: "demo",
       full_name: "kirmanak/demo",
-      html_url: "https://gitea.example/kirmanak/demo",
-      clone_url: "https://gitea.example/kirmanak/demo.git",
+      html_url: `https://${host}/kirmanak/demo`,
+      clone_url: `https://${host}/kirmanak/demo.git`,
       default_branch: "main",
       owner: { login: "kirmanak" },
       private: false,
@@ -361,18 +367,53 @@ async function capturePiWorkerPrompt(opts: {
       title: "t",
       body: "b",
       state: "open",
-      html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+      html_url: `https://${host}/kirmanak/demo/${prPath}/19`,
       user: { login: "alice" },
-      head: { ref: "feature", sha: "abc123", repo: { full_name: "kirmanak/demo", clone_url: "x" } },
-      base: { ref: "main", sha: "basesha" },
+      head: {
+        label: "kirmanak:feature",
+        ref: "feature",
+        sha: "abc123",
+        repo: { id: 7, full_name: "kirmanak/demo", clone_url: "x" },
+      },
+      base: { label: "kirmanak:main", ref: "main", sha: "basesha" },
       merged: false,
       created_at: "",
       updated_at: "",
     }),
-    listIssueComments: async () =>
-      opts.feedbackComment
-        ? [{ id: 101, body: opts.feedbackComment, user: { login: "alice" }, created_at: "", updated_at: "" }]
-        : [],
+    listIssueComments: async () => {
+      const comments: Array<{
+        id: number;
+        body: string;
+        user: { login: string };
+        created_at: string;
+        updated_at: string;
+      }> = [];
+      if (opts.feedbackComment)
+        comments.push({
+          id: 101,
+          body: opts.feedbackComment,
+          user: { login: "alice" },
+          created_at: "",
+          updated_at: "",
+        });
+      if (opts.reviewFinding)
+        comments.push({
+          id: 900,
+          body: [
+            "<!-- jumi-review:kirmanak/demo#19 -->",
+            "### Jumi review",
+            "",
+            "Reviewed commit: `abc123`",
+            "",
+            `🔴 bug: ${opts.reviewFinding}`,
+            "<!-- jumi-check: failure -->",
+          ].join("\n"),
+          user: { login: "jumi" },
+          created_at: "2026-05-23T00:00:00Z",
+          updated_at: "2026-05-23T00:00:00Z",
+        });
+      return comments;
+    },
     listPullReviews: async () => [],
     listPullReviewComments: async () => [],
     getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
@@ -398,7 +439,12 @@ async function capturePiWorkerPrompt(opts: {
         { tool: "jumi_set_pr_body", args: { markdown: "fix the app" } },
         { tool: "jumi_set_handoff", args: { notes: "edited app.txt" } },
       ];
-  const config = makeWorkerConfig({ workdir: opts.work, home: opts.home, harnessMode: "pi" });
+  const config = makeWorkerConfig({
+    workdir: opts.work,
+    home: opts.home,
+    harnessMode: "pi",
+    forge: opts.forge ?? "gitea",
+  });
   const tick = await processWorkerTick(
     store,
     config,
@@ -428,6 +474,42 @@ async function capturePiWorkerPrompt(opts: {
     () => undefined
   );
   return { captured, tick, api };
+}
+
+/**
+ * Sibling-case guidance concepts (jumi#1493): meaning groups, not
+ * verbatim sentences, so rewording that keeps the ask still satisfies
+ * a group.
+ */
+const SIBLING_GUIDANCE_CONCEPTS: Record<string, RegExp[]> = {
+  similarBranchesAndCallers: [/similar (branches|callers|paths)/i, /check|inspect|look/i],
+  changedBehaviourScope: [/(behavior|behaviour) (this|the) (pull request|pr) (adds|changes)/i, /including (the )?fix/i],
+  fixReachableSameMistake: [/same mistake/i, /reachable/i, /this round/i],
+  smallestCompleteFixWithParity: [/smallest complete fix/i, /(required )?tests.*docs.*parity|parity.*tests.*docs/i],
+  boundedSearch: [/do not search the whole repository/i, /speculative hardening|unrelated repairs/i],
+  unaffectedDefectStaysOut: [/does not affect|not affected/i, /stays out|leave.*alone|do not fix/i],
+  unknownScopeLeftAlone: [/(scope|reachability).*(cannot|can't|could not) be established/i, /leave.*alone/i],
+  declinedOrAnsweredExempt: [/declin\w*/i, /only answer/i],
+};
+
+function expectSiblingGuidance(text: string): void {
+  for (const [name, patterns] of Object.entries(SIBLING_GUIDANCE_CONCEPTS)) {
+    for (const pattern of patterns)
+      expect(pattern.test(text), `sibling guidance concept ${name}: ${pattern}`).toBe(true);
+  }
+}
+
+function expectNoSiblingGuidance(text: string): void {
+  // Distinctive markers only: generic words such as "check" appear in
+  // unrelated prompt text even when the sibling guidance is absent.
+  for (const marker of [
+    /similar branches/i,
+    /same mistake/i,
+    /whole repository/i,
+    /speculative hardening/i,
+    /stays out/i,
+  ])
+    expect(marker.test(text), `no sibling guidance marker ${marker}`).toBe(false);
 }
 
 describe("pi startup validation", () => {
@@ -2086,6 +2168,87 @@ describe("pi worker ticks", () => {
         expect(captured).not.toContain("When writing PR prose via `jumi_set_pr_body`");
       }
     );
+  });
+
+  test("pi feedback follow-up prompt asks for reachable sibling cases of the same mistake on both forges (jumi#1493)", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    for (const forge of ["gitea", "github"] as const) {
+      const reviewFinding = `sibling-case-${forge} webhook admits before the sibling write settles`;
+      const followUpJob = () =>
+        makeIssueJob({
+          mode: "follow-up",
+          prNumber: 19,
+          headSha: "abc123",
+          title: "Fix the thing",
+          body: "Please implement this brief.",
+          trigger: { event: "comment", commentId: 101, sender: "alice", body: "please fix" },
+        });
+      // A review finding on the current head, alone (no failing check).
+      await withTempDirs(
+        ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+        async (home, work, bare, seed) => {
+          const { captured, tick } = await capturePiWorkerPrompt({
+            home: home!,
+            work: work!,
+            bare: bare!,
+            seed: seed!,
+            job: followUpJob(),
+            reviewFinding,
+            forge,
+          });
+          expect(tick).toBe("processed");
+          expect(captured).toContain(reviewFinding);
+          expectSiblingGuidance(captured);
+          expect(captured).toContain("recheck each supplied finding");
+          expect(captured).toContain("rerun the affected acceptance and regression cases that can run locally");
+        }
+      );
+      // The same finding alongside a failing check: both the finding and
+      // the CI evidence ride with the sibling guidance.
+      await withTempDirs(
+        ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+        async (home, work, bare, seed) => {
+          const { captured, tick } = await capturePiWorkerPrompt({
+            home: home!,
+            work: work!,
+            bare: bare!,
+            seed: seed!,
+            job: followUpJob(),
+            reviewFinding,
+            redCi: true,
+            forge,
+          });
+          expect(tick).toBe("processed");
+          expect(captured).toContain(reviewFinding);
+          expect(captured).toContain("checks");
+          expect(captured).toContain("boom tail");
+          expectSiblingGuidance(captured);
+          expect(captured).toContain("recheck each supplied finding");
+          expect(captured).toContain("rerun the affected acceptance and regression cases that can run locally");
+        }
+      );
+      // Counterexample: the same failing check with no admitted feedback
+      // still carries CI evidence and none of the new guidance.
+      await withTempDirs(
+        ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+        async (home, work, bare, seed) => {
+          const { captured, tick } = await capturePiWorkerPrompt({
+            home: home!,
+            work: work!,
+            bare: bare!,
+            seed: seed!,
+            job: followUpJob(),
+            redCi: true,
+            forge,
+          });
+          expect(tick).toBe("processed");
+          expect(captured).toContain("checks");
+          expect(captured).toContain("boom tail");
+          expectNoSiblingGuidance(captured);
+          expect(captured).not.toContain("recheck each supplied finding");
+        }
+      );
+    }
   });
 
   test("pi PR-only follow-up with blank job text carries both checks alongside the maintainer comment", async () => {
