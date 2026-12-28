@@ -100,6 +100,8 @@ export interface BoardMcpDeps {
   roundCapEffectFor?: BuildBoardGroupsOpts["roundCapEffectFor"];
   /** Raw forge issue-detail lookup for round-cap sit eligibility; same as the HTTP board. */
   capIssueFor?: BuildBoardGroupsOpts["capIssueFor"];
+  /** Optional clock seam for display lifetimes; same as the HTTP board. */
+  nowMs?: BuildBoardGroupsOpts["nowMs"];
   /**
    * Runs one kick through the same body-level handlers as
    * `POST /api/board/kick` (same validation, refusals, kick-log entries and
@@ -204,6 +206,7 @@ function createBoardMcpServer(deps: BoardMcpDeps): McpServer {
           feedbackCeilingFor: deps.feedbackCeilingFor,
           roundCapEffectFor: deps.roundCapEffectFor,
           secrets,
+          nowMs: deps.nowMs,
           ...(deps.capIssueFor ? { capIssueFor: deps.capIssueFor } : {}),
         });
         const keep = (item: BoardItem): boolean =>

@@ -1,7 +1,12 @@
 import { readBoundedAttachmentBytes, readBoundedErrorText } from "./attachment_transfer.ts";
 import { FORGE_CAPABILITIES, type ForgeCapabilities } from "./forge_capabilities.ts";
 import { forgeRequestError, isForbiddenError, isNotFoundError } from "./forge_errors.ts";
-import { GITHUB_API_URL, GITHUB_GIT_USERNAME, type GithubTokenTarget } from "./github_auth.ts";
+import {
+  GITHUB_API_URL,
+  GITHUB_GIT_USERNAME,
+  type GithubInstallationTokenInfo,
+  type GithubTokenTarget,
+} from "./github_auth.ts";
 import { GithubConditionalStore } from "./github_conditional_store.ts";
 import { type GithubComponent, githubRouteTemplate, recordGithubResponse } from "./github_metrics.ts";
 import {
@@ -47,6 +52,8 @@ import { loginEqualsNonEmpty } from "./util/login.ts";
 export type GithubAuth = {
   getInstallationToken(target?: GithubTokenTarget, signal?: AbortSignal): Promise<string>;
   refreshInstallationToken?(target?: GithubTokenTarget, signal?: AbortSignal): Promise<string>;
+  getInstallationTokenInfo?(target?: GithubTokenTarget, signal?: AbortSignal): Promise<GithubInstallationTokenInfo>;
+  refreshInstallationTokenInfo?(target?: GithubTokenTarget, signal?: AbortSignal): Promise<GithubInstallationTokenInfo>;
   rememberInstallation?(installationId: string, owner?: string, repo?: string): void;
 };
 
@@ -56,6 +63,8 @@ export type GithubGitCredentials = {
   embedTokenInUrl: true;
   authorName: string;
   authorEmail: string;
+  /** Installation token expiry (ms) when the auth source reports one. */
+  expiresAt?: number;
 };
 
 export type GithubAPIOptions = {
@@ -1013,8 +1022,28 @@ export class GithubAPI {
     };
   }
 
-  async resolveGitCredentials(target?: GithubTokenTarget): Promise<GithubGitCredentials> {
-    const token = await this.gitAccessToken({ refresh: true, ...target });
+  /** True when Git credentials come from a refreshable installation auth source. */
+  usesInstallationTokenAuth(): boolean {
+    return this.auth !== undefined;
+  }
+
+  async resolveGitCredentials(target?: GithubTokenTarget, signal?: AbortSignal): Promise<GithubGitCredentials> {
+    let token: string;
+    let expiresAt: number | undefined;
+    const refreshInfo = this.auth?.refreshInstallationTokenInfo;
+    if (refreshInfo) {
+      const info = signal
+        ? await refreshInfo.call(this.auth, target, signal)
+        : await refreshInfo.call(this.auth, target);
+      token = info.token;
+      expiresAt = info.expiresAt;
+    } else {
+      token = await this.gitAccessToken({
+        refresh: true,
+        ...(target ?? {}),
+        ...(signal ? { signal } : {}),
+      });
+    }
     const identity = await this.gitIdentity(target);
     return {
       username: GITHUB_GIT_USERNAME,
@@ -1022,6 +1051,7 @@ export class GithubAPI {
       embedTokenInUrl: true,
       authorName: identity.name,
       authorEmail: identity.email,
+      ...(expiresAt !== undefined ? { expiresAt } : {}),
     };
   }
 

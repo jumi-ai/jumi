@@ -17,9 +17,11 @@ export interface GitAuth {
   embedTokenInUrl?: boolean;
   authorName?: string;
   authorEmail?: string;
+  /** Optional credential expiry (ms) when the resolver reports one. */
+  expiresAt?: number;
 }
 
-export type GitAuthResolver = () => Promise<GitAuth>;
+export type GitAuthResolver = (signal?: AbortSignal) => Promise<GitAuth>;
 
 type GitCredentials = {
   username: string;
@@ -27,6 +29,7 @@ type GitCredentials = {
   embedTokenInUrl?: boolean;
   authorName: string;
   authorEmail: string;
+  expiresAt?: number;
 };
 
 export type GitRunner = (
@@ -137,8 +140,8 @@ export async function resolveGitAuth(opts: {
   return { giteaUrl: opts.giteaUrl, username: opts.botUsername, token: opts.giteaToken };
 }
 
-function hasGitCredentials(value: unknown): value is {
-  resolveGitCredentials: (target?: { owner?: string; repo?: string }) => Promise<GitCredentials>;
+export function hasGitCredentials(value: unknown): value is {
+  resolveGitCredentials: (target?: { owner?: string; repo?: string }, signal?: AbortSignal) => Promise<GitCredentials>;
 } {
   return (
     typeof value === "object" &&
@@ -153,9 +156,9 @@ export function gitAuthResolverFor(
   api?: unknown,
   repo?: { owner: string; repo: string }
 ): GitAuthResolver {
-  return async () => {
+  return async (signal?: AbortSignal) => {
     if (hasGitCredentials(api)) {
-      const creds = await api.resolveGitCredentials(repo);
+      const creds = await api.resolveGitCredentials(repo, signal);
       return { giteaUrl: config.giteaUrl, ...creds };
     }
     return { giteaUrl: config.giteaUrl, username: config.botUsername, token: config.giteaToken };

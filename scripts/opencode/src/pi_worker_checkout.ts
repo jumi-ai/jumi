@@ -15,12 +15,21 @@ import {
   isOrdinaryGithubFollowUpPrRead,
   malformedGithubPrDetailError,
 } from "./github_pr_read.ts";
+import { createPiParentGitCredentials, type PiParentGitCredentials } from "./pi_git_credentials.ts";
 import type { PiWorkerJobOptions } from "./pi_jobs.ts";
 import { PI_PARENT_GIT_EXPECTED_ORIGIN_ENV } from "./pi_parent_git.ts";
 import { dueGithubPrReadRetryValidation, isDueInfraRetryMarker } from "./pi_pool_hold.ts";
 import { fetchPrHeadWithCloseRecheck, PiClosedPrSkip, resolvePrHeadForPiCheckout } from "./pi_pr_close.ts";
 import type { IssueApi, Pull } from "./ports.ts";
-import { gitAuthResolverFor, gitConfigArgs, gitEnv, gitRemoteUrl, runGit, validateCloneUrl } from "./workspace.ts";
+import {
+  gitAuthResolverFor,
+  gitConfigArgs,
+  gitEnv,
+  gitRemoteUrl,
+  hasGitCredentials,
+  runGit,
+  validateCloneUrl,
+} from "./workspace.ts";
 
 /** Checked-out worktree a Pi worker session edits and the parent releases. */
 export interface PiWorkerCheckout {
@@ -28,6 +37,8 @@ export interface PiWorkerCheckout {
   env: Record<string, string | undefined>;
   cleanup: () => Promise<void>;
   headSha?: string;
+  /** Fresh-credential renewer for long-running GitHub App release Git. */
+  gitCredentials?: PiParentGitCredentials;
 }
 
 function piBranchName(issueNumber: number, title: string): string {
@@ -64,6 +75,16 @@ async function piCloneRepo(opts: {
   return env;
 }
 
+function usesRefreshableGitAuth(api: unknown): boolean {
+  const check = (api as { usesInstallationTokenAuth?: () => boolean } | undefined)?.usesInstallationTokenAuth;
+  if (typeof check !== "function") return true;
+  try {
+    return check.call(api) === true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Check out the job branch for a Pi worker attempt: implement starts a new
  * `jumi/issue-<n>-<slug>` branch off the default branch; follow-up and
@@ -74,11 +95,12 @@ export async function preparePiWorkerCheckout(
   workdir: string,
   log: (message: string) => void
 ): Promise<PiWorkerCheckout> {
-  const auth = await gitAuthResolverFor(
+  const resolveGitAuth = gitAuthResolverFor(
     { giteaUrl: opts.config.giteaUrl, giteaToken: opts.config.giteaToken, botUsername: opts.config.botUsername },
     opts.api,
     { owner: opts.owner, repo: opts.repo }
-  )();
+  );
+  const auth = await resolveGitAuth();
   const repoInfo = await (opts.api as IssueApi).getRepo(opts.owner, opts.repo);
   const cloneUrl = opts.cloneUrl ?? repoInfo.clone_url;
   const defaultBranch = opts.defaultBranch ?? repoInfo.default_branch;
@@ -175,10 +197,30 @@ export async function preparePiWorkerCheckout(
   await ensureEngineScratchIgnored(workdir);
   const headSha = (await run(["rev-parse", "HEAD"], workdir)).trim();
   env[PI_PARENT_GIT_EXPECTED_ORIGIN_ENV] = expectedOrigin;
+  const forge = opts.forgeKind ?? opts.provenanceJob?.forge;
+  const gitCredentials =
+    forge !== "gitea" && hasGitCredentials(opts.api) && usesRefreshableGitAuth(opts.api)
+      ? createPiParentGitCredentials({
+          env,
+          resolve: (signal) => resolveGitAuth(signal),
+          nowMs: () => {
+            try {
+              return opts.seams?.nowMs?.() ?? Date.now();
+            } catch {
+              return Date.now();
+            }
+          },
+          ...(typeof auth.expiresAt === "number" && Number.isFinite(auth.expiresAt)
+            ? { initialExpiresAt: auth.expiresAt }
+            : {}),
+          log,
+        })
+      : undefined;
   return {
     branch,
     env,
     headSha,
     cleanup: async () => rm(workdir, { recursive: true, force: true }).catch(() => undefined),
+    ...(gitCredentials ? { gitCredentials } : {}),
   };
 }

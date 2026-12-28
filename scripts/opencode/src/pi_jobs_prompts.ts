@@ -3,7 +3,7 @@
 
 import { buildPiWorkerTaskBlock } from "./pi_task_brief.ts";
 import type { Pull } from "./ports.ts";
-import { REVIEW_RUBRIC } from "./prompt.ts";
+import { CI_RESULTS_GUIDANCE, formatCiResults, type PROpenedPromptOptions, REVIEW_RUBRIC } from "./prompt.ts";
 
 /**
  * Pi-only grounding addition (jumi#1470): a live Pi reviewer explains the
@@ -22,15 +22,22 @@ export function piReviewPrompt(
   pr: Pull,
   headSha: string,
   files: readonly { filename: string }[],
-  noCiNote?: string
+  noCiNote?: string,
+  ciResults?: PROpenedPromptOptions["ciResults"]
 ): string {
   const names = files.map((file) => file.filename).slice(0, 200);
+  // The checks the job already inspected on this head, in the same
+  // `<ci_results>` block (escaping, ordering, caps, `required="false"`)
+  // the legacy reviewer receives. No checks render no block; the no-CI
+  // note above covers that case. Job logs never enter this prompt.
+  const ciBlock = ciResults ? formatCiResults(ciResults.headSha, ciResults.checks, ciResults.pendingOptional) : "";
   return (
     `Review pull request #${pr.number} "${pr.title}" at head ${headSha}.\n` +
     `Base: ${pr.base.ref}, head branch: ${pr.head.ref}.\n` +
     `PR body:\n${(pr.body ?? "").slice(0, 4000)}\n` +
     `Changed files (${names.length}):\n${names.join("\n")}\n` +
     (noCiNote ? `${noCiNote}\n` : "") +
+    (ciBlock ? `${ciBlock}\n${CI_RESULTS_GUIDANCE}\n` : "") +
     `Record one finding per issue through jumi_add_finding (path must be a changed file, line in the diff hunks) ` +
     `and exactly one verdict through jumi_set_verdict. Do not write files to record the verdict.\n` +
     `<review-rubric>\n${REVIEW_RUBRIC}\n</review-rubric>\n` +
