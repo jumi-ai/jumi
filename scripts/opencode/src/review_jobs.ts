@@ -92,12 +92,8 @@ import {
   type ProvenanceStore,
   widenPublicationIntentsStatusCheck,
 } from "./provenance.ts";
-import {
-  MemoryPushConfirmStore,
-  PgPushConfirmStore,
-  PUSH_CONFIRM_SCHEMA_SQL,
-  type PushConfirmStore,
-} from "./push_confirm.ts";
+import { MemoryPushConfirmStore, PUSH_CONFIRM_SCHEMA_SQL, type PushConfirmStore } from "./push_confirm.ts";
+import { PgPushConfirmStore } from "./push_confirm_store_pg.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { QUOTA_WAIT_PREFIX } from "./quota.ts";
 import * as quotaLedger from "./quota_ledger.ts";

@@ -28,12 +28,7 @@ import {
   followUpHoldWriteRetryDueMs,
   nextFollowUpHoldDueMs,
 } from "./followup_ci_hold_schedule.ts";
-import {
-  githubRateLimitResetAtMs,
-  githubRateLimitRetryAfterMs,
-  isGithubRateLimitError,
-  isGithubRateLimitWaitError,
-} from "./github_rate_limit.ts";
+import { githubRateLimitDelayMs, isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import { clearSitBestEffort, type RouterSitStore } from "./router_sits.ts";
 import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
@@ -90,21 +85,8 @@ function emptySummary(): FollowUpCiHoldRecoverySummary {
 
 /** Retry time for a recognized GitHub limit, respecting Retry-After/reset. */
 function followUpRateLimitRetryAtMs(err: unknown, nowMs: number): number | undefined {
-  if (isGithubRateLimitWaitError(err)) {
-    const backoff = Number.isFinite(err.backoffMs) && err.backoffMs > 0 ? err.backoffMs : 60_000;
-    let at = nowMs + backoff;
-    if (typeof err.resetAtMs === "number" && Number.isFinite(err.resetAtMs) && err.resetAtMs > nowMs) {
-      at = Math.max(at, err.resetAtMs);
-    }
-    return at;
-  }
-  if (!isGithubRateLimitError(err)) return undefined;
-  const reset = githubRateLimitResetAtMs(err);
-  const retry = githubRateLimitRetryAfterMs(err, nowMs);
-  let delay = 60_000;
-  if (retry != null && Number.isFinite(retry) && retry > 0) delay = retry;
-  if (reset != null && Number.isFinite(reset) && reset > nowMs) delay = Math.max(delay, reset - nowMs);
-  return nowMs + Math.max(1, delay);
+  const delay = githubRateLimitDelayMs(err, nowMs);
+  return delay === undefined ? undefined : nowMs + Math.max(1, delay);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

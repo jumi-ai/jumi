@@ -8,6 +8,8 @@ import {
   encodeGithubRateLimitMarker,
   GITHUB_RATE_LIMIT_EXHAUSTED_REASON,
   GITHUB_RATE_LIMIT_WAIT_BUDGET_MS,
+  GithubRateLimitWaitError,
+  githubRateLimitDelayMs,
   githubRateLimitInfoFromParts,
   isGithubRateLimitError,
   isGithubRateLimitWaitError,
@@ -107,6 +109,67 @@ describe("github rate limit detection", () => {
     });
     const withInfo = attachGithubRateLimitInfo(err, githubRateLimitInfoFromParts({ status: 500, headers: {}, body }));
     expect(isGithubRateLimitError(withInfo)).toBe(false);
+  });
+});
+
+describe("githubRateLimitDelayMs", () => {
+  test("latest stated deadline wins, whether reset or Retry-After is later", () => {
+    const now = 1_700_000_000_000;
+    const both = (resetAtMs: number, retryAfterSec: number) =>
+      attachGithubRateLimitInfo(
+        new Error("GitHub API GET \u2192 403 : API rate limit exceeded"),
+        githubRateLimitInfoFromParts({
+          status: 403,
+          headers: {
+            remaining: "0",
+            reset: String(Math.floor(resetAtMs / 1000)),
+            retryAfter: String(retryAfterSec),
+          },
+          body: "API rate limit exceeded",
+          nowMs: now,
+        })
+      );
+    // Short Retry-After does not cut a later reset short.
+    expect(githubRateLimitDelayMs(both(now + 20 * 60_000, 60), now)).toBe(20 * 60_000);
+    // A later Retry-After wins over an earlier reset.
+    expect(githubRateLimitDelayMs(both(now + 60_000, 1_200), now)).toBe(1_200_000);
+  });
+
+  test("secondary without headers waits a minute; non-rate-limit errors wait nothing", () => {
+    const now = 1_700_000_000_000;
+    const secondary = attachGithubRateLimitInfo(
+      new Error("GitHub API GET \u2192 403 : secondary rate limit"),
+      githubRateLimitInfoFromParts({ status: 403, headers: {}, body: "secondary rate limit", nowMs: now })
+    );
+    expect(githubRateLimitDelayMs(secondary, now)).toBe(60_000);
+    expect(githubRateLimitDelayMs(permissionsError(), now)).toBeUndefined();
+    expect(githubRateLimitDelayMs(giteaRateLimitShapedError(), now)).toBeUndefined();
+    // An ordinary response merely carrying x-ratelimit-reset is not a limit.
+    const notFound = attachGithubRateLimitInfo(
+      new Error("GitHub API GET \u2192 404 : Not Found"),
+      githubRateLimitInfoFromParts({
+        status: 404,
+        headers: { remaining: "1", reset: String(Math.floor((now + 20 * 60_000) / 1000)) },
+        body: "Not Found",
+        nowMs: now,
+      })
+    );
+    expect(githubRateLimitDelayMs(notFound, now)).toBeUndefined();
+  });
+
+  test("a pre-classified wait takes the later of its backoff and reset", () => {
+    const now = 1_700_000_000_000;
+    const wait = new GithubRateLimitWaitError({
+      action: "requeue",
+      count: 1,
+      firstHitAt: now,
+      backoffMs: 120_000,
+      marker: encodeGithubRateLimitMarker(1, now, now + 600_000),
+      resetAtMs: now + 600_000,
+      budgetRemainingMs: GITHUB_RATE_LIMIT_WAIT_BUDGET_MS,
+    });
+    expect(githubRateLimitDelayMs(wait, now)).toBe(600_000);
+    expect(githubRateLimitDelayMs(wait, now + 500_000)).toBe(120_000);
   });
 });
 

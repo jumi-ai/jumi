@@ -432,6 +432,34 @@ export function isGithubRateLimitWaitError(err: unknown): err is GithubRateLimit
 }
 
 /**
+ * Delay a stated GitHub rate limit asks for, if any: the latest stated
+ * deadline wins — the larger of `Retry-After` and `x-ratelimit-reset`,
+ * even beyond a caller's backoff cap — for a rate-limit error; the
+ * decided wait (backoff vs reset) for a pre-classified wait error. A
+ * secondary limit without headers waits at least one minute. Non-
+ * rate-limit errors (including ordinary GitHub errors that merely carry
+ * `x-ratelimit-reset`, and Gitea errors) return undefined.
+ */
+export function githubRateLimitDelayMs(err: unknown, nowMs: number): number | undefined {
+  if (err instanceof GithubRateLimitWaitError) {
+    const resetDelay = err.resetAtMs != null ? Math.max(0, err.resetAtMs - nowMs) : 0;
+    const wait = Math.max(Number.isFinite(err.backoffMs) ? err.backoffMs : 0, resetDelay);
+    return wait > 0 ? wait : undefined;
+  }
+  if (!isGithubRateLimitError(err)) return undefined;
+  const retryAfter = (err as RateLimitErrorShape).githubRateLimit?.retryAfterMs;
+  const reset = githubRateLimitResetAtMs(err);
+  const resetDelay = reset !== undefined ? Math.max(0, reset - nowMs) : 0;
+  const stated = Math.max(
+    typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 0,
+    resetDelay
+  );
+  if (stated > 0) return stated;
+  // Secondary limits without headers: upstream asks for at least one minute.
+  return 60_000;
+}
+
+/**
  * Throw a `GithubRateLimitWaitError` when `err` is a GitHub rate limit and
  * budget remains; return the exhaust reason when the budget ran out so the
  * caller settles with a rate-limit reason. Non-rate-limit errors return
