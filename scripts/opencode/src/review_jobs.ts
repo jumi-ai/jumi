@@ -62,6 +62,8 @@ import {
   STUCK_KICK_ALIASES,
 } from "./kick.ts";
 import { memoryMergeDefaultClearShouldClear } from "./merge_default_clear.ts";
+import * as modelRunLimit from "./model_run_limit.ts";
+import * as mrs from "./model_run_store.ts";
 import { type PiAttemptStamp, piAttemptStampFromRecord, piAttemptStampToRecord } from "./pi_attempt.ts";
 import { PI_CONFLICT_BASE_MOVED_PREFIX } from "./pi_conflict_retry.ts";
 import { PI_FINAL_RETRY_PREFIX } from "./pi_final_retry.ts";
@@ -479,7 +481,7 @@ export interface PeekRunnableExclude {
   attempt: number;
 }
 
-export interface ReviewJobStore {
+export interface ReviewJobStore extends modelRunLimit.ModelRunCapacityStore {
   migrate(): Promise<void>;
   /** Job-mode check: fail clearly when the schema is too old. Never migrates. */
   assertSchema?(): Promise<void>;
@@ -1385,6 +1387,7 @@ export const BACKOFF_ERROR_PREFIXES = [
   PI_FINAL_RETRY_PREFIX,
   ...PI_CREDIT_WAIT_PREFIXES,
   PI_FRESH_PR_LOOKUP_PREFIX,
+  modelRunLimit.LIMIT_WAIT_PREFIX,
 ] as const;
 
 function sqlLikePrefixPattern(prefix: string): string {
@@ -1793,6 +1796,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   private nextKickId = 1;
   private nextRunUsageId = 1;
   readonly runUsage: Array<NewRunUsageRow & { id: number }> = [];
+  readonly modelRuns: modelRunLimit.ModelRunRow[] = [];
   private nextReclaimId = 1;
   readonly jobReclaims: Array<NewJobReclaimRow & { id: number; createdAt: number }> = [];
   private nextSuggestionId = 1;
@@ -1930,6 +1934,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         for (const row of sameKey) {
           if (row.state === "leased") row.rewakeRequested = true;
           if (row.state !== "queued") continue;
+          if (modelRunLimit.isLimitWaitMarker(row.error)) continue;
           if (isGithubRateLimitWaitMarker(row.error) || isVisibilityWaitMarker(row.error)) continue;
           if (isPiCreditWaitMarker(row.error)) continue;
           if (
@@ -2329,6 +2334,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       row.leasedUntil = ts + leaseMs;
       row.leasedStartedAt = ts;
       row.updatedAt = ts;
+      row.error = modelRunLimit.resumeLimitWaitError(row.error, ts) ?? null;
       return { ...row };
     });
   }
@@ -2355,6 +2361,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       row.leasedUntil = ts + leaseMs;
       row.leasedStartedAt = ts;
       row.updatedAt = ts;
+      row.error = modelRunLimit.resumeLimitWaitError(row.error, ts) ?? null;
       return { leased: true as const, row: { ...row } };
     });
   }
@@ -2830,6 +2837,13 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       for (const row of rows) this.runUsage.push({ ...row, id: this.nextRunUsageId++ });
     });
   }
+
+  admitModelRun = (input: modelRunLimit.ModelRunAdmissionInput) => mrs.memoryAdmitModelRun(this, input);
+  recordModelRun = (input: modelRunLimit.ModelRunRecordInput) => mrs.memoryRecordModelRun(this, input);
+  parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date) =>
+    mrs.memoryParkModelRunWait(this, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}) });
+  countModelRunsInWindow = (now?: Date) => mrs.memoryCountModelRunsInWindow(this, now);
+  countModelRunWaiters = (limitName?: string) => mrs.memoryCountModelRunWaiters(this, limitName);
 
   getRunUsageTokenTotals(): Promise<TokenTotalRow[]> {
     return this.locked(() => {
@@ -4936,6 +4950,7 @@ const REQUIRED_LEDGER_TABLES = [
   "push_confirm_cause",
   "pi_first_pr_publications",
   "pi_pool_holds",
+  "jumi_model_runs",
 ] as const;
 
 const REQUIRED_REVIEW_JOB_COLUMNS = [
@@ -5129,6 +5144,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(FOLLOW_UP_WAKE_CAUSES_SCHEMA_SQL);
         await tx.unsafe(AUTOMERGE_RECONCILE_SCHEMA_SQL);
         await tx.unsafe(PUSH_CONFIRM_SCHEMA_SQL);
+        await tx.unsafe(mrs.MODEL_RUNS_SCHEMA_SQL);
         await tx.unsafe(PI_POOL_HOLDS_SCHEMA_SQL);
         // Recovery-board repair suppressions share this ledger: create them
         // here so board reads and in-tx deletes never hit a missing table.
@@ -5232,9 +5248,9 @@ export class PgReviewJobStore implements ReviewJobStore {
           await tx.unsafe(
             `UPDATE review_jobs
              SET rewake_requested = CASE WHEN state = 'leased' THEN TRUE ELSE rewake_requested END,
-                 leased_until = CASE WHEN state = 'queued' AND (error IS NULL OR (error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' AND error NOT LIKE '${VISIBILITY_WAIT_PREFIX}%')) AND ${CREDIT_WAIT_ERROR_GUARD} AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%') THEN $2::timestamptz ELSE leased_until END,
-                 error = CASE WHEN state = 'queued' AND (error IS NULL OR (error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' AND error NOT LIKE '${VISIBILITY_WAIT_PREFIX}%')) AND ${CREDIT_WAIT_ERROR_GUARD} AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%') THEN $3 ELSE error END,
-                 updated_at = CASE WHEN state = 'leased' OR error IS NULL OR ((error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' AND error NOT LIKE '${VISIBILITY_WAIT_PREFIX}%') AND ${CREDIT_WAIT_ERROR_GUARD} AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%')) THEN NOW() ELSE updated_at END
+                 leased_until = CASE WHEN state = 'queued' AND (error IS NULL OR (error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' AND error NOT LIKE '${VISIBILITY_WAIT_PREFIX}%')) AND ${CREDIT_WAIT_ERROR_GUARD} AND COALESCE(error, '') NOT LIKE '${modelRunLimit.LIMIT_WAIT_PREFIX}%' AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%') THEN $2::timestamptz ELSE leased_until END,
+                 error = CASE WHEN state = 'queued' AND (error IS NULL OR (error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' AND error NOT LIKE '${VISIBILITY_WAIT_PREFIX}%')) AND ${CREDIT_WAIT_ERROR_GUARD} AND COALESCE(error, '') NOT LIKE '${modelRunLimit.LIMIT_WAIT_PREFIX}%' AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%') THEN $3 ELSE error END,
+                 updated_at = CASE WHEN state = 'leased' OR (error IS NULL OR ((error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' AND error NOT LIKE '${VISIBILITY_WAIT_PREFIX}%') AND ${CREDIT_WAIT_ERROR_GUARD} AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%'))) AND COALESCE(error, '') NOT LIKE '${modelRunLimit.LIMIT_WAIT_PREFIX}%' THEN NOW() ELSE updated_at END
              WHERE job_key = $1 AND state IN ('queued', 'leased')`,
             [key, waitUntilIso, waitMarker]
           );
@@ -5712,7 +5728,9 @@ export class PgReviewJobStore implements ReviewJobStore {
     for (let attempt = 0; ; attempt++) {
       try {
         const rows = asRows<ReviewJobRow>(await this.sql.unsafe(query, params));
-        return rows[0] ? mapRow(rows[0]) : undefined;
+        if (!rows[0]) return undefined;
+        await mrs.pgRestoreLimitWaitOnLease(this.sql, rows[0] as unknown as Record<string, unknown>, now.getTime());
+        return mapRow(rows[0]);
       } catch (err) {
         if (!isUniqueViolation(err)) throw err;
         if (attempt >= 1) return undefined;
@@ -5750,7 +5768,10 @@ export class PgReviewJobStore implements ReviewJobStore {
             [leasedBy, until, id, nowIso, pgTextArrayLiteral([...WORKER_JOB_KINDS])]
           )
         );
-        if (rows[0]) return { leased: true as const, row: mapRow(rows[0]) };
+        if (rows[0]) {
+          await mrs.pgRestoreLimitWaitOnLease(this.sql, rows[0] as unknown as Record<string, unknown>, now.getTime());
+          return { leased: true as const, row: mapRow(rows[0]) };
+        }
         break;
       } catch (err) {
         if (!isUniqueViolation(err)) throw err;
@@ -6370,6 +6391,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         return ka < kb ? -1 : ka > kb ? 1 : num(a.id) - num(b.id);
       });
       for (const raw of sortedExpired) {
+        await mrs.pgRestoreLimitWaitOnLease(tx, raw as unknown as Record<string, unknown>, now.getTime());
         const row = mapRow(raw);
         // A recorded cancel wins over reclaim: settle to `cancelled`
         // instead of requeueing, claiming, or counting an attempt.
@@ -6810,6 +6832,13 @@ export class PgReviewJobStore implements ReviewJobStore {
       wrapSqlError(err);
     }
   }
+
+  admitModelRun = (input: modelRunLimit.ModelRunAdmissionInput) => mrs.pgAdmitModelRun(this.sql, input);
+  recordModelRun = (input: modelRunLimit.ModelRunRecordInput) => mrs.pgRecordModelRun(this.sql, input);
+  parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date) =>
+    mrs.pgParkModelRunWait(this.sql, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}) });
+  countModelRunsInWindow = (now?: Date) => mrs.pgCountModelRunsInWindow(this.sql, now);
+  countModelRunWaiters = (limitName?: string) => mrs.pgCountModelRunWaiters(this.sql, limitName);
 
   async getRunUsageTokenTotals(): Promise<TokenTotalRow[]> {
     const rows = asRows<{
@@ -8772,7 +8801,11 @@ export function isJobMode(env: Record<string, string | undefined> = process.env)
   return env.JUMI_JOB_MODE === "1";
 }
 
-export async function renderQueueMetrics(store: ReviewJobStore, now = new Date()): Promise<string> {
+export async function renderQueueMetrics(
+  store: ReviewJobStore,
+  now = new Date(),
+  opts?: { limit?: number | null }
+): Promise<string> {
   const counts = await store.countByKindState();
   const ages = await store.oldestQueuedAgeSeconds(now);
   const lines = ["# HELP jumi_review_jobs Number of jobs by state and kind", "# TYPE jumi_review_jobs gauge"];
@@ -8808,5 +8841,5 @@ export async function renderQueueMetrics(store: ReviewJobStore, now = new Date()
   );
   lines.push("# TYPE jumi_review_ci_waiting_queued gauge");
   lines.push(`jumi_review_ci_waiting_queued ${waiting}`);
-  return `${lines.join("\n")}\n`;
+  return `${lines.join("\n")}\n${await modelRunLimit.renderModelRunMetrics(store, now, opts)}`;
 }

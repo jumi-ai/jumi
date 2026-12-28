@@ -101,6 +101,7 @@ import {
 } from "./implement.ts";
 import { gateShipAfterOpenCode, jobWithIssue, type ShipGate, snapshotFromJob } from "./issue_recheck.ts";
 import { confirmMergeOnlyProvenance } from "./merge_provenance.ts";
+import { withModelRunAdmission } from "./model_run_limit.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import { resolveEffectiveTrustedSenderLogins } from "./owner_trust.ts";
 import { senderCanSteer, trustedPushLogins, withIssueAuthorPermission } from "./permissions.ts";
@@ -1907,9 +1908,10 @@ async function runMergeOnlyFollowUp(
         log,
       });
       const { mergeDefaultIntoWorktree } = await import("./conflict.ts");
-      const { resolveEngine } = await import("./engine.ts");
-      const { registeredEngine } = await import("./engine_dispatch.ts");
-      const baseEngine = resolveEngine(opts as never, registeredEngine);
+      // Merge-only conflicts run outside `withEngineChain`, so gate the single
+      // registered engine here (preserving the merge-only runner choice, not
+      // the un-narrowed deployment chain the claim built).
+      const baseEngine = withModelRunAdmission(resolveEngine(opts as never, registeredEngine));
       const mergeResult = await mergeDefaultIntoWorktree({
         git: loop.runConfiguredGit,
         env: loop.env,

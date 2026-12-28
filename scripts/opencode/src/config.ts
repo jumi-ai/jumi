@@ -13,7 +13,7 @@ import {
   resolveRunnerSelection,
 } from "./runners.ts";
 import { searxngUrlFromEnv } from "./searxng.ts";
-import { csvEnv, intEnv, optionalEnv } from "./util/env.ts";
+import { csvEnv, intEnv, optionalEnv, parsePositiveIntValue } from "./util/env.ts";
 
 type JumiRole = "router" | "engine";
 
@@ -84,6 +84,8 @@ export interface ServiceConfig {
   maxJobAttempts: number;
   maxFollowupRounds: number;
   maxIncompleteRetries: number;
+  /** Optional rolling 24h model-run cap (`MAX_MODEL_RUNS_PER_24H`). Unset means no limit. */
+  maxModelRunsPer24h?: number;
   /** Deployment-only harness selector. Unset is legacy; never inferred from forge or repo settings. */
   harnessMode?: HarnessMode;
   phoenixOtlpEndpoint?: string;
@@ -285,6 +287,7 @@ function parseJumiRole(value: string | undefined): JumiRole {
 
 const MAX_FOLLOWUP_ROUNDS_ENV = "MAX_FOLLOWUP_ROUNDS";
 const MAX_INCOMPLETE_RETRIES_ENV = "MAX_INCOMPLETE_RETRIES";
+const MAX_MODEL_RUNS_PER_24H_ENV = "MAX_MODEL_RUNS_PER_24H";
 
 export function loadConfig(env: Env = process.env): ServiceConfig {
   const resolved = overlaySecretsFromFile(env);
@@ -337,6 +340,9 @@ export function loadConfig(env: Env = process.env): ServiceConfig {
   const maxPatchBytes = intEnv(resolved, "MAX_PATCH_BYTES", 500_000);
   const maxFilesMax = intEnv(resolved, "MAX_FILES_MAX", maxFiles);
   const maxPatchBytesMax = intEnv(resolved, "MAX_PATCH_BYTES_MAX", maxPatchBytes);
+  const rawMaxModelRuns = optionalEnv(resolved, MAX_MODEL_RUNS_PER_24H_ENV);
+  const maxModelRunsPer24h =
+    rawMaxModelRuns === undefined ? undefined : parsePositiveIntValue(MAX_MODEL_RUNS_PER_24H_ENV, rawMaxModelRuns);
   const forgeBind = loadForgeBind(resolved, { requireWebhookSecret: role !== "engine" });
   const fromEnv = {
     model: optionalEnv(resolved, "OPENCODE_MODEL", "openai/gpt-5.5") ?? "openai/gpt-5.5",
@@ -393,6 +399,7 @@ export function loadConfig(env: Env = process.env): ServiceConfig {
     maxJobAttempts: intEnv(resolved, "MAX_JOB_ATTEMPTS", 2),
     maxFollowupRounds: intEnv(resolved, MAX_FOLLOWUP_ROUNDS_ENV, 3),
     maxIncompleteRetries: intEnv(resolved, MAX_INCOMPLETE_RETRIES_ENV, 2),
+    ...(maxModelRunsPer24h !== undefined ? { maxModelRunsPer24h } : {}),
     // Deployment-only harness selector: unset is legacy, invalid fails startup.
     // Never inferred from forge, never from repository settings. Pi startup was
     // validated above (`validatePiStartupEnv` fails pi start naming the cause).

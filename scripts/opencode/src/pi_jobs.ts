@@ -47,6 +47,7 @@ import {
 import { isGithubRateLimitWaitMarker } from "./github_rate_limit.ts";
 import { isVisibilityWaitMarker } from "./github_visibility.ts";
 import { decideInfraRetry } from "./infra.ts";
+import { beforeModelRun } from "./model_run_limit.ts";
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
 import { maybeQueuePiBodyOnlyReview } from "./pi_body_only_review.ts";
 import { checkAndCatchUpPiConflict, checkPiConflictNoChanges } from "./pi_conflict_catchup.ts";
@@ -1009,6 +1010,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       scope,
       role,
       lease,
+      admitAttempt: () => beforeModelRun(),
       ...piCreditHopCallbacks(piCredit),
       invoke: async (route, ctx) => {
         const deps = await depsForRoute(route, ctx.sessionId, opts.seams);
@@ -2113,6 +2115,7 @@ export async function runPiWorkerJob(
       scope,
       role,
       lease,
+      admitAttempt: () => beforeModelRun(),
       ...piCreditHopCallbacks(piCredit),
       beforeRetry: async ({ previous }) => {
         // A credit rejection also needs a verified clean checkout + fresh store;
