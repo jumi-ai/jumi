@@ -41,7 +41,12 @@ import { isEngineTempPath, porcelainPaths } from "./claimed_worktree.ts";
 import { type Engine, EngineFailedError, throwIfEngineFailed } from "./engine.ts";
 import { registeredEngine } from "./engine_dispatch.ts";
 import { ensureEngineScratchIgnored } from "./engine_scratch.ts";
-import { createEvalGoSpendCapture, type EvalGoRequestReceipt, evalSpendFromGoReceipts } from "./eval_go_spend.ts";
+import {
+  createEvalGoSpendCapture,
+  type EvalGoRequestReceipt,
+  type EvalSpendDiagnostic,
+  evalSpendFromGoReceipts,
+} from "./eval_go_spend.ts";
 import {
   EVAL_BUDGET_EXHAUSTED_REASON,
   EVAL_BUDGET_UNMEASURABLE_REASON,
@@ -82,6 +87,7 @@ import {
   writeEvalRehearsalResults,
   writeEvalResultsFiles,
 } from "./eval_rehearsal.ts";
+import { collectEvalGoSpend } from "./eval_spend_diagnostic.ts";
 import { buildPiAttemptStamp, normalizePiAttemptUsage } from "./pi_attempt.ts";
 import { runPiHop } from "./pi_hop.ts";
 import { piGoMissingKeyMessage, resolvePiGoApiKey } from "./pi_opencode_go.ts";
@@ -150,6 +156,8 @@ export interface ReviewEvalRecord {
   usage: unknown;
   spendUsd: number | null;
   spendSource: EvalSpendSource;
+  /** Raw unknown-spend explanation; present only when receipt capture ran and spend is null. */
+  spendDiagnostic?: EvalSpendDiagnostic;
   inconclusiveReason?: string;
   jobReason?: string;
   imageDigest: string | null;
@@ -960,8 +968,11 @@ export async function runReviewEvalCase(opts: RunReviewEvalCaseOptions): Promise
 export async function runReviewEvalCasePi(opts: RunReviewEvalCaseOptions): Promise<ReviewEvalRecord> {
   const log = opts.logger ?? (() => undefined);
   const started = Date.now();
+  let captureRan = false;
+  let spendDiagnostic: EvalSpendDiagnostic | undefined;
   const finish = (partial: Omit<ReviewEvalRecord, "durationMs">): ReviewEvalRecord => ({
     ...partial,
+    ...(captureRan && partial.spendUsd === null && spendDiagnostic ? { spendDiagnostic } : {}),
     durationMs: Date.now() - started,
   });
   const deployment = opts.piDeployment ?? loadEvalPiDeployment();
@@ -1183,6 +1194,7 @@ export async function runReviewEvalCasePi(opts: RunReviewEvalCaseOptions): Promi
         } else {
           const previousFetch = globalThis.fetch;
           const capture = createEvalGoSpendCapture(previousFetch);
+          captureRan = true;
           globalThis.fetch = capture.fetch;
           let hop: Awaited<ReturnType<typeof runPiHop>>;
           try {
@@ -1233,11 +1245,9 @@ export async function runReviewEvalCasePi(opts: RunReviewEvalCaseOptions): Promi
             });
           } finally {
             globalThis.fetch = previousFetch;
-            try {
-              goReceipts = await capture.receipts();
-            } catch {
-              goReceipts = [];
-            }
+            const captured = await collectEvalGoSpend(capture);
+            goReceipts = captured.receipts;
+            spendDiagnostic = captured.spendDiagnostic;
           }
           piFlags = { tokenComplete: hop.result?.tokenComplete, allowanceComplete: hop.result?.allowanceComplete };
           if (hop.status !== "ok" || !hop.result) {
@@ -1611,7 +1621,7 @@ export async function runReviewEval(opts: RunReviewEvalOptions): Promise<ReviewE
   if (unmeasurable) {
     if (spendFile) await writeEvalSpendUnmeasurable(spendFile);
     throw new Error(
-      `eval budget unmeasurable: a run reported neither an allowance figure nor stated usage, so --budget-usd ${budgetUsd} cannot be enforced`
+      `eval budget unmeasurable: incomplete spend evidence from a run (token counts may be partial), so --budget-usd ${budgetUsd} cannot be enforced`
     );
   }
   if (spendFile) await writeEvalSpendFile(spendFile, spendSoFar);
@@ -1642,8 +1652,9 @@ is just that endpoint.
 --budget-usd <n> stops starting new runs once spend reaches the budget; a run
 already in progress is never killed, so the overshoot is at most one run.
 Runs never started record inconclusive with inconclusiveReason
-budget-exhausted (a run with no allowance figure and no stated usage instead
-stops with budget-unmeasurable and a non-zero exit). Spend prefers the
+budget-exhausted; a run with incomplete spend evidence (missing or unusable
+allowance and possibly partial token counts) instead stops with
+budget-unmeasurable and a non-zero exit. Spend prefers the
 provider's opencode.allowance figure, else a conservative list-price estimate
 for muse-spark-1.3-contributor ($0.10/1M input incl. cached input, $0.20/1M
 output incl. reasoning). --spend-file <path> shares one budget across evals:
@@ -1827,7 +1838,7 @@ async function main(): Promise<void> {
     .join(" ");
   console.log(`[review-eval] done: ${records.length} records -> ${args.out}/results.jsonl${budgetSuffix} ${summary}`);
   if (records.some((r) => r.inconclusiveReason === EVAL_BUDGET_UNMEASURABLE_REASON)) {
-    throw new Error("eval budget unmeasurable: a run reported neither an allowance figure nor stated usage");
+    throw new Error("eval budget unmeasurable: incomplete spend evidence from a run (token counts may be partial)");
   }
 }
 
