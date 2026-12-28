@@ -2341,15 +2341,31 @@ describe("publication order 1-6 and half-finished holds over HTTP fakes", () => 
       },
       async ({ state, base, dir, target }) => {
         seedReservation(state, { version: "v1.0.1", sha: target });
-        seedReservation(state, { version: "v1.0.2", sha: target, runId: "43" });
+        // The higher release carries its own tested digests, distinct from
+        // the older reservation's, so `latest` sitting on the higher
+        // digests is not already exact for the older finish: without the
+        // selection veto its step 6 would PUT `latest` back to the older
+        // (v1.0.1) digests and demote it.
+        seedReservation(state, {
+          version: "v1.0.2",
+          sha: target,
+          runId: "43",
+          reviewerDigest: otherDigest,
+          workerDigest: thirdDigest,
+        });
+        seedManifest(state, reviewerImage, otherDigest, otherBody);
+        seedManifest(state, workerImage, thirdDigest, thirdBody);
+        seedManifest(state, reviewerImage, "v1.0.2", otherBody);
+        seedManifest(state, workerImage, "v1.0.2", thirdBody);
         state.releases.set("v1.0.2", {
           tag_name: "v1.0.2",
           draft: false,
-          body: `- reviewer: \`${reviewerImage}@${reviewerDigest}\`\n- worker: \`${workerImage}@${workerDigest}\`\n`,
+          body: `- reviewer: \`${reviewerImage}@${otherDigest}\`\n- worker: \`${workerImage}@${thirdDigest}\`\n`,
         });
-        // The higher release's aliases are exact, so it is complete and not a candidate.
-        seedManifest(state, reviewerImage, "latest", reviewerBody);
-        seedManifest(state, workerImage, "latest", workerBody);
+        // The higher release's aliases are exact at its own digests, so it
+        // is complete and not a candidate.
+        seedManifest(state, reviewerImage, "latest", otherBody);
+        seedManifest(state, workerImage, "latest", thirdBody);
         // Selection list shows v1.0.2; both publication lists in the older finish end below v1.0.1.
         state.releaseListScript = [[rel("v1.0.2")], [rel("v1.0.0")], [rel("v1.0.0")]];
         state.calls.length = 0;
@@ -2361,11 +2377,13 @@ describe("publication order 1-6 and half-finished holds over HTTP fakes", () => 
         const outcome = JSON.parse(result.stdout) as { kind: string; resumed: Array<{ version: string }> };
         expect(outcome.kind).toBe("clear");
         expect(outcome.resumed.map((entry) => entry.version)).toEqual(["v1.0.1"]);
-        // The older Release completes, with no alias PUTs in this invocation.
+        // The older Release completes, with no alias PUTs in this invocation:
+        // `latest` stays on the higher release's digests, never demoted to
+        // the older reservation's.
         expect(state.releases.has("v1.0.1")).toBe(true);
         expect(state.calls.some((c) => c.method === "PUT" && c.url.includes("/manifests/latest"))).toBe(false);
-        expect(state.manifests.get(`${repoOf(reviewerImage)}@latest`)?.body).toBe(reviewerBody);
-        expect(state.manifests.get(`${repoOf(workerImage)}@latest`)?.body).toBe(workerBody);
+        expect(state.manifests.get(`${repoOf(reviewerImage)}@latest`)?.body).toBe(otherBody);
+        expect(state.manifests.get(`${repoOf(workerImage)}@latest`)?.body).toBe(thirdBody);
       }
     );
   });
