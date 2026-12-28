@@ -25,9 +25,6 @@ import { randomUUID } from "node:crypto";
  * failures with mismatches) still parse: their count becomes the retry
  * count (preserving backoff timing) and the mismatch count restarts at
  * zero, so a legacy read-error history cannot spend the warning budget.
- * The four-field candidate marker
- * (`<mismatches>:<firstFailAt>:<retries>:<firstRetryAt>`, whose two
- * timestamps were always equal) also still parses.
  *
  * Reuses the automerge-reconcile obligation pattern: one row per PR,
  * cause-idempotent requests, monotonic generations, lease + generation fence.
@@ -350,19 +347,6 @@ export function parsePushMarker(retryMarker: string | null): PushMarker | undefi
       return undefined;
     }
     if (!Number.isFinite(firstAt)) return undefined;
-    return { mismatchCount, retryCount, firstAt };
-  }
-  if (parts.length === 4) {
-    // Candidate four-field marker (`mismatches:firstFailAt:retries:firstRetryAt`):
-    // the two timestamps were always identical, so `firstAt` is the first.
-    const mismatchCount = Number(parts[0]);
-    const firstAt = Number(parts[1]);
-    const retryCount = Number(parts[2]);
-    const firstRetryAt = Number(parts[3]);
-    if (!Number.isFinite(mismatchCount) || mismatchCount < 0 || !Number.isFinite(retryCount) || retryCount < 0) {
-      return undefined;
-    }
-    if (!Number.isFinite(firstAt) || !Number.isFinite(firstRetryAt)) return undefined;
     return { mismatchCount, retryCount, firstAt };
   }
   if (parts.length !== 2) return undefined;

@@ -40,12 +40,7 @@ import {
   type QueuedCiWaitPendingRow,
   type QueuedCiWaitScanOptions,
 } from "./ci_wait_row_store.ts";
-import {
-  githubRateLimitResetAtMs,
-  githubRateLimitRetryAfterMs,
-  isGithubRateLimitError,
-  isGithubRateLimitWaitError,
-} from "./github_rate_limit.ts";
+import { githubRateLimitDelayMs } from "./github_rate_limit.ts";
 import type { ActionJob, Check } from "./ports.ts";
 import {
   classifyPrLifecycle,
@@ -224,25 +219,6 @@ class InvalidCiEvidenceError extends Error {
   }
 }
 
-/** Delay a stated GitHub rate limit asks for (reset/Retry-After), if any. */
-export function githubLimitDelayMs(err: unknown, nowMs: number): number | undefined {
-  if (isGithubRateLimitWaitError(err)) {
-    const resetDelay = err.resetAtMs != null ? Math.max(0, err.resetAtMs - nowMs) : 0;
-    const wait = Math.max(Number.isFinite(err.backoffMs) ? err.backoffMs : 0, resetDelay);
-    return wait > 0 ? wait : undefined;
-  }
-  if (!isGithubRateLimitError(err)) return undefined;
-  const retry = githubRateLimitRetryAfterMs(err, nowMs);
-  if (retry !== undefined && retry > 0) return retry;
-  const reset = githubRateLimitResetAtMs(err);
-  if (reset !== undefined) {
-    const delay = Math.max(0, reset - nowMs);
-    return delay > 0 ? delay : undefined;
-  }
-  // Secondary limits without headers: upstream asks for at least one minute.
-  return 60_000;
-}
-
 function validateCheckList(value: unknown, label: string, allowedStates: Set<string> = CHECK_STATES): Check[] {
   if (!Array.isArray(value)) throw new InvalidCiEvidenceError(`${label} is not a list`);
   for (const item of value) {
@@ -398,7 +374,7 @@ function githubRateLimitBackoffFor(deps: CiWaitRecoveryDeps): boolean {
 
 function deferOutcome(reason: string, err?: unknown, nowMs?: number, githubRateLimitBackoff = true): ProbeOutcome {
   const delayMs =
-    githubRateLimitBackoff && err !== undefined && nowMs !== undefined ? githubLimitDelayMs(err, nowMs) : undefined;
+    githubRateLimitBackoff && err !== undefined && nowMs !== undefined ? githubRateLimitDelayMs(err, nowMs) : undefined;
   return { action: "reschedule", log: reason, ...(delayMs !== undefined ? { delayMs } : {}) };
 }
 

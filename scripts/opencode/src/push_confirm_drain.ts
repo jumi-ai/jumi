@@ -1,7 +1,6 @@
-import { githubLimitDelayMs } from "./ci_wait_recovery.ts";
 import type { ServiceConfig } from "./config.ts";
 import { logDiagnostic } from "./diagnostics.ts";
-import { githubRateLimitResetAtMs, isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
+import { githubRateLimitDelayMs } from "./github_rate_limit.ts";
 import type { ReviewApi } from "./ports.ts";
 import { pushConfirmExhaustedMessage } from "./push_confirm.ts";
 import { classifyPushPr } from "./push_confirm_pr.ts";
@@ -113,24 +112,6 @@ export async function drainPushConfirm(
   return summary;
 }
 
-/**
- * Latest stated GitHub rate-limit deadline for this error, on GitHub only:
- * the larger of the ci-wait recovery delay and any stated reset, even
- * beyond the 30-minute retry cap. Only an actual rate-limit error counts:
- * the GitHub client attaches `x-ratelimit-reset` info to every non-OK
- * response, so an ordinary 404/403/500 carrying that header must keep the
- * standard backoff (capped at 30 minutes) instead of inheriting the reset.
- */
-function rateLimitDelayMs(config: ServiceConfig, err: unknown, nowMs: number): number | undefined {
-  if (config.forge !== "github") return undefined;
-  if (!isGithubRateLimitError(err) && !isGithubRateLimitWaitError(err)) return undefined;
-  const base = githubLimitDelayMs(err, nowMs);
-  const reset = githubRateLimitResetAtMs(err);
-  const resetDelay = reset !== undefined ? Math.max(0, reset - nowMs) : 0;
-  const delay = Math.max(base ?? 0, resetDelay);
-  return delay > 0 ? delay : undefined;
-}
-
 async function processPushRow(
   store: ReviewJobStore,
   api: ReviewApi,
@@ -162,7 +143,10 @@ async function processPushRow(
       row.generation,
       message,
       now(),
-      err !== undefined ? rateLimitDelayMs(config, err, now()) : undefined
+      // GitHub only: `githubRateLimitDelayMs` returns undefined for
+      // non-rate-limit errors (e.g. a 404 merely carrying a reset header),
+      // so they keep the standard backoff instead of inheriting the reset.
+      err !== undefined && config.forge === "github" ? githubRateLimitDelayMs(err, now()) : undefined
     );
     if (settled === "rearmed" || settled === "lost") {
       logger(`push confirm ${settled} ${coords} generation=${row.generation}`);

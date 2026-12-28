@@ -24,9 +24,10 @@ describe("push-confirm retry marker", () => {
     expect(nextPushMarker(first, "inconclusive", 9_000)).toEqual({ mismatchCount: 1, retryCount: 2, firstAt: 1_000 });
   });
 
-  test("legacy two-field and candidate four-field markers stay compatible", () => {
+  test("legacy two-field markers stay compatible", () => {
     expect(parsePushMarker("push-confirm:3:1000")).toEqual({ mismatchCount: 0, retryCount: 3, firstAt: 1_000 });
-    expect(parsePushMarker("push-confirm:2:555:5:555")).toEqual({ mismatchCount: 2, retryCount: 5, firstAt: 555 });
+    // The four-field shape was never written by a deployed version.
+    expect(parsePushMarker("push-confirm:2:555:5:555")).toBeUndefined();
     expect(parsePushMarker("push-confirm:0:1000")).toBeUndefined();
     expect(parsePushMarker("push-confirm:2:5")).toEqual({ mismatchCount: 0, retryCount: 2, firstAt: 5 });
     expect(parsePushMarker("push-confirm:1:2:3:4:5")).toBeUndefined();
