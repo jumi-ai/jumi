@@ -34,7 +34,10 @@ function closedForge() {
 describe("board repair-recovery local snapshot (#1576)", () => {
   test("one lookup per distinct card, duplicate skipped, unreadable kept", async () => {
     const store = new MemoryReviewJobStore();
-    await store.enqueue(makeJob({ delivery: "d-repair-review-7", prNumber: 7, headSha: "abc123" }));
+    // synchronize avoids recording an enqueue-time reopen that could share this test's millisecond with repairStart.
+    await store.enqueue(
+      makeJob({ delivery: "d-repair-review-7", action: "synchronize", prNumber: 7, headSha: "abc123" })
+    );
     const leased = await store.lease("worker", 60_000);
     if (!leased) throw new Error("expected a review lease");
     await store.saveResult(leased.id, "worker", { kind: "error", error: "boom" });
