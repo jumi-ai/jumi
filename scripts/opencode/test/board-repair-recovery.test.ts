@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { createBoardFetchHandler, PEER_FORGE, renderBoardPage } from "../src/board.ts";
+import { buildBoardGroups, createBoardFetchHandler, PEER_FORGE, renderBoardPage } from "../src/board.ts";
 import { BOARD_MCP_REPAIR_TOOL_NAME } from "../src/board_mcp.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
+import { makeJob } from "./fixtures.ts";
 
 const EDGE_HEADERS = { "X-Forwarded-User": "operator" };
 const READ_TOKEN = "repair-read-token";
@@ -29,6 +30,77 @@ function closedForge() {
     reopenPullRequest: async () => ({}),
   };
 }
+
+describe("board repair-recovery local snapshot (#1576)", () => {
+  test("one lookup per distinct card, duplicate skipped, unreadable kept", async () => {
+    const store = new MemoryReviewJobStore();
+    // synchronize avoids recording an enqueue-time reopen that could share this test's millisecond with repairStart.
+    await store.enqueue(
+      makeJob({ delivery: "d-repair-review-7", action: "synchronize", prNumber: 7, headSha: "abc123" })
+    );
+    const leased = await store.lease("worker", 60_000);
+    if (!leased) throw new Error("expected a review lease");
+    await store.saveResult(leased.id, "worker", { kind: "error", error: "boom" });
+    await store.markPublished(leased.id, "worker", { state: "failed", reason: "boom" });
+    await store.sits.remember("kirmanak", "demo", 7, "repo-mutex");
+    await store.sits.remember("kirmanak", "demo", 8, "repo-mutex");
+    await store.sits.remember("kirmanak", "demo", 9, "repo-mutex");
+
+    const prLookups: number[] = [];
+    const issueLookups: number[] = [];
+    const forgeApi = {
+      getPR: async (_o: string, _r: string, number: number) => {
+        prLookups.push(number);
+        return number === 7 ? { number, state: "closed", merged: true } : { number, state: "open", merged: false };
+      },
+      getIssue: async (_o: string, _r: string, number: number) => {
+        issueLookups.push(number);
+        if (number === 8) throw new Error("forge down");
+        return number === 9 ? { number, state: "closed" } : { number, state: "open" };
+      },
+      getRepo: async () => ({ default_branch: "main" }),
+      closePullRequest: async () => ({}),
+      reopenPullRequest: async () => ({}),
+    };
+    const handler = createBoardFetchHandler({
+      store,
+      forge: "gitea",
+      forgeApi: forgeApi as never,
+      getGrantNotice: () => undefined,
+      logger: () => {},
+    });
+
+    const before = await buildBoardGroups(store, "gitea");
+    const review = before.needs_kick.find((item) => item.number === 7 && item.kind === "review");
+    expect(review?.kick).toBeDefined();
+    expect(
+      before.sitting
+        .filter((item) => item.reason === "repo-mutex")
+        .map((item) => item.number)
+        .sort()
+    ).toEqual([7, 8, 9]);
+    const rowCount = store.rows.length;
+    const kickLog = await store.listKickLog(100);
+
+    const res = await handler(repairRequest({ forge: "gitea" }));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body).toMatchObject({ ok: true, checked: 3, suppressed: 2, skipped: 1 });
+    expect(prLookups).toEqual([7]);
+    expect(issueLookups.filter((number) => number === 8)).toHaveLength(1);
+    expect(issueLookups.filter((number) => number === 9)).toHaveLength(1);
+    expect(issueLookups).toHaveLength(2);
+
+    const after = await buildBoardGroups(store, "gitea");
+    expect(after.needs_kick).toHaveLength(0);
+    expect(after.sitting.map((item) => ({ number: item.number, reason: item.reason }))).toEqual([
+      { number: 8, reason: "repo-mutex" },
+    ]);
+    expect(store.rows).toHaveLength(rowCount);
+    expect(store.rows.some((row) => row.state === "queued" || row.state === "leased")).toBe(false);
+    expect(await store.listKickLog(100)).toEqual(kickLog);
+  });
+});
 
 describe("board repair-recovery page control (#1293)", () => {
   test("button confirm, success and error paths", async () => {

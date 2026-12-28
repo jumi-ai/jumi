@@ -9,7 +9,12 @@
  * back into `board.ts`.
  */
 
-import { repairRecoveryBoardSnapshot } from "./board_recovery_closure.ts";
+import {
+  type RecoveryForge,
+  type RepairRecoveryInput,
+  type RepairRecoverySnapshot,
+  repairRecoveryBoardSnapshot,
+} from "./board_recovery_closure.ts";
 import { errorMessage } from "./util/error.ts";
 
 type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
@@ -90,7 +95,7 @@ export interface RepairHopOpts {
   peerForge?: string;
   repairPath?: string;
   maxBytes?: number;
-  loadGroups: (store: unknown, forge: string, scope: unknown) => Promise<{ sitting: unknown[]; needs_kick: unknown[] }>;
+  loadGroups: (store: unknown, forge: string, scope: unknown) => Promise<RepairRecoverySnapshot>;
   isOriginAllowed: (request: Request) => boolean;
 }
 
@@ -98,7 +103,7 @@ export interface RepairHopOpts {
 export async function runLocalRepair(
   store: unknown,
   logger: (m: string) => void,
-  forgeApi: unknown,
+  forgeApi: RecoveryForge | undefined,
   opts: { actor: string; localForge: string; scope?: unknown; loadGroups: RepairHopOpts["loadGroups"] }
 ): Promise<Response> {
   if (!forgeApi) {
@@ -111,12 +116,13 @@ export async function runLocalRepair(
   });
   if (!groups) return repairJson(503, { error: "queue unavailable" });
   try {
-    const result = await repairRecoveryBoardSnapshot({
+    const input: RepairRecoveryInput = {
       sits: (store as { sits: unknown }).sits,
       forge: forgeApi,
       snapshot: { sitting: groups.sitting, needs_kick: groups.needs_kick },
       localForge: opts.localForge,
-    });
+    };
+    const result = await repairRecoveryBoardSnapshot(input);
     logger(
       `recovery repair actor=${opts.actor} forge=${opts.localForge} checked=${result.checked} suppressed=${result.suppressed} skipped=${result.skipped}`
     );
@@ -209,7 +215,7 @@ export async function handleBoardRecoveryRepair(
   request: Request,
   store: unknown,
   logger: (m: string) => void,
-  forgeApi: unknown,
+  forgeApi: RecoveryForge | undefined,
   opts: RepairHopOpts
 ): Promise<Response> {
   if (request.method !== "POST") return repairJson(405, { error: "method not allowed" });

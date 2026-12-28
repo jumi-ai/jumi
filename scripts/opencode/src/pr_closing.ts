@@ -17,10 +17,11 @@ export const POST_MERGE_HEADING = "Post-merge checks:";
  */
 export function isCiOnlyRemainingItem(item: string): boolean {
   const lower = item.toLowerCase();
-  if (lower.includes("bun run ci") || lower.includes("test:pg") || lower.includes("gitea actions")) return true;
-  if (lower.includes("ci green") || (lower.includes("ci") && lower.includes("green"))) return true;
-  if (lower.trim() === "ci" || (lower.includes("full") && lower.includes("ci"))) return true;
-  if (lower.includes("forge") && lower.includes("ci")) return true;
+  const hasCi = /\bci\b/.test(lower);
+  if (/\bbun run ci\b/.test(lower) || lower.includes("test:pg") || lower.includes("gitea actions")) return true;
+  if (hasCi && lower.includes("green")) return true;
+  if (lower.trim() === "ci" || (lower.includes("full") && hasCi)) return true;
+  if (lower.includes("forge") && hasCi) return true;
   if ((lower.includes("bun run") || lower.includes("bun test")) && (lower.includes("postgres") || /\bpg\b/.test(lower)))
     return true;
   // A postgres/pg mention is CI-only only when it names running the check on the forge,
@@ -29,8 +30,7 @@ export function isCiOnlyRemainingItem(item: string): boolean {
     if (lower.includes("forge") && (lower.includes("pass") || lower.includes("green") || lower.includes("run")))
       return true;
     return (
-      lower.includes("ci") &&
-      (lower.includes("pass") || lower.includes("green") || lower.includes("run") || lower.includes("forge"))
+      hasCi && (lower.includes("pass") || lower.includes("green") || lower.includes("run") || lower.includes("forge"))
     );
   }
   return false;
