@@ -10,7 +10,8 @@
  * the exact stored bytes, never invented constants.
  *
  * The allocation tests' hostile knobs (`refCreateRace`,
- * `onRefCreated`, `releaseCreateError`, `releaseListHtmlAfterOkCalls`)
+ * `onRefCreated`, `releaseCreateError`, `releaseListHtmlAfterOkCalls`,
+ * `releaseListScript`)
  * and the Actions run/artifact routes live here as optional state so
  * this fake stays the one place to edit when a GHCR/GitHub route or
  * digest-header behavior changes; the rehearsal extras (`events`,
@@ -93,6 +94,12 @@ export interface FakeReleaseRemote {
   releaseCreateError?: { status: number; body: string } | null;
   /** When set, GET /releases answers this body with 200 after that many successful list responses (finish-path invalid-JSON probe). */
   releaseListHtmlAfterOkCalls?: { okCalls: number; body: string } | null;
+  /** Scripted release-list snapshots, one per paginated list invocation: each page-1 GET consumes the next entry (later pages of that invocation serve the rest of the same snapshot); a `null` entry — or an exhausted script — falls back to the stored releases. Lets a test show a higher Release during reservation selection / the first publication list and a stale list afterwards, in call order. */
+  releaseListScript?: Array<Array<{ tag_name: string; draft: boolean }> | null> | null;
+  /** Index of the next `releaseListScript` entry a page-1 list GET consumes. */
+  releaseListScriptIndex?: number;
+  /** Snapshot serving the current scripted list invocation, or undefined for the stored releases. */
+  releaseListScriptActive?: Array<{ tag_name: string; draft: boolean }>;
 }
 
 export function createFakeReleaseRemote(): FakeReleaseRemote {
@@ -113,6 +120,9 @@ export function createFakeReleaseRemote(): FakeReleaseRemote {
     onRefCreated: null,
     releaseCreateError: null,
     releaseListHtmlAfterOkCalls: null,
+    releaseListScript: null,
+    releaseListScriptIndex: 0,
+    releaseListScriptActive: undefined,
   };
 }
 
@@ -311,7 +321,17 @@ export async function handleFakeReleaseRequest(remote: FakeReleaseRemote, req: R
     }
     const perPage = Number(url.searchParams.get("per_page") ?? "100");
     const page = Number(url.searchParams.get("page") ?? "1");
-    const entries = [...remote.releases.values()];
+    if (remote.releaseListScript) {
+      if (page === 1) {
+        const index = remote.releaseListScriptIndex ?? 0;
+        const scripted = index < remote.releaseListScript.length ? remote.releaseListScript[index] : null;
+        remote.releaseListScriptIndex = index + 1;
+        remote.releaseListScriptActive = scripted ?? undefined;
+      }
+    }
+    const entries: Array<{ tag_name: string; draft: boolean }> = remote.releaseListScriptActive ?? [
+      ...remote.releases.values(),
+    ];
     return jsonResponse(entries.slice((page - 1) * perPage, page * perPage));
   }
   if (path.endsWith("/releases") && method === "POST") {
