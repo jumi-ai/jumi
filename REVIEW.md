@@ -125,6 +125,7 @@ Renovate PRs automerge behind the required checks, so this review is their only 
 ## strict_refresh_terminal.ts, ports.ts, api.ts, github_api.ts
 
 - For strict-refresh admit-next, follow the SHA through `getBranchHeadSha` on both forges. The `getBranch` fake must return protection only; test that an unreadable tip defers the obligation rather than hammering the next tick.
+- Backoff can hide a dead strict-refresh target. For a free slot, either proof is enough: the forge confirms the branch is absent, or a complete open-PR list has no PR on that base. Test that each one stops an unknown-policy push from recording `admit-next` and retires a due one, and that inconclusive reads keep it (#1376).
 
 ## scripts/opencode/test/**
 
