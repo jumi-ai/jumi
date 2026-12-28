@@ -81,6 +81,7 @@ function noActionText(item) {
   const kind = attentionKind(item);
   if (kind === "running") return "Running — no board action";
   if (kind === "queued") return "Queued — no board action";
+  if (kind === "implement-failure") return "Past failure — no board action";
   if (kind === "needs-person" || item.reason === "conflict-ignored") return rowStatusLineText(item);
   return "Waiting — no board action";
 }
@@ -186,6 +187,7 @@ function renderNeeds(groups, data, forge) {
   const defs = [
     { key: "exec-failure", title: "Review execution failed", why: "Requeue the same commit; prose stays in detail." },
     { key: "followup-failure", title: "Follow-up execution failed", why: "Queue follow-up again on the same commit; prose stays in detail." },
+    { key: "implement-failure", title: "Implement execution failed", why: "Recent failed implement; this past failure has no board action." },
     { key: "verdict", title: "Published findings", why: "A failing verdict was published; requeue reruns the review on the same commit." },
     { key: "stuck-recovery", title: "Stuck recovery", why: "Clear the latch and queue follow-up or conflict resolution." },
     { key: "blocked", title: "Dependency wait", why: "Re-check dependencies and queue implement when unblocked." },
@@ -198,6 +200,7 @@ function renderNeeds(groups, data, forge) {
     if (def.key === "answer-needed") items = waitingMaintainer;
     else if (def.key === "exec-failure") items = needs.filter((i) => attentionKind(i) === "exec-failure");
     else if (def.key === "followup-failure") items = needs.filter((i) => attentionKind(i) === "followup-failure");
+    else if (def.key === "implement-failure") items = needs.filter((i) => attentionKind(i) === "implement-failure");
     else if (def.key === "verdict") items = needs.filter((i) => attentionKind(i) === "verdict");
     else if (def.key === "stuck-recovery") items = needs.filter((i) => attentionKind(i) === "stuck-recovery");
     else if (def.key === "blocked") items = needs.filter((i) => attentionKind(i) === "blocked");

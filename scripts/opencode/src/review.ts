@@ -65,6 +65,8 @@ import {
   buildNoFindingsWritePrompt,
   buildNoTrailerWritePrompt,
   buildPROpenedPrompt,
+  ciResultsForPrompt,
+  type PROpenedPromptOptions,
 } from "./prompt.ts";
 import type { ProvenanceLookup, ProvenanceStore } from "./provenance.ts";
 import { isQuotaError, isQuotaText, isQuotaWaitError, quotaStuckReasonForText } from "./quota.ts";
@@ -2338,7 +2340,7 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
     }
   }
 
-  let ciResults: { headSha: string; checks: CiCheckSummary[]; pendingOptional?: readonly string[] } | undefined;
+  let ciResults: PROpenedPromptOptions["ciResults"];
   if (opts.inspectOtherChecks !== false) {
     let ci: CiInspection;
     let ciWait: CiGateWait = "required";
@@ -2388,20 +2390,9 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
         log(`${opts.owner}/${opts.repo}#${opts.prNumber} body-only review runs despite: ${ciSkip}`);
       } else return { status: "skipped", reason: ciSkip };
     }
-    if (ci.checks.length > 0)
-      ciResults = {
-        headSha: reviewedHeadSha,
-        checks: ci.checks,
-        ...(ci.pendingOptional.length > 0 ? { pendingOptional: ci.pendingOptional } : {}),
-      };
-  } else if (opts.ciChecks && opts.ciChecks.length > 0) {
-    ciResults = {
-      headSha: opts.ciHeadSha ?? reviewedHeadSha,
-      checks: opts.ciChecks,
-      ...(opts.ciPendingOptional && opts.ciPendingOptional.length > 0
-        ? { pendingOptional: opts.ciPendingOptional }
-        : {}),
-    };
+    ciResults = ciResultsForPrompt(reviewedHeadSha, ci.checks, ci.pendingOptional);
+  } else {
+    ciResults = ciResultsForPrompt(opts.ciHeadSha ?? reviewedHeadSha, opts.ciChecks, opts.ciPendingOptional);
   }
 
   // Opt-in random-start distribution: exclusions first, then uniformly pick a

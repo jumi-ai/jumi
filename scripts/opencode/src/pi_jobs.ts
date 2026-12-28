@@ -190,6 +190,7 @@ import { buildPiWorkerPromptWithVerify, invokePiWorkerWithVerify, loadPiVerifyFo
 import type { PiWorkerIntent } from "./pi_worker.ts";
 import { loadPiWorkerReviewRulesForJob } from "./pi_worker_review_rules.ts";
 import type { IssueApi, Pull, ReviewApi } from "./ports.ts";
+import { ciResultsForPrompt } from "./prompt.ts";
 import type { ProvenanceCollector, ProvenanceStore } from "./provenance.ts";
 import { decideQuotaRetry, type QuotaWaitDecision, QuotaWaitError } from "./quota.ts";
 import type { CiGateWait } from "./repo_settings.ts";
@@ -1001,7 +1002,16 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       log(`pi scope unavailable for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${errorMessage(err)}`);
       piScopeAddition = "";
     }
-    const piReviewUserPrompt = `${piReviewPrompt(pr, opts.headSha, files, noCiNote)}${piScopeAddition}`;
+    // Every route the hop tries receives this one prompt, so the inspected
+    // checks (already read above for the CI gate) ride the first attempt
+    // and any fallback attempt alike, with no extra forge read or log text.
+    const piReviewUserPrompt = `${piReviewPrompt(
+      pr,
+      opts.headSha,
+      files,
+      noCiNote,
+      ciResultsForPrompt(opts.headSha, ciChecks, ciPendingOptional)
+    )}${piScopeAddition}`;
     const role: PiAttemptRole = "review";
     const creditObservations: PiJobCreditExhaustedObservation[] = [];
     const hop = await runPiHop({

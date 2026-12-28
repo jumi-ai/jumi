@@ -31,6 +31,7 @@ import {
   listTerminalFollowUpsMemory,
   listTerminalFollowUpsPg,
   listTerminalImplementsMemory,
+  listTerminalImplementsPg,
   listTerminalReviewsMemory,
   memoryFollowUpKickAccess,
   pgFollowUpKickAccess,
@@ -704,7 +705,7 @@ export interface ReviewJobStore extends modelRunLimit.ModelRunCapacityStore {
   listInflight(limit?: number): Promise<ReviewJobRecord[]>;
   /** Terminal review rows for the operator board requeue kick. No forge calls. Throws when the ledger is down. */
   listTerminalReviews(limit?: number): Promise<ReviewJobRecord[]>;
-  /** Terminal implement rows for the operator board blocked kick. No forge calls. Throws when the ledger is down. */
+  /** Latest implement attempt per local issue (all states) for the operator board. No forge calls. Throws when the ledger is down. */
   listTerminalImplements?(limit?: number): Promise<ReviewJobRecord[]>;
   /** Latest terminal follow-up row per pull for the operator board failed-follow-up kick. No forge calls. Throws when the ledger is down. */
   listTerminalFollowUps?(limit?: number): Promise<ReviewJobRecord[]>;
@@ -6593,15 +6594,7 @@ export class PgReviewJobStore implements ReviewJobStore {
   }
 
   async listTerminalImplements(limit?: number): Promise<ReviewJobRecord[]> {
-    const cap =
-      limit === undefined ? undefined : Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), 500) : 200;
-    const rows = asRows<ReviewJobRow>(
-      await this.sql.unsafe(
-        `SELECT * FROM (SELECT DISTINCT ON (lower(owner), lower(repo), COALESCE(issue_number, pr_number)) * FROM review_jobs WHERE kind = 'implement' AND state IN ('succeeded', 'skipped') ORDER BY lower(owner), lower(repo), COALESCE(issue_number, pr_number), id DESC) t ORDER BY id DESC${cap === undefined ? "" : " LIMIT $1"}`,
-        cap === undefined ? [] : [cap]
-      )
-    );
-    return rows.map(mapRow);
+    return listTerminalImplementsPg(this.sql, limit, mapRow);
   }
 
   async listTerminalFollowUps(limit?: number): Promise<ReviewJobRecord[]> {

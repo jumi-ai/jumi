@@ -13,6 +13,7 @@ import {
 import { FOLLOWUP_REQUEUE_KICK_EFFECT, failedFollowUpKickItems } from "./board_failed_followup.ts";
 import { BOARD_FIRST_SCREEN_SCRIPT } from "./board_first_screen_page.ts";
 import { BOARD_FORGE_SCRIPT } from "./board_forge_page.ts";
+import { latestImplementIssues, planImplementFailures } from "./board_implement_failures.ts";
 import { BOARD_LISTS_SCRIPT } from "./board_lists_page.ts";
 import {
   applyMaintainerWaitDecoration,
@@ -381,6 +382,7 @@ function primaryNumber(row: ReviewJobRecord): number {
 export type BoardAttentionKind =
   | "exec-failure"
   | "followup-failure"
+  | "implement-failure"
   | "verdict"
   | "stuck-recovery"
   | "blocked"
@@ -403,6 +405,7 @@ export function boardAttentionKindOf(item: BoardItem): BoardAttentionKind {
   if (reason === "strict-refresh-needs-kick" || reason === "push-unregistered") return "needs-person";
   if (isDismissalSitReason(reason)) return "dismissal";
   if (item.failingVerdict === true) return "verdict";
+  if (reason === "implement failed") return "implement-failure";
   if (reason === "follow-up failed" || item.kick?.effect === FOLLOWUP_REQUEUE_KICK_EFFECT) return "followup-failure";
   if (item.kick?.effect === REQUEUE_KICK_EFFECT) return "exec-failure";
   // Requeue rows without the exact effect string (peer payloads, older
@@ -473,6 +476,7 @@ function sitItem(
 export interface BoardStore {
   listInflight(limit?: number): Promise<ReviewJobRecord[]>;
   listTerminalReviews?(limit?: number): Promise<ReviewJobRecord[]>;
+  /** Latest implement attempt per local issue (all states), for failures and blocked re-checks. */
   listTerminalImplements?(limit?: number): Promise<ReviewJobRecord[]>;
   /** Latest terminal follow-up row per pull, for the failed-follow-up kick. */
   listTerminalFollowUps?(limit?: number): Promise<ReviewJobRecord[]>;
@@ -581,6 +585,8 @@ export function isBoardRepoInScope(owner: string, repo: string, scope?: BoardRep
 export type BuildBoardGroupsOpts = roundCap.BoardDisplayResolvers & {
   /** Router secrets redacted from display-only text such as the push-confirm last error. */
   secrets?: readonly (string | undefined)[];
+  /** Clock seam for implementation-failure lifetime reads; defaults to Date.now. */
+  nowMs?: number;
 };
 
 export async function buildBoardGroups(
@@ -694,32 +700,29 @@ export async function buildBoardGroups(
     needs_kick.push(requeueItem(row, reason, forge));
     requeueKeys.add(key);
   }
-  // Latest blocked implement per issue only: an open issue whose latest
-  // implement is skipped behind dependencies is offered as an implement
-  // kick. The row goes away once a new implement row is queued (in-flight)
-  // or the issue closes.
-  const latestImplementByIssue = new Map<string, ReviewJobRecord>();
-  for (const row of terminalImplements) {
-    if (row.kind !== "implement") continue;
-    const issueNumber =
-      typeof row.issueNumber === "number" && Number.isFinite(row.issueNumber) && row.issueNumber > 0
-        ? row.issueNumber
-        : row.prNumber;
-    if (!Number.isFinite(issueNumber) || issueNumber <= 0) continue;
-    const key = `${row.owner.toLowerCase()}/${row.repo.toLowerCase()}#${issueNumber}`;
-    const existing = latestImplementByIssue.get(key);
-    if (!existing || row.id > existing.id) latestImplementByIssue.set(key, row);
-  }
-  for (const row of latestImplementByIssue.values()) {
+  // Latest implement attempt per local issue across all states: a latest
+  // failed attempt offers a display-only failure card (and hides the stale
+  // repo-mutex sit from that attempt); a latest blocked skip keeps the
+  // existing dependency kick. Older blocked skips never revive behind a later
+  // failure or cancellation.
+  const latestImplementByIssue = latestImplementIssues(terminalImplements);
+  const implementPlan = await planImplementFailures({
+    issues: latestImplementByIssue.values(),
+    inScope: (issue) => isBoardRepoInScope(issue.owner, issue.repo, scope),
+    secrets: opts?.secrets ?? [],
+    forge,
+    nowMs: opts?.nowMs,
+    isClosed: (issue) =>
+      isBoardCandidateClosed(store.sits, closedKeys, issue.owner, issue.repo, issue.issueNumber, issue.key),
+  });
+  needs_kick.push(...implementPlan.items);
+  for (const issue of latestImplementByIssue.values()) {
+    const row = issue.row;
     if (!isBlockedImplementRow(row)) continue;
-    const issueNumber =
-      typeof row.issueNumber === "number" && Number.isFinite(row.issueNumber) && row.issueNumber > 0
-        ? row.issueNumber
-        : row.prNumber;
-    const key = `${row.owner.toLowerCase()}/${row.repo.toLowerCase()}#${issueNumber}`;
-    if (inflightKeys.has(key)) continue;
-    if (closedKeys.has(key)) continue;
-    if (await isBoardCandidateClosed(store.sits, closedKeys, row.owner, row.repo, issueNumber, key)) continue;
+    if (inflightKeys.has(issue.key)) continue;
+    if (closedKeys.has(issue.key)) continue;
+    if (await isBoardCandidateClosed(store.sits, closedKeys, issue.owner, issue.repo, issue.issueNumber, issue.key))
+      continue;
     if (inflightJobKeys.has(row.jobKey)) continue;
     const reason = (row.resultReason ?? "").trim();
     if (reason === "") continue;
@@ -793,6 +796,20 @@ export async function buildBoardGroups(
   for (const sit of sits) {
     const key = `${sit.owner.toLowerCase()}/${sit.repo.toLowerCase()}#${sit.number}`;
     if (inflightKeys.has(key)) continue;
+    // A repo-mutex decided during the latest failed implement attempt is the
+    // stale symptom the failure card replaces; hide it even after expiry or
+    // overflow. An unknown sit time leaves the sit under the ordinary rules.
+    if (sit.reason === "repo-mutex") {
+      const window = implementPlan.mutexWindows.get(key);
+      if (
+        window &&
+        typeof sit.decidedAt === "number" &&
+        Number.isFinite(sit.decidedAt) &&
+        sit.decidedAt >= window.createdAt &&
+        sit.decidedAt <= window.updatedAt
+      )
+        continue;
+    }
     // An out-of-scope terminal-result sit never stands in for a hidden card.
     if (sit.reason === "terminal-result" && !isBoardRepoInScope(sit.owner, sit.repo, scope)) continue;
     // A requeueable terminal replaces its terminal-result sit: the row is
@@ -1270,6 +1287,8 @@ export interface BoardHandlerDeps {
    * secrets, peer/MCP tokens). The bearer itself is never logged or returned.
    */
   mcpSecrets?: Array<string | undefined>;
+  /** Optional clock seam for display lifetimes (tests); defaults to Date.now. */
+  nowMs?: number;
   fetchFn?: BoardFetchFn;
   peerTimeoutMs?: number;
   /**
@@ -1593,6 +1612,7 @@ function attentionKind(item) {
   if (isNeedsPersonReason(reason)) return "needs-person";
   if (DISMISSAL_REASONS[reason]) return "dismissal";
   if (item.failingVerdict === true) return "verdict";
+  if (reason === "implement failed") return "implement-failure";
   if (reason === "follow-up failed" || (item.kick && item.kick.effect === FOLLOWUP_REQUEUE_EFFECT)) return "followup-failure";
   if (item.kick && item.kick.effect === REQUEUE_EFFECT) return "exec-failure";
   if (item.kind === "review" && item.kick && (item.commit || item.headSha)) return "exec-failure";
@@ -1603,6 +1623,7 @@ function shortStatus(item) {
   if (kind === "running") return "Running " + item.kind;
   if (kind === "queued") return (typeof item.message === "string" && item.message.trim() !== "" ? item.message : "Queued");
   if (kind === "exec-failure") return "Review failed";
+  if (kind === "implement-failure") return "Implement failed";
   if (kind === "followup-failure") return "Follow-up failed";
   if (kind === "verdict") return "Findings published";
   if (kind === "stuck-recovery") {
@@ -2329,6 +2350,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
       feedbackCeilingFor,
       roundCapEffectFor,
       secrets: boardSecrets,
+      nowMs: deps.nowMs,
       ...(capIssueFor ? { capIssueFor } : {}),
     };
     const url = new URL(request.url);
@@ -2359,6 +2381,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
         canKick,
         feedbackCeilingFor,
         roundCapEffectFor,
+        nowMs: deps.nowMs,
         ...(capIssueFor ? { capIssueFor } : {}),
         ...(githubAppWarnings !== undefined ? { githubAppWarnings: [...githubAppWarnings] } : {}),
         runKick: async (body: unknown, idempotencyKey: string) => {
