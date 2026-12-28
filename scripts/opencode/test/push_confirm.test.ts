@@ -7,6 +7,7 @@ import {
   type PushConfirmStore,
   parsePushMarker,
   recordPushObligationBeforePush,
+  runRecordedPush,
 } from "../src/push_confirm.ts";
 
 function freshStore(): PushConfirmStore {
@@ -176,5 +177,63 @@ describe("MemoryPushConfirmStore contract", () => {
     expect(second).toBeDefined();
     expect(second).not.toBe(first);
     expect(await store.confirm("o", "r", 7, "sha-same")).toBe("confirmed");
+  });
+});
+
+describe("runRecordedPush", () => {
+  const obligation = { owner: "o", repo: "r", prNumber: 7, branch: "branch" };
+  const loop = (head = "sha-head\n") => ({
+    worktree: "/tmp",
+    env: {},
+    runConfiguredGit: async () => head,
+  });
+
+  test("records the outgoing SHA before the push runs and returns its result", async () => {
+    const store = freshStore();
+    let confirmAtPush: string | undefined;
+    const result = await runRecordedPush(loop(), store, obligation, async () => {
+      confirmAtPush = await store.confirm("o", "r", 7, "sha-head");
+      return "pushed";
+    });
+    expect(result).toBe("pushed");
+    expect(confirmAtPush).toBe("confirmed");
+  });
+
+  test("a failed push propagates and discards only its own generation", async () => {
+    const store = freshStore();
+    const pushError = new Error("push rejected");
+    let caught: unknown;
+    try {
+      await runRecordedPush(loop(), store, obligation, async () => {
+        // A newer push generation lands while this push is in flight; the
+        // failure must not settle it.
+        await store.request("o", "r", 7, "sha-newer", "branch", "cause-newer", Date.now());
+        throw pushError;
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBe(pushError);
+    expect(await store.confirm("o", "r", 7, "sha-newer")).toBe("confirmed");
+  });
+
+  test("a missing or failing store still permits the push", async () => {
+    expect(await runRecordedPush(loop(), undefined, obligation, async () => "ok")).toBe("ok");
+    const badStore = {
+      request: async () => {
+        throw new Error("ledger down");
+      },
+      settle: async () => "deleted" as const,
+    };
+    expect(await runRecordedPush(loop(), badStore as never, obligation, async () => "ok")).toBe("ok");
+    // A failed HEAD read records nothing but still pushes.
+    const noHead = {
+      worktree: "/tmp",
+      env: {},
+      runConfiguredGit: async () => {
+        throw new Error("no head");
+      },
+    };
+    expect(await runRecordedPush(noHead, freshStore(), obligation, async () => "ok")).toBe("ok");
   });
 });

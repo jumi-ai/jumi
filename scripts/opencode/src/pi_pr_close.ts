@@ -1,11 +1,7 @@
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
 import type { PiResolvedRoute } from "./pi_profiles.ts";
 import type { Pull } from "./ports.ts";
-import {
-  discardPushObligationAfterFailedPush,
-  type PushConfirmStore,
-  recordPushObligationBeforePush,
-} from "./push_confirm.ts";
+import { type PushConfirmStore, runRecordedPush } from "./push_confirm.ts";
 import { errorMessage } from "./util/error.ts";
 import { PR_CLOSED_OBSOLETE_REASON, PR_MERGED_OBSOLETE_REASON } from "./worker_pr_close.ts";
 
@@ -178,36 +174,21 @@ export async function guardAndPushPiWorkerBranch(
   } catch {
     return { status: "skipped", reason: "PR head changed from " + opts.branch + " tip to " + remoteHead };
   }
-  const pushGeneration =
-    opts.kind !== "implement" && opts.prNumber !== undefined
-      ? await recordPushObligationBeforePush(
-          {
-            runConfiguredGit: (args, gitOpts) => opts.run(args, gitOpts.cwd),
-            worktree: opts.workdir,
-            env: {},
-          },
-          opts.pushConfirm,
-          opts.owner,
-          opts.repo,
-          opts.prNumber,
-          opts.branch,
-          opts.log
-        )
-      : undefined;
-  try {
-    await opts.run(
-      ["push", "--force-with-lease=" + opts.branch + ":" + remoteHead, "origin", opts.branch],
-      opts.workdir
-    );
-  } catch (err) {
-    await discardPushObligationAfterFailedPush(
+  const push = () =>
+    opts.run(["push", "--force-with-lease=" + opts.branch + ":" + remoteHead, "origin", opts.branch], opts.workdir);
+  if (opts.kind !== "implement" && opts.prNumber !== undefined) {
+    await runRecordedPush(
+      {
+        runConfiguredGit: (args, gitOpts) => opts.run(args, gitOpts.cwd),
+        worktree: opts.workdir,
+        env: {},
+      },
       opts.pushConfirm,
-      opts.owner,
-      opts.repo,
-      opts.prNumber ?? 0,
-      pushGeneration
+      { owner: opts.owner, repo: opts.repo, prNumber: opts.prNumber, branch: opts.branch, log: opts.log },
+      push
     );
-    throw err;
+  } else {
+    await push();
   }
   return { status: "pushed" };
 }

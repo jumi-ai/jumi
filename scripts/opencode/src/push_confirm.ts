@@ -322,6 +322,54 @@ export async function discardPushObligationAfterFailedPush(
   }
 }
 
+/**
+ * Record the push obligation, run the Git write, and on failure discard
+ * only the recorded generation before rethrowing. The one sequencing
+ * shared by the legacy claimed-branch push and the guarded Pi follow-up /
+ * conflict push: a missing or failing store still permits the push, and
+ * the push error propagates unchanged (the remote may have accepted it,
+ * so existing Git-error handling stays with the caller).
+ */
+export async function runRecordedPush<T>(
+  loop: PushObligationLoop,
+  store: PushConfirmStore | undefined,
+  obligation: {
+    owner: string;
+    repo: string;
+    prNumber: number;
+    branch: string;
+    log?: ((message: string) => void) | undefined;
+  },
+  push: () => Promise<T>
+): Promise<T> {
+  let pushGeneration: number | undefined;
+  try {
+    pushGeneration = await recordPushObligationBeforePush(
+      loop,
+      store,
+      obligation.owner,
+      obligation.repo,
+      obligation.prNumber,
+      obligation.branch,
+      obligation.log
+    );
+  } catch {
+    pushGeneration = undefined;
+  }
+  try {
+    return await push();
+  } catch (err) {
+    await discardPushObligationAfterFailedPush(
+      store,
+      obligation.owner,
+      obligation.repo,
+      obligation.prNumber,
+      pushGeneration
+    );
+    throw err;
+  }
+}
+
 function obligationKey(owner: string, repo: string, prNumber: number): string {
   return `${owner}/${repo}#${prNumber}`;
 }
