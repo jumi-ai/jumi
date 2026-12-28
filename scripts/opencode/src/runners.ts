@@ -624,7 +624,7 @@ export function orderChainForRetry(
   failedRunnerName?: string | null | undefined,
   cooldownOrdering?: CooldownOrdering
 ): NamedRunner[] {
-  if (cooldownOrdering?.cooldowns) {
+  if (cooldownOrdering?.cooldowns || cooldownOrdering?.quotaRuntime) {
     const applied = applyCooldownToOrder(chain, cooldownOrdering);
     if (applied) {
       if (applied.allCooled) return applied.ordered;
