@@ -1715,6 +1715,12 @@ export async function publishPiFirstPrAfterCommit(args: PiFirstPrAfterCommitArgs
       if (isGithubRateLimitError(err) || isGithubRateLimitWaitError(err)) throw err;
       throw infraError(ctx, prepared, `git credential refresh failed before push: ${causeOf(ctx, err)}`);
     }
+    // The credential mint awaited the forge API: revalidate the lease before
+    // the durable pre-push write so a reclaim during the mint cannot let this
+    // stale worker create the record.
+    if (!(await leaseOk(ctx))) {
+      throw infraError(ctx, prepared, "lease lost or cancelled; refusing further publication writes");
+    }
   }
   let created: boolean;
   try {

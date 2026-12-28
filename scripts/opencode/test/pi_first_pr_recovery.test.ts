@@ -1315,6 +1315,61 @@ describe("pi first-pr resume unit gates", () => {
     expect((await store.get(firstPrKey))?.record?.phase).toBe("push-attempted");
   });
 
+  test("lease loss during the pre-push credential mint writes no prepared record and pushes nothing", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["getBranchHeadSha"] = async () => {
+      throw new Error("GitHub API GET /repos/kirmanak/demo/branches/jumi/issue-12-fix-the-thing \u2192 404: Not Found");
+    };
+    let leaseHeld = true;
+    let prepareCalls = 0;
+    let pushes = 0;
+    const stamp = pushedRecord().stamp;
+    let thrown: unknown;
+    try {
+      await publishPiFirstPrAfterCommit({
+        ...unitCtx({
+          store,
+          provenance,
+          api: api as never,
+          saves,
+          revalidateLease: async () => leaseHeld,
+        }),
+        runGit: async (gitArgs: string[]) => {
+          if (gitArgs[0] === "rev-parse") return SHA_A;
+          if (gitArgs[0] === "push") pushes += 1;
+          return "";
+        },
+        preparePush: async () => {
+          prepareCalls += 1;
+          // The control plane reclaims the lease while the credential mint
+          // is awaiting the forge API.
+          leaseHeld = false;
+        },
+        workdir: "/unused",
+        branch: BRANCH,
+        description: "fix the app",
+        remaining: null,
+        stamp,
+        contributors: [{ type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID }],
+        publisher: { type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID },
+      });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(String(thrown)).toContain("lease lost or cancelled");
+    expect((thrown as { piAttempt?: unknown }).piAttempt).toEqual(stamp);
+    expect(prepareCalls).toBe(1);
+    expect(pushes).toBe(0);
+    expect(saves).toEqual([]);
+    expect(mutable.createCalls).toBe(0);
+    // No durable record (prepared or push-attempted) was left for the stale attempt.
+    expect(await store.get(firstPrKey)).toBeUndefined();
+  });
+
   test("lease loss during the branch-read proof writes no pushed record on resume", async () => {
     const store = new MemoryPiFirstPrPublicationStore();
     const provenance = new MemoryProvenanceStore();
