@@ -1365,6 +1365,7 @@ async function processWorkerTickLeased(
                   leaseMs: effectiveLease,
                 },
                 skipLatches: shared.skipLatches,
+                sits: store.sits,
                 firstPrPublications: store.firstPrPublications,
                 generation: payloadGenerationOf(row.payload),
                 pickupLabel: repoPickup,
