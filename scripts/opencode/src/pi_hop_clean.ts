@@ -8,6 +8,7 @@
 import { lstat, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { startPiConflictMerge } from "./pi_conflict_merge.ts";
+import { isPiGitCredentialFailure, type PiParentGitCredentials } from "./pi_git_credentials.ts";
 import { piParentGitReadOnlyEnv, runPiParentGit } from "./pi_parent_git.ts";
 import { piSnapshotWorktreeStatus } from "./pi_provenance.ts";
 import { PI_WORKER_TASK_FILE } from "./pi_task_brief.ts";
@@ -296,7 +297,8 @@ export async function resetPiHopWorktreeForCleanHop(
   if (afterReset) {
     try {
       if (!(await afterReset())) return false;
-    } catch {
+    } catch (err) {
+      if (isPiGitCredentialFailure(err)) throw err;
       return false;
     }
   }
@@ -315,6 +317,7 @@ export function piConflictCleanHopReplay(opts: {
   defaultBranch: string;
   log: (message: string) => void;
   abortSignal?: AbortSignal;
+  credentials?: PiParentGitCredentials;
   setPinned: (pinned: { headSha: string; baseSha: string }) => void;
 }): () => Promise<boolean> {
   return async () => {
@@ -323,6 +326,7 @@ export function piConflictCleanHopReplay(opts: {
       env: opts.env,
       defaultBranch: opts.defaultBranch,
       log: opts.log,
+      ...(opts.credentials ? { credentials: opts.credentials } : {}),
       ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
     });
     if (restarted.status !== "conflicted") return false;

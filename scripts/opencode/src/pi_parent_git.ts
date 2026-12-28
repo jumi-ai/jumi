@@ -53,6 +53,7 @@
  *   unchanged for a legitimate change.
  */
 
+import type { PiParentGitCredentials } from "./pi_git_credentials.ts";
 import { gitConfigArgs, runGit } from "./workspace.ts";
 
 /** Env keys a read-only parent git call inherits; everything else is dropped. */
@@ -533,7 +534,12 @@ function piParentGitSubcommandGuard(args: readonly string[]): string[] {
  */
 export async function runPiParentGit(
   args: string[],
-  opts: { cwd: string; env: Record<string, string | undefined>; signal?: AbortSignal }
+  opts: {
+    cwd: string;
+    env: Record<string, string | undefined>;
+    signal?: AbortSignal;
+    credentials?: PiParentGitCredentials;
+  }
 ): Promise<string> {
   const expectedOrigin = piParentGitExpectedOrigin(opts.env);
   const usesOrigin = piParentGitUsesOriginNickname(args);
@@ -541,6 +547,12 @@ export async function runPiParentGit(
     throw new Error(
       "pi parent git: refusing transport via `origin` without a pinned expected remote (possible remote.url hijack)"
     );
+  }
+  const subcommand = piParentGitSubcommand(args);
+  if (opts.credentials && subcommand && PI_PARENT_GIT_TRANSPORT_SUBCOMMANDS.has(subcommand)) {
+    // Renew (or share a valid fresh credential) before any GitHub Git
+    // transport, before the local config discovery or spawn below.
+    await opts.credentials.ensureFresh(opts.signal, opts.env);
   }
   const effectiveArgs = usesOrigin && expectedOrigin ? piParentGitResolveTransportArgs(args, expectedOrigin) : args;
   const plan = await piParentGitRepoPlan(opts.cwd, expectedOrigin);

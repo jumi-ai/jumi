@@ -1,10 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { lstat, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { JUMI_REVIEW_CONTEXT } from "../src/ci.ts";
 import { EngineFailedError } from "../src/engine.ts";
 import { encodeInfraMarker } from "../src/infra.ts";
+import { createPiParentGitCredentials } from "../src/pi_git_credentials.ts";
+import { piConflictCleanHopReplay } from "../src/pi_hop_clean.ts";
 import { capturePiHopBaseline, resetPiHopWorktreeForCleanHop } from "../src/pi_jobs_provenance.ts";
+import { PI_PARENT_GIT_EXPECTED_ORIGIN_ENV } from "../src/pi_parent_git.ts";
 import type { IssueApi } from "../src/ports.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { markSuggestionHoldConsumed } from "../src/suggestion_hold.ts";
@@ -87,6 +90,59 @@ describe("pi clean hop baseline and worker cancel cleanup", () => {
       expect(git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("feature");
       await expect(lstat(join(repo, ".jumi-tmp", "scratch"))).rejects.toThrow();
       await expect(lstat(join(repo, "route-a.txt"))).rejects.toThrow();
+    });
+  });
+
+  test("clean hop conflict replay propagates a credential failure instead of returning false", async () => {
+    await withTempDirs(["jumi-hop-clean-cred-"], async (dir) => {
+      const repo = join(dir!, "repo");
+      const { head } = await initRepo(repo);
+      const baseline = await capturePiHopBaseline(repo);
+      expect(baseline?.headSha).toBe(head);
+      const env: Record<string, string> = {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        HOME: process.env.HOME ?? "/root",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_AUTH_HOST: "github.com",
+        GIT_AUTH_USERNAME: "x-access-token",
+        GIT_AUTH_TOKEN: "checkout-token",
+        [PI_PARENT_GIT_EXPECTED_ORIGIN_ENV]: join(dir!, "origin.git"),
+      };
+      const credentials = createPiParentGitCredentials({
+        env,
+        resolve: async () => {
+          throw new Error("renewal failed");
+        },
+      });
+      credentials.markModelRun();
+      let pinned = false;
+      const replay = piConflictCleanHopReplay({
+        workdir: repo,
+        env,
+        defaultBranch: "main",
+        log: () => undefined,
+        credentials,
+        setPinned: () => {
+          pinned = true;
+        },
+      });
+      let replaySpawns = -1;
+      const afterReset = async (): Promise<boolean> => {
+        const spawnSpy = spyOn(Bun, "spawn");
+        try {
+          return await replay();
+        } finally {
+          replaySpawns = spawnSpy.mock.calls.length;
+          spawnSpy.mockRestore();
+        }
+      };
+      await expect(
+        resetPiHopWorktreeForCleanHop([{ before: "", after: " M app.txt" }], repo, env, undefined, baseline, afterReset)
+      ).rejects.toThrow("renewal failed");
+      expect(replaySpawns).toBe(0);
+      expect(pinned).toBe(false);
+      expect(env.GIT_AUTH_TOKEN).toBe("");
     });
   });
 
