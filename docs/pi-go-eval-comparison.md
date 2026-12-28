@@ -68,9 +68,9 @@ are passed explicitly too and are never discovered automatically. Every Pi
 row records the configured `timeoutMs`, including unstarted budget skips and
 outer errors. A review that finishes within its deadline goes to grading;
 expiry aborts it as `inconclusive` without retry. Complete provider allowance
-counts once; missing or partial allowance preserves the attempted row,
-persists `budget-unmeasurable`, and skips the remaining trials without
-inference. Legacy timeouts and row shape are unchanged, including in mixed
+counts once; incomplete spend evidence (missing or partial allowance, with
+possibly partial token counts) preserves the attempted row, persists
+`budget-unmeasurable`, and skips the remaining trials without inference. Legacy timeouts and row shape are unchanged, including in mixed
 `legacy,pi` runs. Pi rows carry the route stamp
 `_Jumi · pi · <provider>/<model>[_ (effort)]_` with the selected route's
 provider, model and effort, and the worker grader counts both `Remaining:`
@@ -95,8 +95,8 @@ Missing state, a failed command, or an interruption ends the sequence.
 Retain the private files and do not reset or rerun that comparison. Read
 the rows and cumulative subtotal to identify attempted cases, skips, and
 any one-trial overshoot (a started trial may cross the cap; at or above
-the cap later trials record `budget-exhausted`; unknown spend keeps its
-row, stops further inference, and exits nonzero with
+the cap later trials record `budget-exhausted`; incomplete spend evidence
+keeps its row, stops further inference, and exits nonzero with
 `budget-unmeasurable`).
 
 ```sh
@@ -126,7 +126,9 @@ bun run src/review_eval.ts --harness pi --pi-route "$PROFILE" \
 Each record reports route, provider/model, effort, payer, trial, verdict,
 duration and usage/cache when known. Quota, unavailable service and
 infrastructure errors stay inconclusive and distinct from model failures.
-Missing usage is unknown (`null`), never zero.
+Unknown token counts stay `null`, never zero; retained counts may be partial,
+and unknown-spend Pi rows whose receipt capture ran carry the raw
+`spendDiagnostic` artifact documented in README.
 
 Spend carries model identity: Flash and both Ember variants price from
 explicit provider allowance only (including a reported zero); without

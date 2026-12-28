@@ -16,6 +16,9 @@
  */
 
 import { isEvalCandidateModel } from "./eval_pi_go_route.ts";
+import type { EvalGoRequestResult, EvalSpendDiagnosticRequest } from "./eval_spend_diagnostic.ts";
+
+export { collectEvalGoSpend, type EvalSpendDiagnostic } from "./eval_spend_diagnostic.ts";
 
 export interface EvalGoRequestReceipt {
   /** Valid allowance for this request when stated (explicit zero counts). */
@@ -241,6 +244,7 @@ function evalGoReceiptFromSseText(text: string): {
   cached?: number;
   reasoning?: number;
   hasUsage: boolean;
+  ignoredInvalidJson: boolean;
 } {
   let allowance: number | undefined;
   let allowancePresent = false;
@@ -250,6 +254,7 @@ function evalGoReceiptFromSseText(text: string): {
   let cached: number | undefined;
   let reasoning: number | undefined;
   let hasUsage = false;
+  let ignoredInvalidJson = false;
   const lines = text.split("\n");
   for (const line of lines) {
     const trimmed = line.trim();
@@ -260,6 +265,7 @@ function evalGoReceiptFromSseText(text: string): {
     try {
       event = JSON.parse(payload);
     } catch {
+      ignoredInvalidJson = true;
       continue;
     }
     const receipt = evalGoReceiptFromStreamEvent(event);
@@ -305,6 +311,7 @@ function evalGoReceiptFromSseText(text: string): {
     ...(cached !== undefined ? { cached } : {}),
     ...(reasoning !== undefined ? { reasoning } : {}),
     hasUsage,
+    ignoredInvalidJson,
   };
 }
 
@@ -318,49 +325,89 @@ function evalGoReceiptFromSseText(text: string): {
 export function createEvalGoSpendCapture(originalFetch: typeof fetch): {
   fetch: typeof fetch;
   receipts: () => Promise<EvalGoRequestReceipt[]>;
+  requests: () => EvalSpendDiagnosticRequest[];
 } {
   const pending: Promise<EvalGoRequestReceipt>[] = [];
+  const observed: EvalSpendDiagnosticRequest[] = [];
+  const unresolved: EvalGoRequestReceipt = { allowanceValid: false, hasUsage: false, unresolved: true };
   const wrapped = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const index = pending.length;
+    observed.push({ status: null, result: "fetch-threw" });
+    let settle!: (receipt: EvalGoRequestReceipt) => void;
+    pending.push(new Promise<EvalGoRequestReceipt>((resolve) => (settle = resolve)));
     let response: Response;
     try {
       response = await originalFetch(input as string, init);
     } catch (err) {
-      pending.push(Promise.resolve({ allowanceValid: false, hasUsage: false, unresolved: true }));
+      observed[index] = { status: null, result: "fetch-threw" };
+      settle(unresolved);
       throw err;
     }
-    const status = response.status;
-    if (status < 200 || status > 299) {
-      pending.push(Promise.resolve({ allowanceValid: false, hasUsage: false, unresolved: true }));
+    const rawStatus = response.status;
+    const status = typeof rawStatus === "number" && Number.isFinite(rawStatus) ? rawStatus : null;
+    if (typeof rawStatus === "number" && (rawStatus < 200 || rawStatus > 299)) {
+      observed[index] = { status, result: "non-2xx" };
+      settle(unresolved);
       return response;
     }
-    const parsed: Promise<EvalGoRequestReceipt> = (async () => {
+    void (async () => {
+      let clone: Response;
       try {
-        const text = await response.clone().text();
-        const receipt = evalGoReceiptFromSseText(text);
-        if (!receipt.hasUsage) {
-          return { allowanceValid: false, hasUsage: false, unresolved: false };
-        }
-        const allowanceValid = receipt.allowancePresent && receipt.allowanceValid;
-        return {
-          ...(receipt.allowance !== undefined && allowanceValid ? { allowance: receipt.allowance } : {}),
-          allowanceValid,
-          ...(receipt.input !== undefined ? { input: receipt.input } : {}),
-          ...(receipt.output !== undefined ? { output: receipt.output } : {}),
-          ...(receipt.cached !== undefined ? { cached: receipt.cached } : {}),
-          ...(receipt.reasoning !== undefined ? { reasoning: receipt.reasoning } : {}),
-          hasUsage: true,
-          unresolved: false,
-        };
+        clone = response.clone();
       } catch {
-        return { allowanceValid: false, hasUsage: false, unresolved: true };
+        observed[index] = { status, result: "clone-failed" };
+        settle(unresolved);
+        return;
       }
-    })();
-    pending.push(parsed);
+      let text: string;
+      try {
+        text = await clone.text();
+      } catch {
+        observed[index] = { status, result: "read-failed" };
+        settle(unresolved);
+        return;
+      }
+      let receipt: ReturnType<typeof evalGoReceiptFromSseText>;
+      try {
+        receipt = evalGoReceiptFromSseText(text);
+      } catch {
+        observed[index] = { status, result: "parse-failed" };
+        settle(unresolved);
+        return;
+      }
+      const result: EvalGoRequestResult = !receipt.hasUsage
+        ? "no-recognized-usage"
+        : !receipt.allowancePresent
+          ? "allowance-absent"
+          : receipt.allowanceValid
+            ? "allowance-valid"
+            : "allowance-invalid";
+      observed[index] = { status, result, ignoredInvalidJson: receipt.ignoredInvalidJson };
+      if (!receipt.hasUsage) {
+        settle({ allowanceValid: false, hasUsage: false, unresolved: false });
+        return;
+      }
+      const allowanceValid = receipt.allowancePresent && receipt.allowanceValid;
+      settle({
+        ...(receipt.allowance !== undefined && allowanceValid ? { allowance: receipt.allowance } : {}),
+        allowanceValid,
+        ...(receipt.input !== undefined ? { input: receipt.input } : {}),
+        ...(receipt.output !== undefined ? { output: receipt.output } : {}),
+        ...(receipt.cached !== undefined ? { cached: receipt.cached } : {}),
+        ...(receipt.reasoning !== undefined ? { reasoning: receipt.reasoning } : {}),
+        hasUsage: true,
+        unresolved: false,
+      });
+    })().catch(() => {
+      observed[index] = { status, result: "parse-failed" };
+      settle(unresolved);
+    });
     return response;
   }) as typeof fetch;
   return {
     fetch: wrapped,
     receipts: async () => await Promise.all(pending),
+    requests: () => observed.slice(),
   };
 }
 
