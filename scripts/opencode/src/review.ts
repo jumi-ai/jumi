@@ -148,6 +148,7 @@ import { type ReviewRecord, ReviewVerdictStore } from "./review_verdict_store.ts
 import type { RunnerCooldownConfig, RunnerCooldownStore } from "./runner_cooldown.ts";
 import {
   appendRunnerStamp,
+  cooldownOrderingFor,
   describeAttemptOrder,
   filterCooledPreservingOrder,
   formatRunnerStamp,
@@ -2401,16 +2402,13 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
   // start from the eligible chain and rotate. Resolved before independent
   // review so the preference set can reuse it.
   const runnerSelection = resolveRunnerSelection({ selection: opts.runnerSelection ?? undefined });
-  const cooldownOrdering =
-    opts.runnerCooldowns || opts.quotaRuntime
-      ? {
-          ...(opts.runnerCooldowns ? { cooldowns: opts.runnerCooldowns } : {}),
-          nowMs: opts.cooldownNowMs?.() ?? opts.quotaRuntime?.now() ?? Date.now(),
-          logger: log,
-          ...(opts.authFingerprints ? { fingerprints: opts.authFingerprints } : {}),
-          ...(opts.quotaRuntime ? { quotaRuntime: opts.quotaRuntime } : {}),
-        }
-      : undefined;
+  const cooldownOrdering = cooldownOrderingFor({
+    ...(opts.runnerCooldowns ? { cooldowns: opts.runnerCooldowns } : {}),
+    ...(opts.quotaRuntime ? { quotaRuntime: opts.quotaRuntime } : {}),
+    ...(opts.cooldownNowMs ? { nowMs: opts.cooldownNowMs } : {}),
+    logger: log,
+    ...(opts.authFingerprints ? { fingerprints: opts.authFingerprints } : {}),
+  });
 
   // Parent-owned independent reviewer preference from exact-head writer provenance.
   // Unset/disabled preserves today's behavior without touching provenance storage.

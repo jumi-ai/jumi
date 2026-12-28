@@ -14,6 +14,7 @@ import type { IssueApi } from "./ports.ts";
 import { isQuotaWaitError } from "./quota.ts";
 import type { RunnerCooldownConfig, RunnerCooldownStore } from "./runner_cooldown.ts";
 import {
+  cooldownOrderingFor,
   describeAttemptOrder,
   type NamedRunner,
   orderChainForJob,
@@ -127,16 +128,13 @@ export async function beginClaimedWorktree(
   const pidAlive = opts.pidAlive ?? isPidAlive;
   const git = opts.gitRunner ?? runGit;
   const runnerSelection = resolveRunnerSelection({ selection: opts.runnerSelection ?? undefined });
-  const cooldownOrdering =
-    opts.runnerCooldowns || opts.quotaRuntime
-      ? {
-          ...(opts.runnerCooldowns ? { cooldowns: opts.runnerCooldowns } : {}),
-          nowMs: opts.cooldownNowMs?.() ?? opts.quotaRuntime?.now() ?? Date.now(),
-          logger: opts.logger,
-          ...(opts.authFingerprints ? { fingerprints: opts.authFingerprints } : {}),
-          ...(opts.quotaRuntime ? { quotaRuntime: opts.quotaRuntime } : {}),
-        }
-      : undefined;
+  const cooldownOrdering = cooldownOrderingFor({
+    ...(opts.runnerCooldowns ? { cooldowns: opts.runnerCooldowns } : {}),
+    ...(opts.quotaRuntime ? { quotaRuntime: opts.quotaRuntime } : {}),
+    ...(opts.cooldownNowMs ? { nowMs: opts.cooldownNowMs } : {}),
+    ...(opts.logger ? { logger: opts.logger } : {}),
+    ...(opts.authFingerprints ? { fingerprints: opts.authFingerprints } : {}),
+  });
   const effectiveChain =
     opts.chain && opts.chain.length > 1
       ? opts.failedRunner

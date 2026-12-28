@@ -7,6 +7,7 @@ import { resolveStickyWorkerStart } from "./independent_review.ts";
 import { normalizeForge, ProvenanceCollector, type ProvenanceStore } from "./provenance.ts";
 import type { RunnerCooldownConfig, RunnerCooldownStore } from "./runner_cooldown.ts";
 import {
+  cooldownOrderingFor,
   describeAttemptOrder,
   filterCooledPreservingOrder,
   type IndependentReviewConfig,
@@ -218,16 +219,13 @@ export async function buildActiveWorkerEngine(input: {
   });
   const selection = resolveRunnerSelection({ selection: input.runnerSelection ?? undefined });
   const chosenChain = resolution.chain ?? input.effectiveChain ?? input.baseChain;
-  const cooldownOrdering =
-    input.runnerCooldowns || input.quotaRuntime
-      ? {
-          ...(input.runnerCooldowns ? { cooldowns: input.runnerCooldowns } : {}),
-          nowMs: input.cooldownNowMs?.() ?? input.quotaRuntime?.now() ?? Date.now(),
-          logger: input.log,
-          ...(input.authFingerprints ? { fingerprints: input.authFingerprints } : {}),
-          ...(input.quotaRuntime ? { quotaRuntime: input.quotaRuntime } : {}),
-        }
-      : undefined;
+  const cooldownOrdering = cooldownOrderingFor({
+    ...(input.runnerCooldowns ? { cooldowns: input.runnerCooldowns } : {}),
+    ...(input.quotaRuntime ? { quotaRuntime: input.quotaRuntime } : {}),
+    ...(input.cooldownNowMs ? { nowMs: input.cooldownNowMs } : {}),
+    logger: input.log,
+    ...(input.authFingerprints ? { fingerprints: input.authFingerprints } : {}),
+  });
   const activeChain =
     chosenChain && cooldownOrdering ? filterCooledPreservingOrder(chosenChain, cooldownOrdering) : chosenChain;
   const activeResolution = { ...resolution, chain: activeChain };

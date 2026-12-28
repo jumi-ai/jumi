@@ -467,6 +467,31 @@ export interface CooldownOrdering {
   quotaRuntime?: QuotaRuntime;
 }
 
+/**
+ * Build the cooldown/quota-rest ordering shared by reviews and worker jobs.
+ * Returns `undefined` when neither a cooldown store nor a quota runtime is
+ * present, so callers keep their legacy ordering. One place owns the clock
+ * precedence: an explicit `nowMs` source, then the quota runtime clock, then
+ * wall time.
+ */
+export function cooldownOrderingFor(input: {
+  cooldowns?: RunnerCooldownStore;
+  quotaRuntime?: QuotaRuntime;
+  nowMs?: number | (() => number);
+  logger?: (message: string) => void;
+  fingerprints?: Record<string, string | undefined>;
+}): CooldownOrdering | undefined {
+  if (!input.cooldowns && !input.quotaRuntime) return undefined;
+  const resolvedNowMs = typeof input.nowMs === "function" ? input.nowMs() : input.nowMs;
+  return {
+    ...(input.cooldowns ? { cooldowns: input.cooldowns } : {}),
+    nowMs: resolvedNowMs ?? input.quotaRuntime?.now() ?? Date.now(),
+    ...(input.logger ? { logger: input.logger } : {}),
+    ...(input.fingerprints ? { fingerprints: input.fingerprints } : {}),
+    ...(input.quotaRuntime ? { quotaRuntime: input.quotaRuntime } : {}),
+  };
+}
+
 export function resolveRunnerCooldownConfig(catalog: {
   cooldown?: RunnerCooldownConfig | undefined;
 }): RunnerCooldownConfig {
