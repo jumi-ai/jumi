@@ -7,9 +7,12 @@ import {
   filterCiOnlyRemainingItems,
   isCiOnlyRemainingItem,
   isNonClosingLiveBody,
+  jumiPrBodyRegion,
   rewriteClosingToRefs,
   rewriteRefsToClosing,
 } from "../src/implement.ts";
+import { buildPiFirstPrBody } from "../src/pi_pr_body.ts";
+import { decidePrClosing } from "../src/pr_closing.ts";
 import { resolveClosingIssuesForReview } from "../src/review.ts";
 import { makePR } from "./fixtures.ts";
 
@@ -88,6 +91,107 @@ describe("closing rewrite keeps ignored ranges", () => {
   });
 });
 
+describe("visibleClosingText masks UTF-16 ignored ranges", () => {
+  test("masks code spans after non-BMP text without shifting visible characters", () => {
+    const inline = "🚀🚀 `x` Fixes #12";
+    const masked = visibleClosingText(inline);
+    expect(masked).toBe(`🚀🚀${" ".repeat(5)}Fixes #12`);
+    expect(masked.length).toBe(inline.length);
+    expect(closesIssuePattern(12).test(masked)).toBe(true);
+
+    const withRocketInside = "🚀🚀 `x 🚀` Fixes #12";
+    const maskedSpan = visibleClosingText(withRocketInside);
+    expect(maskedSpan).toBe(`🚀🚀${" ".repeat(8)}Fixes #12`);
+    expect(maskedSpan.length).toBe(withRocketInside.length);
+    expect(maskedSpan).toContain("Fixes #12");
+  });
+
+  test("preserves exact length and CR/LF offsets under CRLF", () => {
+    const crlf = "🚀🚀\r\n> Fixes #12\r\nFixes #12\r\n";
+    const masked = visibleClosingText(crlf);
+    expect(masked).toBe(`🚀🚀\r\n${" ".repeat(11)}\r\nFixes #12\r\n`);
+    expect(masked.length).toBe(crlf.length);
+    const newlineOffsets = (value: string) => {
+      const offsets: number[] = [];
+      for (let i = 0; i < value.length; i++) {
+        if (value[i] === "\r" || value[i] === "\n") offsets.push(i);
+      }
+      return offsets;
+    };
+    expect(newlineOffsets(masked)).toEqual(newlineOffsets(crlf));
+  });
+
+  test("an ignored directive alone stays invisible", () => {
+    expect(visibleClosingText("`Fixes #12`")).toBe(" ".repeat(11));
+    expect(closesIssuePattern(12).test(visibleClosingText("`Fixes #12`"))).toBe(false);
+    expect(closesIssuePattern(12).test(visibleClosingText("> Fixes #12"))).toBe(false);
+    expect(closesIssuePattern(12).test(visibleClosingText("&gt; Fixes #12"))).toBe(false);
+    expect(closesIssuePattern(12).test(visibleClosingText("```\nFixes #12\n```"))).toBe(false);
+    expect(closesIssuePattern(12).test(visibleClosingText("~~~\nFixes #12\n~~~"))).toBe(false);
+  });
+});
+
+describe("ignored ranges after non-BMP text", () => {
+  const remaining = [{ text: "separate work", kind: "work" as const }];
+
+  test("inline code span with rockets rewrites the visible directive under both policies", () => {
+    for (const policy of [undefined, "refs"] as const) {
+      const body = buildPullRequestBody(12, "🚀🚀 `x` Fixes #12", undefined, [], policy, remaining);
+      expect(body).toBe("🚀🚀 `x` Refs #12\n\nRemaining:\n- separate work");
+      expect(closesIssuePattern(12).test(visibleClosingText(body))).toBe(false);
+    }
+  });
+
+  test("rockets above a quote or fence leave the next-line directive visible", () => {
+    const cases: Array<[string, string]> = [
+      ["🚀🚀\n> Fixes #12\nFixes #12", "🚀🚀\n> Fixes #12\nRefs #12"],
+      ["🚀🚀\n&gt; Fixes #12\nFixes #12", "🚀🚀\n&gt; Fixes #12\nRefs #12"],
+      ["🚀🚀\n```\nFixes #12\n```\nFixes #12", "🚀🚀\n```\nFixes #12\n```\nRefs #12"],
+      ["🚀🚀\n~~~\nFixes #12\n~~~\nFixes #12", "🚀🚀\n~~~\nFixes #12\n~~~\nRefs #12"],
+    ];
+    for (const [input, expected] of cases) {
+      for (const policy of [undefined, "refs"] as const) {
+        const body = buildPullRequestBody(12, input, undefined, [], policy, remaining);
+        expect(body).toBe(`${expected}\n\nRemaining:\n- separate work`);
+        expect(body).toContain("Fixes #12");
+        expect(closesIssuePattern(12).test(visibleClosingText(body))).toBe(false);
+      }
+    }
+  });
+
+  test("a visible directive for another issue stays intact", () => {
+    for (const policy of [undefined, "refs"] as const) {
+      const body = buildPullRequestBody(12, "Fixes #13\nFixes #12", undefined, [], policy, remaining);
+      expect(body).toBe("Fixes #13\nRefs #12\n\nRemaining:\n- separate work");
+    }
+  });
+
+  test("Pi first-open owned region rewrites the inline rocket example", () => {
+    for (const closingKeyword of [undefined, "refs"] as const) {
+      const body = buildPiFirstPrBody({
+        issueNumber: 12,
+        description: "🚀🚀 `x` Fixes #12",
+        remaining,
+        runner: { type: "pi", model: "test-model" },
+        secrets: [],
+        closingKeyword,
+      });
+      const region = jumiPrBodyRegion(body);
+      expect(region).not.toBeUndefined();
+      const owned = region ?? "";
+      expect(owned.startsWith("🚀🚀 `x` Refs #12\n\nRemaining:\n- separate work")).toBe(true);
+      expect(owned).not.toContain("Fixes #12");
+      expect(owned).toContain("_Jumi · pi · test-model_");
+    }
+  });
+
+  test("no remaining items rewrite a visible Refs after the span by policy", () => {
+    const input = "🚀🚀 `x` Refs #12";
+    expect(buildPullRequestBody(12, input)).toBe("🚀🚀 `x` Fixes #12");
+    expect(buildPullRequestBody(12, input, undefined, [], "refs")).toBe("🚀🚀 `x` Refs #12");
+  });
+});
+
 describe("finished-or-partial comes from the explicit remaining list", () => {
   test("CI-only checks never count as remaining work", () => {
     expect(isCiOnlyRemainingItem("bun run test:pg")).toBe(true);
@@ -108,6 +212,52 @@ describe("finished-or-partial comes from the explicit remaining list", () => {
     expect(mixed).toContain("Refs #12");
     expect(mixed).toContain("add postgres regression test for queue");
     expect(mixed).not.toMatch(/fixes #12/i);
+  });
+
+  test("only a whole CI token makes a string CI-only", () => {
+    const realWork = [
+      "implement the full specification",
+      "handle forge-specific pagination",
+      "add green spacing",
+      "run postgres precision migration",
+      "sci green",
+      "bun run civic",
+    ];
+    expect(filterCiOnlyRemainingItems(realWork)).toEqual(realWork);
+    for (const item of realWork) {
+      expect(isCiOnlyRemainingItem(item)).toBe(false);
+      expect(decidePrClosing([item])).toBe("refs");
+      const body = buildPullRequestBody(12, "Did part.", undefined, [], undefined, [item]);
+      expect(body).toContain(`Remaining:\n- ${item}`);
+      expect(body).toContain("Refs #12");
+      expect(closesIssuePattern(12).test(visibleClosingText(body))).toBe(false);
+      expect(body).not.toContain("Fixes #12");
+    }
+
+    const ciOnly = ["Full CI green", "bun run ci", "run CI on PG", "Postgres tests pass on the forge"];
+    expect(filterCiOnlyRemainingItems(ciOnly)).toEqual([]);
+    for (const item of ciOnly) {
+      expect(isCiOnlyRemainingItem(item)).toBe(true);
+      expect(decidePrClosing([item])).toBe("fixes");
+      const body = buildPullRequestBody(12, "Did part.", undefined, [], undefined, [item]);
+      expect(body).toMatch(/fixes #12/i);
+      expect(body).not.toContain("Remaining:");
+      expect(body).not.toContain(item);
+    }
+    for (const item of ["test:pg", "Gitea Actions"]) {
+      expect(isCiOnlyRemainingItem(item)).toBe(true);
+      expect(decidePrClosing([item])).toBe("fixes");
+    }
+    for (const item of ["ci_green", "ci2 green", "bun run ci_green", "full CI2"]) {
+      expect(isCiOnlyRemainingItem(item)).toBe(false);
+    }
+
+    const typed = [{ text: "full CI green", kind: "work" as const }];
+    expect(decidePrClosing(typed)).toBe("refs");
+    const typedBody = buildPullRequestBody(12, "Did part.", undefined, [], undefined, typed);
+    expect(typedBody).toContain("Remaining:\n- full CI green");
+    expect(typedBody).toContain("Refs #12");
+    expect(typedBody).not.toMatch(/fixes #12/i);
   });
 
   test("a bare Refs #N is rewritten to the closing keyword", () => {
