@@ -39,6 +39,25 @@ function githubRateLimitError(resetAtMs: number, nowMs: number = resetAtMs - 20 
   );
 }
 
+function githubNonRateLimitError(resetAtMs: number, nowMs: number): Error {
+  // Mirrors the GitHub client: every non-OK response carries parsed
+  // x-ratelimit-* headers, including a 404 with remaining quota.
+  return attachGithubRateLimitInfo(
+    new Error("GitHub API GET \u2192 404 : Not Found"),
+    githubRateLimitInfoFromParts({
+      status: 404,
+      headers: normalizeGithubRateLimitHeaders(
+        new Headers({
+          "x-ratelimit-remaining": "1",
+          "x-ratelimit-reset": String(Math.floor(resetAtMs / 1000)),
+        })
+      ),
+      body: "Not Found",
+      nowMs,
+    })
+  );
+}
+
 function drainApi(prSha: string, overrides: Record<string, unknown> = {}) {
   const calls: string[] = [];
   const notes: string[] = [];
@@ -240,6 +259,42 @@ describe("drainPushConfirm", () => {
     const recovered = await drainPushConfirm(store, api as never, cfg, () => undefined, 50, { nowMs: reset });
     expect(recovered.completed).toBe(1);
     expect(await store.pushConfirm.listExhausted(10)).toEqual([]);
+    expect((await store.listInflight(10))[0]?.headSha).toBe("sha-a");
+  });
+
+  test("non-rate-limit GitHub error carrying x-ratelimit-reset keeps the standard backoff", async () => {
+    const store = new MemoryReviewJobStore();
+    const base = 1_700_000_000_000;
+    const due = base + PUSH_CONFIRM_DELAY_MS;
+    // Reset an hour out: past the 30-minute cap, so inheriting it would be
+    // visible as no claim at the standard first backoff (60s).
+    const reset = due + 60 * 60_000;
+    await store.pushConfirm.request("o", "r", 7, "sha-a", "branch", "cause-a", base);
+    let failReads = true;
+    let reads = 0;
+    const { api } = drainApi("sha-a", {
+      getPR: async () => {
+        reads += 1;
+        if (failReads) throw githubNonRateLimitError(reset, due);
+        return prWithHead("sha-a");
+      },
+    });
+    const cfg = config({ forge: "github" });
+    const first = await drainPushConfirm(store, api as never, cfg, () => undefined, 50, { nowMs: due });
+    expect(first.retried).toBe(1);
+    expect(reads).toBe(1);
+    const early = await drainPushConfirm(store, api as never, cfg, () => undefined, 50, { nowMs: due + 59_000 });
+    expect(early.claimed).toBe(0);
+    expect(reads).toBe(1);
+    failReads = false;
+    const recovered = await drainPushConfirm(store, api as never, cfg, () => undefined, 50, {
+      nowMs: due + 60_000,
+    });
+    expect(recovered.completed).toBe(1);
+    // Recovery re-reads the PR (drain, classification and CI gate).
+    expect(reads).toBeGreaterThan(1);
+    expect(await store.pushConfirm.listExhausted(10)).toEqual([]);
+    expect(await store.sits.get("o", "r", 7)).toBeUndefined();
     expect((await store.listInflight(10))[0]?.headSha).toBe("sha-a");
   });
 
