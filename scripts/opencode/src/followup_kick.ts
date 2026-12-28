@@ -2,6 +2,7 @@ import { followUpKickWhy, kickReasonOf } from "./kick.ts";
 import { canonicalKickCoords, requeueForgeRefusal } from "./requeue_gate.ts";
 import type { JobKind, KickLogRecord, RequeueKickInput, RequeueKickOutcome, ReviewJobRecord } from "./review_jobs.ts";
 import type { SqlClient } from "./sql_client.ts";
+import { isExternalIssueJob } from "./tracker.ts";
 import { asRows, payloadGeneration, pgLatchGenerationTx } from "./worker_pr_close.ts";
 
 /**
@@ -16,7 +17,7 @@ function latestTerminalByPullMemory(
   rows: readonly ReviewJobRecord[],
   kind: JobKind,
   states: readonly ReviewJobRecord["state"][],
-  keyOfRow: (row: ReviewJobRecord) => string,
+  keyOfRow: (row: ReviewJobRecord) => string | undefined,
   limit?: number
 ): ReviewJobRecord[] {
   const latest = new Map<string, ReviewJobRecord>();
@@ -24,6 +25,7 @@ function latestTerminalByPullMemory(
     if ((row.kind ?? "review") !== kind) continue;
     if (!states.includes(row.state)) continue;
     const key = keyOfRow(row);
+    if (key === undefined) continue;
     if ((latest.get(key)?.id ?? 0) < row.id) latest.set(key, row);
   }
   const sorted = [...latest.values()].sort((a, b) => b.id - a.id);
@@ -45,16 +47,42 @@ export function listTerminalReviewsMemory(rows: readonly ReviewJobRecord[], limi
 }
 
 export function listTerminalImplementsMemory(rows: readonly ReviewJobRecord[], limit?: number): ReviewJobRecord[] {
-  return latestTerminalByPullMemory(
-    rows,
-    "implement",
-    ["succeeded", "skipped"],
-    (row) => {
-      const n = typeof row.issueNumber === "number" && row.issueNumber > 0 ? row.issueNumber : row.prNumber;
-      return `${row.owner.toLowerCase()}/${row.repo.toLowerCase()}#${n}`;
-    },
-    limit
+  const latest = new Map<string, ReviewJobRecord>();
+  for (const row of rows) {
+    if ((row.kind ?? "review") !== "implement") continue;
+    if (typeof row.owner !== "string" || row.owner.trim() === "") continue;
+    if (typeof row.repo !== "string" || row.repo.trim() === "") continue;
+    if (typeof row.issueNumber !== "number" || !Number.isInteger(row.issueNumber) || row.issueNumber <= 0) continue;
+    if (isExternalIssueJob(row.payload ?? {})) continue;
+    const key = `${row.owner.toLowerCase()}/${row.repo.toLowerCase()}#${row.issueNumber}`;
+    if ((latest.get(key)?.id ?? 0) < row.id) latest.set(key, row);
+  }
+  const sorted = [...latest.values()].sort((a, b) => b.id - a.id);
+  const cap =
+    limit === undefined ? sorted.length : Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), 500) : 200;
+  return sorted.slice(0, cap).map((row) => ({ ...row }));
+}
+
+/**
+ * Latest local implement attempt per issue across all states (highest id,
+ * owner/repo case-insensitive, positive integer issue number; external
+ * tracker and PR-only identities excluded). No forge calls; throws when the
+ * ledger read fails.
+ */
+export async function listTerminalImplementsPg(
+  sql: SqlClient,
+  limit: number | undefined,
+  mapRow: PgRowMapper
+): Promise<ReviewJobRecord[]> {
+  const cap =
+    limit === undefined ? undefined : Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), 500) : 200;
+  const rows = asRows<Record<string, unknown>>(
+    await sql.unsafe(
+      `SELECT * FROM (SELECT DISTINCT ON (lower(owner), lower(repo), issue_number) * FROM review_jobs WHERE kind = 'implement' AND issue_number IS NOT NULL AND issue_number > 0 AND btrim(owner) <> '' AND btrim(repo) <> '' AND NOT (COALESCE(btrim(payload->>'tracker'), '') <> '' AND COALESCE(btrim(payload->>'trackerId'), '') <> '' AND lower(btrim(payload->>'tracker')) NOT IN ('gitea', 'github')) ORDER BY lower(owner), lower(repo), issue_number, id DESC) t ORDER BY id DESC${cap === undefined ? "" : " LIMIT $1"}`,
+      cap === undefined ? [] : [cap]
+    )
   );
+  return rows.map((row) => mapRow(row as never));
 }
 
 export function listTerminalFollowUpsMemory(rows: readonly ReviewJobRecord[], limit?: number): ReviewJobRecord[] {
