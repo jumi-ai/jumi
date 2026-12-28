@@ -106,6 +106,22 @@ export function shouldEnqueueIssue(payload: GiteaIssuePayload, policy: IssueWebh
   };
 }
 
+/**
+ * Routine Gitea issue pickup skip: an `opened`/`assigned`/`reopened` non-PR
+ * issue the bot is not assigned to (absent assignee fields count as no
+ * match in `isAssignedToBot`). This final decision leaves the issue's
+ * board sit untouched instead of recording a `not-labeled` card. The
+ * `unassigned` action keeps its separate cancel path.
+ */
+export function isRoutineNotAssignedIssueSkip(payload: GiteaIssuePayload, decision: IssueWebhookDecision): boolean {
+  return (
+    decision.type === "skip" &&
+    decision.reason === "not assigned to bot" &&
+    ENQUEUE_ACTIONS.has(payload.action) &&
+    !isPullRequestIssue(payload.issue)
+  );
+}
+
 const WAKE_ACTIONS = new Set(["closed", "reopened"]);
 const PULL_WAIT_CLEAR_ACTIONS = new Set(["closed", "merged", "unassigned"]);
 

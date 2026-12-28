@@ -117,6 +117,37 @@ export function makePayload(overrides: Partial<GiteaPRPayload> = {}): GiteaPRPay
   };
 }
 
+/** A GitHub `pull_request` `labeled` delivery carrying a label other than the pickup label. */
+export function prLabeledOtherPayload(
+  number: number,
+  repository: GiteaRepo = makeRepo({
+    html_url: "https://github.com/kirmanak/demo",
+    clone_url: "https://github.com/kirmanak/demo.git",
+  })
+): GiteaPRPayload {
+  return makePayload({
+    action: "labeled",
+    label: { name: "other" },
+    repository,
+    sender: makeUser({ login: "alice", type: "User" }),
+    pull_request: makePR({
+      number,
+      title: "chore(deps)",
+      body: "",
+      user: makeUser({ login: "renovate[bot]" }),
+      labels: [{ name: "other" }],
+      html_url: `https://github.com/kirmanak/demo/pull/${number}`,
+      head: {
+        label: "kirmanak:renovate/all-digest",
+        ref: "renovate/all-digest",
+        sha: "headsha",
+        repo: repository,
+        repo_id: repository.id,
+      },
+    }),
+  });
+}
+
 export function makeIssue(overrides: Partial<GiteaIssue> = {}): GiteaIssue & { trackerRef: string } {
   const issue: GiteaIssue = {
     id: 200,

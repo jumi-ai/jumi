@@ -28,6 +28,7 @@ import {
   blockedIssueJobsToEnqueue,
   isDependencyWakeAction,
   isPullWaitClearAction,
+  isRoutineNotAssignedIssueSkip,
   parseIssuesPayload,
   pullWaitClearJobsToEnqueue,
   shouldEnqueueIssue,
@@ -1428,6 +1429,9 @@ export async function handleWorkerWebhookEvent(
           }
           return skipped(decision.reason, logger);
         }
+        // Routine unassigned issue pickup: leave any existing sit untouched
+        // (no insert, overwrite, refresh, or clear) and create no card.
+        if (isRoutineNotAssignedIssueSkip(payload, decision)) return skipped(decision.reason, logger);
         try {
           const { owner, repo } = {
             owner: payload.repository.full_name.split("/")[0] ?? "",
