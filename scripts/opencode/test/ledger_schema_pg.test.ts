@@ -286,14 +286,62 @@ async function insertSurvivalRows(sql: SqlClient): Promise<void> {
   );
 }
 
-async function readSurvivalRows(sql: SqlClient): Promise<{ reviewJob: string; strictSlot: string }> {
+interface SurvivalColumns {
+  reviewJob: readonly string[];
+  strictSlot: readonly string[];
+}
+
+async function listTableColumns(sql: SqlClient, table: string): Promise<string[]> {
+  const rows = asRows<{ column_name: unknown }>(
+    await sql.unsafe(
+      `SELECT a.attname AS column_name
+       FROM pg_attribute a
+       JOIN pg_class c ON c.oid = a.attrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = 'public' AND c.relname = $1
+         AND c.relkind IN ('r', 'p')
+         AND a.attnum > 0 AND NOT a.attisdropped
+       ORDER BY a.attnum`,
+      [table]
+    )
+  );
+  return rows.map((row) => asText(row.column_name));
+}
+
+async function captureSurvivalColumns(sql: SqlClient): Promise<SurvivalColumns> {
+  return {
+    reviewJob: await listTableColumns(sql, "review_jobs"),
+    strictSlot: await listTableColumns(sql, "strict_refresh_slots"),
+  };
+}
+
+function columnProjection(columns: readonly string[]): string {
+  if (columns.length === 0) throw new Error("cannot compare a survival row without baseline columns");
+  return columns.map(quoteIdentifier).join(", ");
+}
+
+async function readSurvivalRows(
+  sql: SqlClient,
+  columns: SurvivalColumns
+): Promise<{ reviewJob: string; strictSlot: string }> {
+  // Project only columns that existed before the upgrade. A correctly migrated
+  // new column may appear on these rows; changed or dropped baseline columns
+  // still fail the comparison.
   const review = asRows<{ row: unknown }>(
-    await sql.unsafe(`SELECT to_jsonb(t)::text AS row FROM review_jobs t WHERE job_key = $1`, [SURVIVAL_REVIEW_JOB_KEY])
+    await sql.unsafe(
+      `SELECT to_jsonb(t)::text AS row
+       FROM (SELECT ${columnProjection(columns.reviewJob)} FROM review_jobs WHERE job_key = $1) t`,
+      [SURVIVAL_REVIEW_JOB_KEY]
+    )
   );
   const slot = asRows<{ row: unknown }>(
     await sql.unsafe(
-      `SELECT to_jsonb(t)::text AS row FROM strict_refresh_slots t
-       WHERE owner = $1 AND repo = $2 AND base_branch = $3`,
+      `SELECT to_jsonb(t)::text AS row
+       FROM (
+         SELECT ${columnProjection(columns.strictSlot)}
+         FROM strict_refresh_slots
+         WHERE owner = $1 AND repo = $2 AND base_branch = $3
+       ) t`,
       [SURVIVAL_STRICT_SLOT.owner, SURVIVAL_STRICT_SLOT.repo, SURVIVAL_STRICT_SLOT.baseBranch]
     )
   );
@@ -315,16 +363,17 @@ describePg("ledger schema migration", () => {
       try {
         await oldSql.unsafe(fixtureSql);
         await insertSurvivalRows(oldSql);
-        const originalRows = await readSurvivalRows(oldSql);
+        const baselineColumns = await captureSurvivalColumns(oldSql);
+        const originalRows = await readSurvivalRows(oldSql, baselineColumns);
 
         const oldStore = new PgReviewJobStore(oldSql);
         await oldStore.migrate();
-        const upgradedRows = await readSurvivalRows(oldSql);
+        const upgradedRows = await readSurvivalRows(oldSql, baselineColumns);
         expect(upgradedRows).toEqual(originalRows);
         const upgradedSchema = await snapshotLedgerSchema(oldSql);
 
         await oldStore.migrate();
-        expect(await readSurvivalRows(oldSql)).toEqual(originalRows);
+        expect(await readSurvivalRows(oldSql, baselineColumns)).toEqual(originalRows);
         const rerunDifferences = compareLedgerSchemas(upgradedSchema, await snapshotLedgerSchema(oldSql));
         if (rerunDifferences.length > 0) {
           throw new Error(`re-running the migration changed the ledger schema:\n${rerunDifferences.join("\n")}`);
