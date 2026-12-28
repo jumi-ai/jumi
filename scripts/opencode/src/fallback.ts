@@ -23,8 +23,15 @@ import {
   markPolicyRefusalError,
   markPolicyRefusalResult,
 } from "./policy_refusal.ts";
+import { narrowedContributors } from "./provenance_contributors.ts";
 import { isCreditBalanceText, isQuotaError, isQuotaText } from "./quota.ts";
-import { prepareQuotaRunnersForSpawn, pruneRestingWithWait, type QuotaRunnerLike } from "./quota_rest.ts";
+import {
+  chainAnchorIndex,
+  isQuotaRestWaitError,
+  prepareQuotaRunnersForSpawn,
+  pruneRestingWithWait,
+  type QuotaRunnerLike,
+} from "./quota_rest.ts";
 import { withLedgerRunUsage } from "./run_usage.ts";
 import {
   logRunnerCooldown,
@@ -39,7 +46,6 @@ import {
   orderChainForJob,
   RUNNER_SELECTION_ORDERED,
   type RunnerSelectionMode,
-  type RunnerStamp,
   resolveRunnerSelection,
   runnerStamp,
   usesEffort,
@@ -364,6 +370,7 @@ function hopCauseFromResult(result: EngineResult): HopCause {
 }
 
 function hopCauseFromError(err: unknown): HopCause {
+  if (isQuotaRestWaitError(err)) return "quota";
   if (err instanceof EngineFailedError) {
     if (err.auth) return "auth";
     if (isCreditQuotaError(err) || isQuotaError(err)) return "quota";
@@ -380,8 +387,9 @@ function hopResetFromResult(result: EngineResult): number | null {
   return typeof atMs === "number" && Number.isFinite(atMs) ? Math.floor(atMs / 1000) : null;
 }
 
-/** Absolute reset the hop carries, unix seconds, when the thrown error states a retry delay. */
+/** Absolute reset the hop carries, unix seconds, when the thrown error states one. */
 function hopResetFromError(err: unknown): number | null {
+  if (isQuotaRestWaitError(err)) return Math.floor(err.dueAtMs / 1000);
   const retryAfterMs = err instanceof EngineFailedError ? err.retryAfterMs : undefined;
   if (typeof retryAfterMs !== "number" || !Number.isFinite(retryAfterMs)) return null;
   return Math.floor((Date.now() + retryAfterMs) / 1000);
@@ -497,27 +505,6 @@ async function probeWorktreeDirty(
   }
 }
 
-function narrowedContributors(
-  runners: readonly NamedRunner[],
-  uptoIndex: number,
-  excluded: Set<number>
-): RunnerStamp[] {
-  const out: RunnerStamp[] = [];
-  const seen = new Set<string>();
-  const end = Math.min(uptoIndex, runners.length - 1);
-  for (let i = 0; i <= end; i++) {
-    if (excluded.has(i)) continue;
-    const entry = runners[i];
-    if (!entry) continue;
-    const stamp = runnerStamp(entry);
-    const key = `${stamp.type}|${stamp.model}|${stamp.effort ?? stamp.variant ?? ""}|${stamp.auth ?? ""}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(stamp);
-  }
-  return out;
-}
-
 export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine {
   // Ledger recording wraps the base engine, not the chain: every spawn of any
   // harness (`opencode` / `claude` / `agy` / `codex`) writes one ledger row per
@@ -548,7 +535,7 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
   if (hop.chain && hop.chain.length > 0) configured = [...hop.chain];
   let effective: NamedRunner[] | undefined;
   let selectionLogged = false;
-  let index = 0;
+  let chainIndex = 0;
 
   const ensureEffective = (opts: EngineRunOptions, base: NamedRunner[]): NamedRunner[] => {
     if (effective) return effective;
@@ -595,16 +582,16 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
     return ensureEffective(opts, lazy);
   };
 
-  const excludedClean = new Set<number>();
+  const excludedClean = new Set<NamedRunner>();
 
   const noteCleanHop = (
     hopIndex: number,
     runnersRef: readonly NamedRunner[],
     log: ((message: string) => void) | undefined
   ) => {
-    excludedClean.add(hopIndex);
+    const entry = runnersRef[hopIndex];
+    if (entry) excludedClean.add(entry);
     if (log) {
-      const entry = runnersRef[hopIndex];
       logDiagnostic(log, "provenance", {
         review: null,
         narrowing: "clean-hop-excluded",
@@ -639,7 +626,8 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
   return async (opts: EngineRunOptions): Promise<EngineResult> => {
     // Resolve (and, on the fresh job, randomly order) before any hop logic so
     // availability hops can still reach entries that originally preceded the
-    // selected start. Chain positions below are in effective attempt order.
+    // selected start. Local positions below are in this call's quota-filtered
+    // attempt order; `chainIndex` stays anchored in the cached effective array.
     let runners = runnersFor(opts);
     const originalRunners = [...runners];
     const logForHop = hop.logger ?? opts.logger;
@@ -655,10 +643,21 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
       cooledUntil,
       ...(logForHop ? { log: logForHop } : {}),
     };
-    const prepared = await prepareQuotaRunnersForSpawn({ ...quotaArgs, nowMs: quotaNow(), runners, index, opts });
+    const prepared = await prepareQuotaRunnersForSpawn({
+      ...quotaArgs,
+      nowMs: quotaNow(),
+      runners,
+      index: chainIndex,
+      opts,
+    });
     if (prepared.wait) throw prepared.wait;
     runners = prepared.runners;
-    index = prepared.index;
+    let index = prepared.index;
+    const advance = (): void => {
+      index++;
+      chainIndex = chainAnchorIndex(originalRunners, runners, index, chainIndex);
+    };
+    chainIndex = chainAnchorIndex(originalRunners, runners, index, chainIndex);
     const replacedCurrent = prepared.replacedCurrent === true;
     const pruneRestingAfter = async (): Promise<void> => {
       // A spawn can outlast a short rest; re-evaluate the quota clock at prune time.
@@ -684,7 +683,7 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
       // worktree is verifiably clean the previous runner did not contribute.
       await maybeExcludeCleanHop(index, runners, opts.workdir, logForHop);
       await beginHop(hop, opts, runners[index]!, next, "incomplete", null);
-      index++;
+      advance();
     }
 
     if (index > 0 && opts.hopFromIncomplete !== true) {
@@ -705,12 +704,13 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
         noteCooldown(hop, current, { err });
         await pruneRestingAfter();
         next = runners[index + 1];
-        if (!next || !shouldHopQuotaError(err, opts, current, next)) {
+        const restRefused = isQuotaRestWaitError(err) && !opts.abortSignal?.aborted;
+        if (!next || (!restRefused && !shouldHopQuotaError(err, opts, current, next))) {
           if (isPolicyOnlyHopError(err, opts, next !== undefined)) {
             if (await leaseAllowsHop(hop, opts.timeoutMs)) {
               await maybeExcludeCleanHop(index, runners, opts.workdir, logForHop);
               await beginHop(hop, opts, current, next!, "policy", null);
-              index++;
+              advance();
             } else {
               markPolicyRefusalError(err);
               attachNarrowedError(err, index, runners);
@@ -729,7 +729,7 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
         } else {
           await maybeExcludeCleanHop(index, runners, opts.workdir, logForHop);
           await beginHop(hop, opts, current, next, "quota", hopResetFromError(err));
-          index++;
+          advance();
         }
       }
       if (result) {
@@ -752,7 +752,7 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
             throw err;
           }
           settleQuotaSigterm(opts, result, true, current.name);
-          index++;
+          advance();
         } else if (!next || !shouldHopQuotaResult(result, opts, current, next)) {
           const terminal = isPolicyRefusalResult(result) ? markPolicyRefusalResult(result) : result;
           settleQuotaSigterm(opts, terminal, false, current.name);
@@ -769,7 +769,7 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
             throw err;
           }
           settleQuotaSigterm(opts, result, true, current.name);
-          index++;
+          advance();
         }
       }
     }
@@ -796,7 +796,8 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
         noteCooldown(hop, runner, { err });
         await pruneRestingAfter();
         const next = runners[index + 1];
-        if (!next || !shouldHopFromError(err, opts, runner, next)) {
+        const restRefused = isQuotaRestWaitError(err) && !opts.abortSignal?.aborted;
+        if (!next || (!restRefused && !shouldHopFromError(err, opts, runner, next))) {
           if (isPolicyRefusalError(err)) markPolicyRefusalError(err);
           if (next) refuseQuotaHopError(err, runner, next);
           attachNarrowedError(err, index, runners);
@@ -810,7 +811,7 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
         }
         await maybeExcludeCleanHop(index, runners, opts.workdir, logForHop);
         await beginHop(hop, opts, runner, next, hopCauseFromError(err), hopResetFromError(err));
-        index++;
+        advance();
         continue;
       }
 
@@ -838,7 +839,7 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
         throw err;
       }
       settleQuotaSigterm(opts, result, true, runner.name);
-      index++;
+      advance();
     }
   };
 }

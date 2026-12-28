@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { resolveCodexResumeThreadId } from "./codex_home.ts";
 import { logDiagnostic } from "./diagnostics.ts";
 import type { EngineRunOptions } from "./engine.ts";
-import { ModelRunLimitWaitError } from "./model_run_limit.ts";
+import { isModelRunLimitWaitError, ModelRunLimitWaitError } from "./model_run_limit.ts";
 import { readCodexSessionQuota } from "./quota_samples.ts";
 import {
   ingestQuotaReadings,
@@ -175,7 +175,6 @@ export async function pruneRestingWithWait<T extends QuotaRunnerLike>(input: {
 }): Promise<{ runners: T[]; wait?: ModelRunLimitWaitError }> {
   await refreshQuotaRuntime(input.runtime);
   const pruned = await removeRestingAfter(input);
-  if (pruned.removed <= 0) return { runners: pruned.runners };
   const wait = quotaChainWaitError({
     runtime: input.runtime,
     runners: input.originalRunners,
@@ -183,6 +182,24 @@ export async function pruneRestingWithWait<T extends QuotaRunnerLike>(input: {
     cooledUntil: input.cooledUntil,
   });
   return { runners: pruned.runners, ...(wait ? { wait } : {}) };
+}
+
+/** True for the wait error a subscription quota rest refused a spawn with (not the 24h run cap). */
+export function isQuotaRestWaitError(err: unknown): err is ModelRunLimitWaitError {
+  return isModelRunLimitWaitError(err) && quotaLimitNames().includes(err.limitName);
+}
+
+/** Translate a local filtered position back to the cached effective chain array. */
+export function chainAnchorIndex<T>(
+  effective: readonly T[],
+  runners: readonly T[],
+  index: number,
+  previous: number
+): number {
+  const current = runners[index];
+  if (!current) return previous;
+  const at = effective.indexOf(current);
+  return at >= 0 ? at : previous;
 }
 
 function quotaWaitErrorForAccount(

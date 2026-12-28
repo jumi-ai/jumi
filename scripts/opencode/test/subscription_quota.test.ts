@@ -497,6 +497,147 @@ describe("engine chain rest enforcement", () => {
     });
   });
 
+  test("a later call after a resting hop continues the third runner instead of respawning an earlier one", async () => {
+    await withTempDirs(["jumi-quota-hop4-"], async (workdir) => {
+      const third: NamedRunner = { name: "opencode", type: "opencode", model: "xai/grok-4.6", variant: "high" };
+      const store = new SubscriptionQuotaStore();
+      const runtime = seededRuntime(store, T0 + 1_000);
+      const called: string[] = [];
+      const chain = withEngineChain(
+        async (opts) => {
+          const name = opts.runnerName ?? opts.type ?? "";
+          called.push(name);
+          if (name === "claude") {
+            await ingestQuotaReadings(runtime, [reading({ percent: 80, observedAtMs: T0 })]);
+            return { status: "exit", exitCode: 1, message: "host: provider auth death", auth: true };
+          }
+          return { status: "ok", exitCode: 0 };
+        },
+        {
+          chain: [claude, codex, third],
+          selection: "ordered",
+          quotaRuntime: runtime,
+          worktreeDirty: async () => undefined,
+        }
+      );
+      expect((await chain({ model: "claude-opus-5", type: "claude", workdir })).status).toBe("ok");
+      expect(called).toEqual(["claude", "codex"]);
+
+      const hopped = await chain({ model: "claude-opus-5", type: "claude", workdir, hopFromIncomplete: true });
+      expect(hopped.status).toBe("ok");
+      expect(called).toEqual(["claude", "codex", "opencode"]);
+
+      // A later artifact-recovery round continues the third runner, not the second.
+      const recovered = await chain({ model: "claude-opus-5", type: "claude", workdir });
+      expect(recovered.status).toBe("ok");
+      expect(called).toEqual(["claude", "codex", "opencode", "opencode"]);
+
+      // The last runner has no next target: decline instead of respawning the third.
+      const declined = await chain({ model: "claude-opus-5", type: "claude", workdir, hopFromIncomplete: true });
+      expect(declined).toMatchObject({ status: "ok", hopDeclined: true });
+      expect(called).toEqual(["claude", "codex", "opencode", "opencode"]);
+    });
+  });
+
+  test("a quota rest landing at spawn hops to the next free runner", async () => {
+    await withTempDirs(["jumi-quota-spawn-rest-"], async (workdir) => {
+      const store = new SubscriptionQuotaStore();
+      let refreshes = 0;
+      const runtime = runtimeWith(store, { weekly: 80 }, () => T0 + 1_000, {
+        refresh: async () => {
+          refreshes++;
+          // The entry refresh passes; the spawn-time assert sees the rest.
+          if (refreshes === 2) store.ingest(reading({ percent: 80, observedAtMs: T0 }), T0 + 1_000);
+        },
+      });
+      const called: string[] = [];
+      const chain = withEngineChain(
+        async (opts) => {
+          called.push(opts.runnerName ?? opts.type ?? "");
+          return { status: "ok", exitCode: 0 };
+        },
+        {
+          chain: [claude, codex],
+          selection: "ordered",
+          quotaRuntime: runtime,
+          worktreeDirty: async () => undefined,
+        }
+      );
+      const result = await chain({ model: "claude-opus-5", type: "claude", workdir });
+      expect(result.status).toBe("ok");
+      expect(called).toEqual(["codex"]);
+      expect(result.runner?.type).toBe("codex");
+    });
+  });
+
+  test("a quota rest landing at spawn on a later runner hops to the next free runner", async () => {
+    await withTempDirs(["jumi-quota-spawn-rest2-"], async (workdir) => {
+      const third: NamedRunner = { name: "opencode", type: "opencode", model: "xai/grok-4.6", variant: "high" };
+      const store = new SubscriptionQuotaStore();
+      let refreshes = 0;
+      const runtime = runtimeWith(store, { weekly: 80 }, () => T0 + 1_000, {
+        refresh: async () => {
+          refreshes++;
+          // The second call's entry refresh passes; its spawn-time assert sees Codex resting.
+          if (refreshes === 6) {
+            store.ingest(reading({ account: "codex", percent: 80, observedAtMs: T0 }), T0 + 1_000);
+          }
+        },
+      });
+      const called: string[] = [];
+      const chain = withEngineChain(
+        async (opts) => {
+          const name = opts.runnerName ?? opts.type ?? "";
+          called.push(name);
+          if (name === "claude") {
+            return { status: "exit", exitCode: 1, message: "host: provider auth death", auth: true };
+          }
+          return { status: "ok", exitCode: 0 };
+        },
+        {
+          chain: [claude, codex, third],
+          selection: "ordered",
+          quotaRuntime: runtime,
+          worktreeDirty: async () => undefined,
+        }
+      );
+      expect((await chain({ model: "claude-opus-5", type: "claude", workdir })).status).toBe("ok");
+      expect(called).toEqual(["claude", "codex"]);
+      const second = await chain({ model: "claude-opus-5", type: "claude", workdir });
+      expect(second.status).toBe("ok");
+      expect(called).toEqual(["claude", "codex", "opencode"]);
+      expect(second.runner?.type).toBe("opencode");
+    });
+  });
+
+  test("a quota rest landing at spawn with no later runner still waits on the limit", async () => {
+    const store = new SubscriptionQuotaStore();
+    let refreshes = 0;
+    const runtime = runtimeWith(store, { weekly: 80 }, () => T0 + 1_000, {
+      refresh: async () => {
+        refreshes++;
+        if (refreshes === 2) store.ingest(reading({ percent: 80, observedAtMs: T0 }), T0 + 1_000);
+      },
+    });
+    const called: string[] = [];
+    const chain = withEngineChain(
+      async (opts) => {
+        called.push(opts.runnerName ?? opts.type ?? "");
+        return { status: "ok", exitCode: 0 };
+      },
+      { chain: [claude], selection: "ordered", quotaRuntime: runtime }
+    );
+    let thrown: unknown;
+    try {
+      await chain({ model: "claude-opus-5", type: "claude", workdir: "/w" });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(called).toEqual([]);
+    expect(thrown).toBeInstanceOf(ModelRunLimitWaitError);
+    expect(thrown).toMatchObject({ limitName: MAX_QUOTA_PERCENT_WEEKLY_ENV, limit: 80 });
+  });
+
   test("a resting current runner after an earlier hop parks instead of indexing past the chain", async () => {
     await withTempDirs(["jumi-quota-end-"], async (workdir) => {
       const store = new SubscriptionQuotaStore();
