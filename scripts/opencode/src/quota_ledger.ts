@@ -30,29 +30,6 @@ CREATE TABLE IF NOT EXISTS runner_quota_readings (
 );
 `;
 
-function keyOf(account: string, window: string): string {
-  return `${account}:${window}`;
-}
-
-/** Newest-observation-wins memory copy; shared by `MemoryReviewJobStore`. */
-export class MemoryRunnerQuotaReadings {
-  private readonly rows = new Map<string, QuotaReading>();
-
-  record(raw: QuotaReading): Promise<void> {
-    const reading = normalizeQuotaReading(raw);
-    if (!reading) return Promise.resolve();
-    const key = keyOf(reading.account, reading.window);
-    const previous = this.rows.get(key);
-    if (previous && reading.observedAtMs < previous.observedAtMs) return Promise.resolve();
-    this.rows.set(key, { ...reading });
-    return Promise.resolve();
-  }
-
-  list(): Promise<QuotaReading[]> {
-    return Promise.resolve([...this.rows.values()].map((row) => ({ ...row })));
-  }
-}
-
 export async function pgRecordRunnerQuotaReading(sql: SqlClient, raw: QuotaReading): Promise<void> {
   const reading = normalizeQuotaReading(raw);
   if (!reading) return;
@@ -180,10 +157,19 @@ export async function prepareQuotaRuntime(input: PrepareQuotaRuntimeInput): Prom
   const store = input.prior?.store ?? new SubscriptionQuotaStore();
   const baseNow = input.now ?? input.prior?.now ?? (() => Date.now());
   const ledger = input.store;
+  const refresh =
+    input.prior?.refresh ??
+    (typeof ledger.listRunnerQuotaReadings === "function"
+      ? async () => {
+          const persisted = (await ledger.listRunnerQuotaReadings?.()) ?? [];
+          for (const reading of persisted) store.restore(reading);
+        }
+      : undefined);
   const runtime: QuotaRuntime = {
     store,
     limits,
     now: baseNow,
+    ...(refresh ? { refresh } : {}),
     ...(input.prior?.persist
       ? { persist: input.prior.persist }
       : typeof ledger.recordRunnerQuotaReading === "function"
@@ -204,11 +190,16 @@ export async function prepareQuotaRuntime(input: PrepareQuotaRuntimeInput): Prom
         : {}),
     ...((input.log ?? input.prior?.log) ? { log: input.log ?? input.prior?.log } : {}),
   };
-  try {
-    const persisted = (await ledger.listRunnerQuotaReadings?.()) ?? [];
-    for (const reading of persisted) runtime.store.restore(reading);
-  } catch {
-    // Fail-open: process-local readings still enforce rest.
+  if (refresh) {
+    try {
+      await refresh();
+    } catch (err) {
+      // A lookup error is not an empty reading list: log and fail the tick
+      // before it leases a job that could spawn past a shared rest.
+      const log = input.log ?? input.prior?.log;
+      log?.(`quota reading hydration failed: ${err instanceof Error ? err.message : String(err)}`);
+      throw err;
+    }
   }
   return runtime;
 }

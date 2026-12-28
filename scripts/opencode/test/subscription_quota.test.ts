@@ -6,6 +6,7 @@ import { ClaudeStreamParser } from "../src/claude_usage.ts";
 import { loadConfig } from "../src/config.ts";
 import { withEngineChain } from "../src/fallback.ts";
 import { encodeLimitWaitMarker, ModelRunLimitWaitError, parseLimitWaitMarker } from "../src/model_run_limit.ts";
+import { prepareQuotaRuntime } from "../src/quota_ledger.ts";
 import {
   findCodexSessionFile,
   parseClaudeRateLimitEvent,
@@ -437,6 +438,193 @@ describe("engine chain rest enforcement", () => {
     expect(called).toEqual(["codex"]);
   });
 
+  test("memory ledger keeps the newest reading per account and window", async () => {
+    const store = new MemoryReviewJobStore();
+    const newer = reading({ percent: 80, observedAtMs: T0 + 10 });
+    await store.recordRunnerQuotaReading?.(newer);
+    await store.recordRunnerQuotaReading?.(reading({ percent: 20, observedAtMs: T0 }));
+    expect(await store.listRunnerQuotaReadings?.()).toEqual([newer]);
+  });
+
+  test("hopFromIncomplete after a resting Claude run hops to free Codex and spawns it", async () => {
+    await withTempDirs(["jumi-quota-hop-"], async (workdir) => {
+      const store = new SubscriptionQuotaStore();
+      const runtime = seededRuntime(store, T0 + 1_000);
+      const called: string[] = [];
+      const chain = withEngineChain(
+        async (opts) => {
+          const name = opts.runnerName ?? opts.type ?? "";
+          called.push(name);
+          if (name === "claude") {
+            await ingestQuotaReadings(runtime, [reading({ percent: 80, observedAtMs: T0 })]);
+          }
+          return { status: "ok", exitCode: 0 };
+        },
+        { chain: [claude, codex], selection: "ordered", quotaRuntime: runtime }
+      );
+      await chain({ model: "claude-opus-5", type: "claude", workdir });
+      const hopped = await chain({
+        model: "claude-opus-5",
+        type: "claude",
+        workdir,
+        hopFromIncomplete: true,
+      });
+      expect(hopped.status).toBe("ok");
+      expect(called).toEqual(["claude", "codex"]);
+    });
+  });
+
+  test("hopFromIncomplete with a free runner after a resting one spawns the next runner, not a later one", async () => {
+    await withTempDirs(["jumi-quota-hop3-"], async (workdir) => {
+      const third: NamedRunner = { name: "opencode", type: "opencode", model: "xai/grok-4.6", variant: "high" };
+      const store = new SubscriptionQuotaStore();
+      const runtime = seededRuntime(store, T0 + 1_000);
+      const called: string[] = [];
+      const chain = withEngineChain(
+        async (opts) => {
+          const name = opts.runnerName ?? opts.type ?? "";
+          called.push(name);
+          if (name === "claude") {
+            await ingestQuotaReadings(runtime, [reading({ percent: 80, observedAtMs: T0 })]);
+          }
+          return { status: "ok", exitCode: 0 };
+        },
+        { chain: [claude, codex, third], selection: "ordered", quotaRuntime: runtime }
+      );
+      await chain({ model: "claude-opus-5", type: "claude", workdir });
+      await chain({ model: "claude-opus-5", type: "claude", workdir, hopFromIncomplete: true });
+      expect(called).toEqual(["claude", "codex"]);
+    });
+  });
+
+  test("a resting current runner after an earlier hop parks instead of indexing past the chain", async () => {
+    await withTempDirs(["jumi-quota-end-"], async (workdir) => {
+      const store = new SubscriptionQuotaStore();
+      const runtime = seededRuntime(store, T0 + 1_000);
+      const called: string[] = [];
+      const chain = withEngineChain(
+        async (opts) => {
+          const name = opts.runnerName ?? opts.type ?? "";
+          called.push(name);
+          if (name === "claude") {
+            return { status: "exit", exitCode: 1, message: "host: provider auth death", auth: true };
+          }
+          await ingestQuotaReadings(runtime, [reading({ account: "codex", percent: 80, observedAtMs: T0 })]);
+          return { status: "ok", exitCode: 0 };
+        },
+        { chain: [claude, codex], selection: "ordered", quotaRuntime: runtime }
+      );
+      expect((await chain({ model: "claude-opus-5", type: "claude", workdir })).status).toBe("ok");
+      expect(called).toEqual(["claude", "codex"]);
+      let thrown: unknown;
+      try {
+        await chain({ model: "claude-opus-5", type: "claude", workdir });
+      } catch (err) {
+        thrown = err;
+      }
+      expect(called).toEqual(["claude", "codex"]);
+      expect(thrown).toBeInstanceOf(ModelRunLimitWaitError);
+    });
+  });
+
+  test("a continuation that falls back to another runner while Codex rests is a fresh spawn", async () => {
+    await withTempDirs(["jumi-quota-cont-"], async (workdir) => {
+      const store = new SubscriptionQuotaStore();
+      store.ingest(reading({ account: "codex", percent: 80 }), T0);
+      const runtime = seededRuntime(store, T0 + 1_000);
+      const calls: Array<{ runner?: string; continueSession?: boolean; hop?: boolean }> = [];
+      const chain = withEngineChain(
+        async (opts) => {
+          calls.push({
+            runner: opts.runnerName,
+            continueSession: opts.continueSession,
+            hop: opts.hop,
+          });
+          return { status: "ok", exitCode: 0 };
+        },
+        { chain: [codex, claude], selection: "ordered", quotaRuntime: runtime }
+      );
+      expect((await chain({ model: codex.model, type: "codex", workdir, continueSession: true })).status).toBe("ok");
+      expect(calls).toEqual([{ runner: "claude", continueSession: false, hop: undefined }]);
+    });
+  });
+
+  test("a rest recorded by another pod after hydration blocks the next spawn", async () => {
+    const ledger = new MemoryReviewJobStore();
+    const runtime = await prepareQuotaRuntime({
+      store: ledger,
+      config: { maxQuotaPercentWeekly: 80 },
+      now: () => T0 + 1_000,
+      log: () => {},
+    });
+    await ledger.recordRunnerQuotaReading?.(reading({ percent: 80, observedAtMs: T0 }));
+    expect(quotaAccountStatus(runtime.store, "claude", { weekly: 80 }, T0 + 1_000).resting).toBe(false);
+    const called: string[] = [];
+    const chain = withEngineChain(
+      async (opts) => {
+        called.push(opts.runnerName ?? "");
+        return { status: "ok", exitCode: 0 };
+      },
+      { chain: [claude], selection: "ordered", quotaRuntime: runtime }
+    );
+    let thrown: unknown;
+    try {
+      await chain({ model: "claude-opus-5", type: "claude", workdir: "/w" });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(called).toEqual([]);
+    expect(thrown).toBeInstanceOf(ModelRunLimitWaitError);
+  });
+
+  test("a quota refresh failure at spawn fails closed and logs", async () => {
+    const store = new SubscriptionQuotaStore();
+    const logs: string[] = [];
+    const runtime = runtimeWith(store, { weekly: 80 }, () => T0, {
+      refresh: async () => {
+        throw new Error("ledger down");
+      },
+      log: (line) => logs.push(line),
+    });
+    let spawns = 0;
+    const chain = withEngineChain(
+      async () => {
+        spawns++;
+        return { status: "ok", exitCode: 0 };
+      },
+      { chain: [claude], selection: "ordered", quotaRuntime: runtime }
+    );
+    await expect(chain({ model: "claude-opus-5", type: "claude", workdir: "/w" })).rejects.toThrow("ledger down");
+    expect(spawns).toBe(0);
+    expect(logs.some((line) => line.includes("quota reading refresh failed"))).toBe(true);
+  });
+
+  test("a newer reading below the limit wakes parked waiters even when this runtime missed the rest", async () => {
+    const ledger = new MemoryReviewJobStore();
+    const runtime = await prepareQuotaRuntime({
+      store: ledger,
+      config: { maxQuotaPercentWeekly: 80 },
+      now: () => T0 + 5_000,
+      log: () => {},
+    });
+    await ledger.recordRunnerQuotaReading?.(reading({ percent: 80, observedAtMs: T0 }));
+    expect(quotaAccountStatus(runtime.store, "claude", { weekly: 80 }, T0 + 5_000).resting).toBe(false);
+    await ledger.enqueue(makeJob());
+    const row = ledger.rows[0]!;
+    row.error = encodeLimitWaitMarker({
+      limitName: MAX_QUOTA_PERCENT_WEEKLY_ENV,
+      dueAtMs: T0 + 4 * DAY,
+      parkedAtMs: T0,
+      carriedError: null,
+    });
+    row.leasedUntil = T0 + 4 * DAY;
+    const latest = reading({ percent: 70, observedAtMs: T0 + 5_000 });
+    await ingestQuotaReadings(runtime, [latest]);
+    expect(quotaAccountStatus(runtime.store, "claude", { weekly: 80 }, T0 + 5_000).resting).toBe(false);
+    expect(row.leasedUntil).toBeNull();
+    expect(await ledger.listRunnerQuotaReadings?.()).toEqual([latest]);
+  });
+
   test("79 percent does not rest; all resting waits with the shared reason and no spawn", async () => {
     const store = new SubscriptionQuotaStore();
     store.ingest(reading({ percent: 79 }), T0);
@@ -648,6 +836,85 @@ describe("job wait and board/metrics visibility", () => {
       const done = (await store.get(1))!;
       expect(done.state).toBe("skipped");
       expect(done.attempt).toBe(0);
+    });
+  });
+
+  test("a rest landing after tick hydration blocks the spawn and parks without an attempt", async () => {
+    await withWorkspace(async (home) => {
+      const store = new MemoryReviewJobStore();
+      await store.enqueueIssue(makeIssueJob());
+      const resetAt = T0 + 4 * DAY;
+      let engineCalls = 0;
+      await processWorkerTick(
+        store,
+        makeWorkerConfig({ home, maxQuotaPercentWeekly: 80 }),
+        workerApi(),
+        "worker-concurrent",
+        {
+          now: () => T0 + 1_000,
+          implement: async (opts) => {
+            await store.recordRunnerQuotaReading?.(reading({ percent: 80, resetAtMs: resetAt, observedAtMs: T0 }));
+            const chain = withEngineChain(
+              async () => {
+                engineCalls++;
+                return { status: "ok" as const, exitCode: 0 };
+              },
+              {
+                chain: [claude],
+                selection: "ordered",
+                ...(opts.runnerCooldowns ? { runnerCooldowns: opts.runnerCooldowns } : {}),
+                ...(opts.quotaRuntime ? { quotaRuntime: opts.quotaRuntime } : {}),
+              }
+            );
+            await chain({ model: "claude-opus-5", type: "claude", workdir: home });
+            return { status: "skipped" as const, reason: "done" };
+          },
+        },
+        () => {}
+      );
+      const row = (await store.get(1))!;
+      expect(engineCalls).toBe(0);
+      expect(row.state).toBe("queued");
+      expect(row.attempt).toBe(0);
+      expect(row.leasedUntil).toBe(resetAt);
+      expect(parseLimitWaitMarker(row.error)?.limitName).toBe(MAX_QUOTA_PERCENT_WEEKLY_ENV);
+    });
+  });
+
+  test("a quota hydration failure fails the tick before leasing or spawning", async () => {
+    await withWorkspace(async (home) => {
+      const store = new MemoryReviewJobStore();
+      await store.enqueueIssue(makeIssueJob());
+      store.listRunnerQuotaReadings = async () => {
+        throw new Error("quota ledger down");
+      };
+      const logs: string[] = [];
+      let spawned = 0;
+      let thrown: unknown;
+      try {
+        await processWorkerTick(
+          store,
+          makeWorkerConfig({ home, maxQuotaPercentWeekly: 80 }),
+          workerApi(),
+          "worker-hydrate",
+          {
+            now: () => T0,
+            implement: async () => {
+              spawned++;
+              return { status: "skipped" as const, reason: "done" };
+            },
+          },
+          (line) => logs.push(line)
+        );
+      } catch (err) {
+        thrown = err;
+      }
+      expect(spawned).toBe(0);
+      expect(thrown).toBeInstanceOf(Error);
+      expect((thrown as Error).message).toContain("quota ledger down");
+      expect(logs.some((line) => line.includes("quota reading hydration failed"))).toBe(true);
+      expect((await store.get(1))?.state).toBe("queued");
+      expect((await store.get(1))?.attempt).toBe(0);
     });
   });
 

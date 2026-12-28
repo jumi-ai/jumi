@@ -165,7 +165,7 @@ import {
 } from "./strict_refresh_queue.ts";
 import { deleteReviewStuckLatch } from "./stuck.ts";
 import * as stuckKickTargetModule from "./stuck_kick_target.ts";
-import type { QuotaReading } from "./subscription_quota.ts";
+import { type QuotaReading, SubscriptionQuotaStore } from "./subscription_quota.ts";
 import { isExternalIssueJob } from "./tracker.ts";
 import type { IssueJob, IssueJobTrigger, ReviewJob } from "./types.ts";
 import { assertValidIssueJobForEnqueue } from "./worker_intent.ts";
@@ -1802,7 +1802,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   private nextRunUsageId = 1;
   readonly runUsage: Array<NewRunUsageRow & { id: number }> = [];
   readonly modelRuns: modelRunLimit.ModelRunRow[] = [];
-  private readonly quotaReadings = new quotaLedger.MemoryRunnerQuotaReadings();
+  private readonly quotaReadings = new SubscriptionQuotaStore();
   private nextReclaimId = 1;
   readonly jobReclaims: Array<NewJobReclaimRow & { id: number; createdAt: number }> = [];
   private nextSuggestionId = 1;
@@ -2850,8 +2850,11 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     mrs.memoryParkModelRunWait(this, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}) });
   countModelRunsInWindow = (now?: Date) => mrs.memoryCountModelRunsInWindow(this, now);
   countModelRunWaiters = (limitName?: string) => mrs.memoryCountModelRunWaiters(this, limitName);
-  recordRunnerQuotaReading = (reading: QuotaReading) => this.quotaReadings.record(reading);
-  listRunnerQuotaReadings = () => this.quotaReadings.list();
+  recordRunnerQuotaReading = (reading: QuotaReading) => {
+    this.quotaReadings.restore(reading);
+    return Promise.resolve();
+  };
+  listRunnerQuotaReadings = () => Promise.resolve(this.quotaReadings.list());
   wakeQuotaRestWaiters = (limitNames: readonly string[], now = new Date()) =>
     this.locked(() => quotaLedger.memoryWakeQuotaRestWaiters(this.rows, limitNames, now.getTime()));
 

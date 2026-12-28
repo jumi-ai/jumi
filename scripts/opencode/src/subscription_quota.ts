@@ -300,6 +300,8 @@ export interface QuotaRuntime {
   now: () => number;
   persist?: (reading: QuotaReading) => Promise<void> | void;
   wakeWaiters?: (options: { limitNames: string[] }) => Promise<void> | void;
+  /** Reload the newest persisted readings into `store` (newest observation wins). */
+  refresh?: () => Promise<void> | void;
   log?: (message: string) => void;
 }
 
@@ -327,8 +329,27 @@ export function resolveQuotaRuntime(explicit?: QuotaRuntime | null): QuotaRuntim
   return defaultRuntime.runtime;
 }
 
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Reload the newest shared readings before a policy decision. A lookup error
+ * is never treated as an empty reading list: log it and reject so callers fail
+ * closed rather than spawn on an account another pod may have rested.
+ */
+export async function refreshQuotaRuntime(runtime: Pick<QuotaRuntime, "refresh" | "log">): Promise<void> {
+  if (!runtime.refresh) return;
+  try {
+    await runtime.refresh();
+  } catch (err) {
+    runtime.log?.(`quota reading refresh failed: ${errorText(err)}`);
+    throw err;
+  }
+}
+
 /** Apply one reading to the runtime, persist it, and wake waiters when an account stops resting. */
-async function ingestQuotaReading(runtime: QuotaRuntime, raw: QuotaReading): Promise<boolean> {
+async function ingestQuotaReading(runtime: QuotaRuntime, raw: QuotaReading, refreshFailed: boolean): Promise<boolean> {
   const reading = normalizeQuotaReading(raw);
   if (!reading) return false;
   const nowMs = runtime.now();
@@ -339,26 +360,41 @@ async function ingestQuotaReading(runtime: QuotaRuntime, raw: QuotaReading): Pro
     try {
       await runtime.persist(accepted);
     } catch (err) {
-      runtime.log?.(`quota reading persist failed: ${err instanceof Error ? err.message : String(err)}`);
+      runtime.log?.(`quota reading persist failed: ${errorText(err)}`);
     }
   }
   const after = quotaAccountStatus(runtime.store, reading.account, runtime.limits, runtime.now());
-  if (beforeResting && !after.resting && runtime.wakeWaiters) {
+  // A rest may have been written by another pod after this tick hydrated, so
+  // also wake when the refresh that preceded this ingest failed: the accepted
+  // below-limit reading is then the newest shared state.
+  if ((beforeResting || refreshFailed) && !after.resting && runtime.wakeWaiters) {
     try {
       await runtime.wakeWaiters({ limitNames: quotaLimitNames() });
     } catch (err) {
       // Best-effort: a failed wake leaves the row to its due time, but log it
       // so a broken wake query is visible instead of silently waiting for days.
-      runtime.log?.(`quota rest waiter wake failed: ${err instanceof Error ? err.message : String(err)}`);
+      runtime.log?.(`quota rest waiter wake failed: ${errorText(err)}`);
     }
   }
   return true;
 }
 
 export async function ingestQuotaReadings(runtime: QuotaRuntime, readings: readonly QuotaReading[]): Promise<number> {
+  if (readings.length === 0) return 0;
+  // Refresh from the shared ledger first so beforeResting reflects a rest
+  // another pod recorded after this runtime hydrated.
+  let refreshFailed = false;
+  if (runtime.refresh) {
+    try {
+      await runtime.refresh();
+    } catch (err) {
+      refreshFailed = true;
+      runtime.log?.(`quota reading refresh failed: ${errorText(err)}; continuing with local readings`);
+    }
+  }
   let accepted = 0;
   for (const reading of readings) {
-    if (await ingestQuotaReading(runtime, reading)) accepted++;
+    if (await ingestQuotaReading(runtime, reading, refreshFailed)) accepted++;
   }
   return accepted;
 }

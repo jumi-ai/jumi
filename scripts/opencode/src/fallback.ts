@@ -660,6 +660,7 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
     if (prepared.wait) throw prepared.wait;
     runners = prepared.runners;
     index = prepared.index;
+    const replacedCurrent = prepared.replacedCurrent === true;
     const pruneRestingAfter = async (): Promise<void> => {
       const pruned = await pruneRestingWithWait({ ...quotaArgs, runners, originalRunners, index });
       runners = pruned.runners;
@@ -690,9 +691,12 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
       const current = runners[index]!;
       let next = runners[index + 1];
       let result: EngineResult | undefined;
+      const currentExtra: Partial<EngineRunOptions> = replacedCurrent
+        ? { deferQuotaExit: true, continueSession: false }
+        : { deferQuotaExit: true };
       try {
         result = stampRunner(
-          await recording(engineOptsForRunner(opts, current, { deferQuotaExit: true }, keyEnvNames)),
+          await recording(engineOptsForRunner(opts, current, currentExtra, keyEnvNames)),
           current,
           index
         );
@@ -778,7 +782,8 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
         runner,
         {
           deferQuotaExit: true,
-          ...(hopSpawn ? { continueSession: false, hop: true } : {}),
+          ...(hopSpawn ? { hop: true } : {}),
+          ...(hopSpawn || replacedCurrent ? { continueSession: false } : {}),
         },
         keyEnvNames
       );
