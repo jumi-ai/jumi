@@ -478,6 +478,22 @@ export function shouldEnqueueGithubIssue(
   return { type: "skip", reason: `unsupported action ${payload.action}` };
 }
 
+/**
+ * Routine GitHub issue pickup skip: a non-PR issue `labeled` with a label
+ * other than the configured pickup label. The bot-sender check in
+ * `shouldEnqueueGithubIssue` runs first, so that skip keeps precedence.
+ * This final decision leaves the issue's board sit untouched instead of
+ * recording a `not-labeled` card. PR label skips keep recording theirs.
+ */
+function isRoutineLabeledOtherIssueSkip(payload: GiteaIssuePayload, decision: IssueWebhookDecision): boolean {
+  return (
+    decision.type === "skip" &&
+    decision.reason === "labeled other label" &&
+    payload.action === "labeled" &&
+    payload.issue.pull_request == null
+  );
+}
+
 function validateGithubReview(
   payload: ReturnType<typeof parsePullRequestPayload>,
   policy: WebhookPolicy,
@@ -1962,6 +1978,9 @@ export async function handleGithubWebhookEvent(
           if (cleared) return cleared;
           return skipped(decision.reason, logger);
         }
+        // Routine other-label issue pickup: leave any existing sit untouched
+        // (no insert, overwrite, refresh, or clear) and create no card.
+        if (isRoutineLabeledOtherIssueSkip(payload, decision)) return skipped(decision.reason, logger);
         const [owner, repo] = payload.repository.full_name.split("/");
         if (owner && repo) {
           const remembered = await rememberGithubSkip(
