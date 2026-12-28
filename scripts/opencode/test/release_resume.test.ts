@@ -39,6 +39,7 @@ interface StubOverrides {
 /** Stub deps recording every finish/repair call, so ordering and stop-at-first-hold are observable. */
 function stubDeps(overrides: StubOverrides = {}) {
   const finished: string[] = [];
+  const finishSelections: Array<string | null> = [];
   const repaired: string[] = [];
   const enumeration: ReleaseEnumeration = overrides.enumeration ?? {
     kind: "ok",
@@ -70,8 +71,9 @@ function stubDeps(overrides: StubOverrides = {}) {
       }
       return { kind: "ok", record: defaultVerdict(tuple) };
     },
-    finish: async (tuple) => {
+    finish: async (tuple, selection) => {
       finished.push(tuple.version);
+      finishSelections.push(selection?.highestPublishedVersionAtSelection ?? null);
       const result = overrides.finishResults?.get(tuple.version) ?? "finished";
       if (result === "finished") return { kind: "finished" };
       return {
@@ -84,7 +86,7 @@ function stubDeps(overrides: StubOverrides = {}) {
       return overrides.legacy ?? { kind: "clear", movedSides: [] };
     },
   };
-  return { deps, finished, repaired };
+  return { deps, finished, finishSelections, repaired };
 }
 
 describe("safeDetailFromError classification", () => {
@@ -124,6 +126,21 @@ describe("reconcileReleases ordering and holds", () => {
     expect(finished).toEqual(["v1.0.1", "v1.0.2"]);
     if (outcome.kind !== "clear") throw new Error("expected clear");
     expect(outcome.resumed.map((entry) => entry.version)).toEqual(["v1.0.1", "v1.0.2"]);
+  });
+
+  test("each finish receives the selection list's highest published version", async () => {
+    const { deps, finished, finishSelections } = stubDeps({
+      enumeration: {
+        kind: "ok",
+        candidates: [candidateFor("v1.0.1", "42")],
+        newestPublishedRelease: "v1.0.2",
+        highestPublished: { version: "v1.0.2", sha, tuple: tupleFor("v1.0.2", "43") },
+      },
+    });
+    const outcome = await reconcileReleases(deps);
+    expect(outcome.kind).toBe("clear");
+    expect(finished).toEqual(["v1.0.1"]);
+    expect(finishSelections).toEqual(["v1.0.2"]);
   });
 
   test("the first unproven candidate stops the walk: later proven ones are never finished", async () => {

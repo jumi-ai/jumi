@@ -1942,6 +1942,8 @@ describe("gate-verified publish-github", () => {
         ],
         makeLatest: true,
         latestMoved: true,
+        finalHighestPublishedVersion: "v1.0.1",
+        blockingHigherVersion: null,
       });
       const tagPost = gh.calls.find((call) => call.method === "POST" && call.url.endsWith("/git/tags"));
       expect(tagPost?.body).toMatchObject({ tag: "v1.0.1", object: target });
@@ -2016,6 +2018,8 @@ describe("gate-verified publish-github", () => {
         ],
         makeLatest: true,
         latestMoved: true,
+        finalHighestPublishedVersion: "v1.0.1",
+        blockingHigherVersion: null,
       });
       // No GitHub writes; both `latest` refs already exact, so the guarded
       // step-6 move writes nothing at all (no duplicate PUTs on a re-run).
@@ -2062,6 +2066,8 @@ describe("gate-verified publish-github", () => {
         ],
         makeLatest: true,
         latestMoved: true,
+        finalHighestPublishedVersion: "v1.0.2",
+        blockingHigherVersion: null,
       });
       const tagPost = gh.calls.find((call) => call.method === "POST" && call.url.endsWith("/git/tags"));
       expect(tagPost?.body).toMatchObject({ tag: "v1.0.2", object: target });

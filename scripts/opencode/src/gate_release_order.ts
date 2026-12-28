@@ -21,7 +21,7 @@ import {
   reserveReleaseTag,
 } from "./release_receipt.ts";
 import { SafeDetailError } from "./safe_detail.ts";
-import { compareVersions } from "./semver.ts";
+import { compareVersions, parseVersionTag } from "./semver.ts";
 
 type PublishGitHubOutcome = "published" | "already-published" | "conflict";
 
@@ -55,6 +55,10 @@ export interface PublishGitHubResult {
   makeLatest: boolean;
   /** True only when step 6 left both `latest` refs at this version (moved or already exact; never for an older version). */
   latestMoved: boolean;
+  /** Highest published semver in the final (post-verification) paginated list, or null when it held no eligible version (also null on the step-3 `conflict` outcome, before any list is read). A stale list can omit the verified version, so this can be lower than `version` even when `latestMoved` is true. */
+  finalHighestPublishedVersion: string | null;
+  /** The greatest strictly-higher published semver that forbade the `latest` move, or null when no higher published version was seen (in either publication list, or — on the reconcile finish path — in the selection list). */
+  blockingHigherVersion: string | null;
   /** Set only on the step-3 `conflict` outcome: the tag stays, no Release/`latest` followed. */
   conflict?: PublishGitHubConflict;
 }
@@ -82,6 +86,8 @@ export interface PublicationStepsOpts {
   body: string | (() => string | Promise<string>);
   bump?: string;
   override: boolean;
+  /** Highest published semver in the completed Release list that selected this reservation (reconcile finishes only). A strictly higher value vetoes the `latest` move even when both publication lists omit it. Absent on the nightly publish path, where reservation selection does not supply it. */
+  selectionHighestPublishedVersion?: string | null;
   /** Completion log sink (default: console.log). Resumes pass a quiet sink so stdout stays machine-readable. */
   logLine?: (line: string) => void;
 }
@@ -170,6 +176,8 @@ async function runPublicationSteps2To6(opts: PublicationStepsOpts & { bump: stri
         versionRefs,
         makeLatest: false,
         latestMoved: false,
+        finalHighestPublishedVersion: null,
+        blockingHigherVersion: null,
         conflict,
       };
     }
@@ -208,12 +216,29 @@ async function runPublicationSteps2To6(opts: PublicationStepsOpts & { bump: stri
     expectedReleaseDigests: sides.map(({ side, image, digest }) => ({ side, image, digest })),
   });
   const verified = await verifyPublishedGitHubRelease({ ...githubOpts, sha: resolvedSha, version: expectedVersion });
-  // Step 6 (`latest` last): recheck this is still the highest released
-  // semver, then move each `latest` verifying each move. An older
+  // Step 6 (`latest` last): both paginated publication lists must have
+  // completed (the step-5 read above, this final read now); a failed,
+  // malformed, or over-bound read throws before either alias write. A
+  // strictly higher published semver in either list — or, for a
+  // reconcile finish, in the selection list that chose the reservation
+  // — forbids both alias writes for this older version. Otherwise
+  // confirm both aliases in this attempt even when the final list is
+  // stale (omits the verified version, or holds no eligible version at
+  // all): the exact Release was just verified, so a list ending at the
+  // previous version is not evidence against promoting. An older
   // version never moves `latest`.
   const highestAfter = highestPublishedReleaseVersion(await listPublishedReleaseVersions(githubOpts));
+  const blockingHigherVersion = [highestBefore, highestAfter, opts.selectionHighestPublishedVersion ?? null]
+    .filter(
+      (version): version is string =>
+        version !== null && parseVersionTag(version) !== null && compareVersions(version, expectedVersion) > 0
+    )
+    .reduce<string | null>(
+      (best, version) => (best === null || compareVersions(version, best) > 0 ? version : best),
+      null
+    );
   let latestMoved = false;
-  if (highestAfter === expectedVersion) {
+  if (blockingHigherVersion === null) {
     for (const { side, image, digest } of sides) {
       // Guarded move: a `latest` already at the tested digest (an
       // interrupted run may have moved one side) is left untouched —
@@ -244,8 +269,12 @@ async function runPublicationSteps2To6(opts: PublicationStepsOpts & { bump: stri
   }
   const outcome: PublishGitHubOutcome =
     reserved.tagCreated || createdRelease.releaseCreated ? "published" : "already-published";
+  const latestReport =
+    blockingHigherVersion === null
+      ? "latestConfirmed=true (both aliases confirmed at their tested digests)"
+      : `latestConfirmed=false blockedByHigherVersion=${blockingHigherVersion} (higher published version ${blockingHigherVersion} prevents promotion)`;
   (opts.logLine ?? console.log)(
-    `${outcome === "published" ? "Published" : "Confirmed existing"} ${expectedVersion} bump=${opts.bump}${opts.override ? " override" : ""} tagCreated=${reserved.tagCreated} releaseCreated=${createdRelease.releaseCreated} verified=${verified.sha}`
+    `${outcome === "published" ? "Published" : "Confirmed existing"} ${expectedVersion} bump=${opts.bump}${opts.override ? " override" : ""} tagCreated=${reserved.tagCreated} releaseCreated=${createdRelease.releaseCreated} verified=${verified.sha} finalHighestPublished=${highestAfter ?? "none"} ${latestReport}`
   );
   return {
     outcome,
@@ -257,5 +286,7 @@ async function runPublicationSteps2To6(opts: PublicationStepsOpts & { bump: stri
     versionRefs,
     makeLatest,
     latestMoved,
+    finalHighestPublishedVersion: highestAfter,
+    blockingHigherVersion,
   };
 }
