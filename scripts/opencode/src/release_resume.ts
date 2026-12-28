@@ -63,6 +63,12 @@ type FinishOutcome = { kind: "finished" } | { kind: "conflict"; detail: string }
 type LegacyLatestRepairOutcome =
   { kind: "clear"; movedSides: string[] } | { kind: "hold"; detail: string } | { kind: "unknown"; detail: string };
 
+/** Selection context handed to each reservation finish in one reconcile invocation. */
+interface ReconcileFinishContext {
+  /** Highest published semver in the completed Release list used to select reservations at the start of this invocation (null when it held none). A strictly higher value vetoes that reservation's `latest` writes even when both publication lists omit it. */
+  highestPublishedVersionAtSelection: string | null;
+}
+
 export interface ReconcileDeps {
   enumerate: () => Promise<ReleaseEnumeration>;
   defaultBranch: () => Promise<{ kind: "ok"; branch: string } | { kind: "unknown"; detail: string }>;
@@ -72,7 +78,7 @@ export interface ReconcileDeps {
   verdict: (tuple: ReleaseTagTuple) => Promise<NightlyVerdictFetch>;
   repoFullName: string;
   overrideAllowlistRaw?: string | null;
-  finish: (tuple: ReleaseTagTuple) => Promise<FinishOutcome>;
+  finish: (tuple: ReleaseTagTuple, selection: ReconcileFinishContext) => Promise<FinishOutcome>;
   repairLegacyLatest: (version: string) => Promise<LegacyLatestRepairOutcome>;
 }
 
@@ -267,7 +273,9 @@ export async function reconcileReleases(deps: ReconcileDeps): Promise<ReconcileO
         tuple
       );
     }
-    const finished = await deps.finish(tuple);
+    const finished = await deps.finish(tuple, {
+      highestPublishedVersionAtSelection: enumeration.newestPublishedRelease,
+    });
     if (finished.kind !== "finished") {
       return hold(
         candidate.version,
@@ -368,7 +376,7 @@ function remoteReconcileDeps(req: ReconcileRemoteRequest): ReconcileDeps {
     defaultBranch: () => (defaultBranchCache ??= fetchDefaultBranch(apiOpts)),
     runAttempt: (tuple) => fetchWorkflowRunAttempt({ ...apiOpts, runId: tuple.runId, attempt: tuple.attempt }),
     verdict: (tuple) => fetchNightlyVerdict({ ...apiOpts, runId: tuple.runId, attempt: tuple.attempt }),
-    async finish(tuple) {
+    async finish(tuple, selection) {
       const sides: GateReleaseSide[] = [
         { side: "reviewer", image: images.reviewer, digest: tuple.reviewerDigest },
         { side: "worker", image: images.worker, digest: tuple.workerDigest },
@@ -387,6 +395,7 @@ function remoteReconcileDeps(req: ReconcileRemoteRequest): ReconcileDeps {
           sides,
           body: async () => releaseBodyWithImages(await req.releaseBodyForTuple(tuple), sides),
           override: Boolean(tuple.overrideActor && tuple.overrideReason),
+          selectionHighestPublishedVersion: selection?.highestPublishedVersionAtSelection ?? null,
         });
         if (result.outcome === "conflict" && result.conflict) {
           const conflict = result.conflict;
