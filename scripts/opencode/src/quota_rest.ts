@@ -57,11 +57,13 @@ async function filterRestingForSpawn<T extends QuotaRunnerLike>(input: {
   removed: number;
   continuationKept: boolean;
   removedResting: T[];
+  removedRestingAfter: T[];
   currentRemoved: boolean;
 }> {
   const hopFromIncomplete = input.opts.hopFromIncomplete === true;
   const kept: T[] = [];
   const removedResting: T[] = [];
+  const removedRestingAfter: T[] = [];
   let beforeCount = 0;
   let removed = 0;
   let continuationKept = false;
@@ -83,6 +85,7 @@ async function filterRestingForSpawn<T extends QuotaRunnerLike>(input: {
       if (!continuation) {
         removed++;
         removedResting.push(runner);
+        if (i > input.index) removedRestingAfter.push(runner);
         if (i === input.index) currentRemoved = true;
         logSkippedResting(runner, input.log);
         continue;
@@ -98,6 +101,7 @@ async function filterRestingForSpawn<T extends QuotaRunnerLike>(input: {
     removed,
     continuationKept,
     removedResting,
+    removedRestingAfter,
     currentRemoved,
   };
 }
@@ -114,6 +118,8 @@ export async function prepareQuotaRunnersForSpawn<T extends QuotaRunnerLike>(inp
   runners: T[];
   index: number;
   wait?: ModelRunLimitWaitError;
+  /** A hopFromIncomplete wait to throw only after the hop passes the lease check. */
+  hopWait?: ModelRunLimitWaitError;
   /** The runner at the requested index was skipped, so the shifted runner is a fresh spawn. */
   replacedCurrent?: boolean;
 }> {
@@ -138,6 +144,21 @@ export async function prepareQuotaRunnersForSpawn<T extends QuotaRunnerLike>(inp
       cooledUntil: input.cooledUntil,
     });
     if (removedWait) return { runners: filtered.runners, index: filtered.index, wait: removedWait, ...replaced };
+  }
+  const hopFromIncomplete = input.opts.hopFromIncomplete === true;
+  const hopRefusal = input.opts.continueSession === true || input.opts.abortSignal?.aborted === true;
+  const noKeptRunnerAfter = filtered.index >= filtered.runners.length - 1;
+  if (hopFromIncomplete && !hopRefusal && noKeptRunnerAfter && filtered.removedRestingAfter.length > 0) {
+    // The incomplete hop's next allowed runner(s) rest: park on the shared
+    // limit marker instead of declining into a terminal skip. Defer the throw
+    // so the caller's existing lease refusal still returns hopDeclined.
+    const hopWait = quotaChainWaitError({
+      runtime: input.runtime,
+      runners: filtered.removedRestingAfter,
+      nowMs: input.nowMs,
+      cooledUntil: input.cooledUntil,
+    });
+    if (hopWait) return { runners: filtered.runners, index: filtered.index, hopWait, ...replaced };
   }
   return { runners: filtered.runners, index: filtered.index, ...replaced };
 }

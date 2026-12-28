@@ -218,12 +218,7 @@ export async function renderQuotaRestMetrics(
   now = new Date(),
   opts: QuotaMetricsOpts = {}
 ): Promise<string> {
-  let readings: QuotaReading[] = [];
-  try {
-    readings = (await store.listRunnerQuotaReadings?.()) ?? [];
-  } catch {
-    readings = [];
-  }
+  const readings = (await store.listRunnerQuotaReadings?.()) ?? [];
   const quotaStore = new SubscriptionQuotaStore();
   for (const reading of readings) quotaStore.restore(reading);
   const limits = opts.limits ?? resolveQuotaLimits({}, process.env);

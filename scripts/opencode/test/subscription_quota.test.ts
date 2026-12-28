@@ -438,12 +438,116 @@ describe("engine chain rest enforcement", () => {
     expect(called).toEqual(["codex"]);
   });
 
-  test("memory ledger keeps the newest reading per account and window", async () => {
+  test("memory ledger keeps the newest reading per account and window in Postgres order", async () => {
     const store = new MemoryReviewJobStore();
-    const newer = reading({ percent: 80, observedAtMs: T0 + 10 });
-    await store.recordRunnerQuotaReading?.(newer);
+    const weekly = reading({ percent: 80, observedAtMs: T0 + 10 });
+    const fiveHour = reading({
+      window: "5h",
+      percent: 40,
+      resetAtMs: T0 + 5 * 60 * 60 * 1000,
+      observedAtMs: T0 + 10,
+    });
+    const codexWeekly = reading({ account: "codex", percent: 30, observedAtMs: T0 + 10 });
+    await store.recordRunnerQuotaReading?.(weekly);
+    await store.recordRunnerQuotaReading?.(codexWeekly);
+    await store.recordRunnerQuotaReading?.(fiveHour);
     await store.recordRunnerQuotaReading?.(reading({ percent: 20, observedAtMs: T0 }));
-    expect(await store.listRunnerQuotaReadings?.()).toEqual([newer]);
+    expect(await store.listRunnerQuotaReadings?.()).toEqual([fiveHour, weekly, codexWeekly]);
+  });
+
+  test("the chainIndex stamped on a result and thrown error stays anchored after resting runners are filtered", async () => {
+    await withTempDirs(["jumi-quota-stamp-"], async (workdir) => {
+      const third: NamedRunner = { name: "opencode", type: "opencode", model: "xai/grok-4.6", variant: "high" };
+      const store = new SubscriptionQuotaStore();
+      const runtime = seededRuntime(store, T0 + 1_000);
+      let failThird = false;
+      const chain = withEngineChain(
+        async (opts) => {
+          const name = opts.runnerName ?? opts.type ?? "";
+          if (name === "claude" || name === "codex") {
+            return { status: "exit", exitCode: 1, message: "host: provider auth death", auth: true };
+          }
+          if (failThird) throw new Error("opencode down");
+          return { status: "ok", exitCode: 0 };
+        },
+        { chain: [claude, codex, third], selection: "ordered", quotaRuntime: runtime }
+      );
+      expect((await chain({ model: "claude-opus-5", type: "claude", workdir })).status).toBe("ok");
+      // Both earlier subscription accounts rest when the next call resumes on runner 2.
+      store.ingest(reading({ account: "claude", percent: 80, observedAtMs: T0 }), T0 + 1_000);
+      store.ingest(reading({ account: "codex", percent: 80, observedAtMs: T0 }), T0 + 1_000);
+      const result = await chain({ model: "claude-opus-5", type: "claude", workdir });
+      expect(result.status).toBe("ok");
+      expect(result.runner?.type).toBe("opencode");
+      expect(result.chainIndex).toBe(2);
+
+      failThird = true;
+      let thrown: unknown;
+      try {
+        await chain({ model: "claude-opus-5", type: "claude", workdir });
+      } catch (err) {
+        thrown = err;
+      }
+      expect((thrown as { chainIndex?: number } | undefined)?.chainIndex).toBe(2);
+    });
+  });
+
+  test("hopFromIncomplete parks on a resting next runner instead of declining", async () => {
+    await withTempDirs(["jumi-quota-hop-rest-"], async (workdir) => {
+      const store = new SubscriptionQuotaStore();
+      const runtime = seededRuntime(store, T0 + 1_000);
+      const codexReset = T0 + 4 * DAY;
+      let calls = 0;
+      const chain = withEngineChain(
+        async () => {
+          calls++;
+          return { status: "ok", exitCode: 0 };
+        },
+        { chain: [claude, codex], selection: "ordered", quotaRuntime: runtime }
+      );
+      expect((await chain({ model: "claude-opus-5", type: "claude", workdir })).status).toBe("ok");
+      expect(calls).toBe(1);
+      // Another job rests Codex after this job's chain order was cached.
+      store.ingest(reading({ account: "codex", percent: 80, resetAtMs: codexReset, observedAtMs: T0 }), T0 + 1_000);
+      let thrown: unknown;
+      try {
+        await chain({ model: "claude-opus-5", type: "claude", workdir, hopFromIncomplete: true });
+      } catch (err) {
+        thrown = err;
+      }
+      expect(calls).toBe(1);
+      expect(thrown).toBeInstanceOf(ModelRunLimitWaitError);
+      expect(thrown).toMatchObject({
+        limitName: MAX_QUOTA_PERCENT_WEEKLY_ENV,
+        limit: 80,
+        dueAtMs: codexReset,
+      });
+    });
+  });
+
+  test("hopFromIncomplete still declines when the hop lease is refused for a resting next runner", async () => {
+    await withTempDirs(["jumi-quota-hop-rest-lease-"], async (workdir) => {
+      const store = new SubscriptionQuotaStore();
+      const runtime = seededRuntime(store, T0 + 1_000);
+      let calls = 0;
+      const chain = withEngineChain(
+        async () => {
+          calls++;
+          return { status: "ok", exitCode: 0 };
+        },
+        {
+          chain: [claude, codex],
+          selection: "ordered",
+          quotaRuntime: runtime,
+          extendLease: async () => false,
+        }
+      );
+      expect((await chain({ model: "claude-opus-5", type: "claude", workdir })).status).toBe("ok");
+      store.ingest(reading({ account: "codex", percent: 80, observedAtMs: T0 }), T0 + 1_000);
+      const hopped = await chain({ model: "claude-opus-5", type: "claude", workdir, hopFromIncomplete: true });
+      expect(hopped).toEqual({ status: "ok", hopDeclined: true });
+      expect(calls).toBe(1);
+    });
   });
 
   test("hopFromIncomplete after a resting Claude run hops to free Codex and spawns it", async () => {
@@ -1122,5 +1226,13 @@ describe("job wait and board/metrics visibility", () => {
     );
     expect(metrics).toContain('jumi_runner_quota_resting{account="claude"} 1');
     expect(metrics).toContain('jumi_runner_quota_resting{account="codex"} 0');
+  });
+
+  test("metrics fail closed when the quota readings lookup fails", async () => {
+    const store = new MemoryReviewJobStore();
+    store.listRunnerQuotaReadings = async () => {
+      throw new Error("quota readings down");
+    };
+    await expect(renderQueueMetrics(store, new Date(T0))).rejects.toThrow("quota readings down");
   });
 });

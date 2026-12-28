@@ -166,7 +166,13 @@ export class SubscriptionQuotaStore {
   }
 
   list(): QuotaReading[] {
-    return [...this.readings.values()].map((reading) => ({ ...reading }));
+    return [...this.readings.values()]
+      .map((reading) => ({ ...reading }))
+      .sort(
+        (a, b) =>
+          (a.account < b.account ? -1 : a.account > b.account ? 1 : 0) ||
+          (a.window < b.window ? -1 : a.window > b.window ? 1 : 0)
+      );
   }
 
   reset(): void {

@@ -674,6 +674,7 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
       // The hop is always from scratch to the *next* runner, so anything that
       // rules that out — a continued session, an abort, no next entry, no lease
       // left — is a refusal. Never re-spawn the runner that just produced nothing.
+      if (prepared.hopWait && (await leaseAllowsHop(hop, opts.timeoutMs))) throw prepared.hopWait;
       const next = opts.continueSession || opts.abortSignal?.aborted ? undefined : runners[index + 1];
       if (!next || !(await leaseAllowsHop(hop, opts.timeoutMs))) {
         // Nothing ran: say so rather than look like a runner that produced nothing.
@@ -697,10 +698,10 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
         result = stampRunner(
           await recording(engineOptsForRunner(opts, current, currentExtra, keyEnvNames)),
           current,
-          index
+          chainIndex
         );
       } catch (err) {
-        attachRunner(err, runnerStamp(current), index);
+        attachRunner(err, runnerStamp(current), chainIndex);
         noteCooldown(hop, current, { err });
         await pruneRestingAfter();
         next = runners[index + 1];
@@ -790,9 +791,9 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
 
       let result: EngineResult;
       try {
-        result = stampRunner(await recording(runOpts), runner, index);
+        result = stampRunner(await recording(runOpts), runner, chainIndex);
       } catch (err) {
-        attachRunner(err, runnerStamp(runner), index);
+        attachRunner(err, runnerStamp(runner), chainIndex);
         noteCooldown(hop, runner, { err });
         await pruneRestingAfter();
         const next = runners[index + 1];
