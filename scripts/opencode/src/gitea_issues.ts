@@ -68,17 +68,18 @@ function isIgnoredAt(ranges: Array<{ start: number; end: number }>, index: numbe
 }
 
 /**
- * PR text with forge-ignored ranges blanked (newlines preserved), so a
- * closing-keyword regex only sees what the forge would act on. Exported for
- * the PR-body builder, which must rewrite only visible references.
+ * PR text with forge-ignored ranges blanked in UTF-16 code units (CR and LF
+ * preserved), so a closing-keyword regex only sees what the forge would act
+ * on. Exported for the PR-body builder, which must rewrite only visible
+ * references.
  */
 export function visibleClosingText(text: string): string {
   const ranges = closingIgnoredRanges(text);
   if (ranges.length === 0) return text;
-  const chars = [...text];
+  const chars = text.split("");
   for (const range of ranges) {
     for (let i = range.start; i < range.end && i < chars.length; i++) {
-      if (chars[i] !== "\n") chars[i] = " ";
+      if (chars[i] !== "\n" && chars[i] !== "\r") chars[i] = " ";
     }
   }
   return chars.join("");
