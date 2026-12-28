@@ -13,6 +13,8 @@ import {
   createClaudeStreamInspection,
   inspectClaudeStreamEvent,
 } from "./claude_refusal.ts";
+import { parseClaudeRateLimitEvent } from "./quota_samples.ts";
+import type { QuotaReading } from "./subscription_quota.ts";
 import { type ModelTokenUsage, TOKEN_TYPES, type TokenType } from "./token_metrics.ts";
 import { isRecord } from "./util/object.ts";
 
@@ -70,6 +72,10 @@ export interface ClaudeHookNoVerdict {
 
 export class ClaudeStreamParser {
   private readonly decoder = new TextDecoder();
+  private readonly now: () => number;
+  private readonly quotaEvents: QuotaReading[] = [];
+  private quotaSeen = false;
+  private quotaIgnored = false;
   private buffer = "";
   private readonly textParts: string[] = [];
   private readonly noVerdictHooks: ClaudeHookNoVerdict[] = [];
@@ -77,6 +83,20 @@ export class ClaudeStreamParser {
   private readonly assistantUsage = new Map<string, { model: string; tokens: Record<TokenType, number> }>();
   private readonly streamInspection = createClaudeStreamInspection();
   private anonymousMessages = 0;
+
+  constructor(opts?: { now?: () => number }) {
+    this.now = opts?.now ?? Date.now;
+  }
+
+  /** Drain subscription quota readings parsed since the last call, in arrival order. */
+  takeQuotaReadings(): QuotaReading[] {
+    return this.quotaEvents.splice(0);
+  }
+
+  /** Whether any rate_limit_event carried a reading, and whether one was malformed or expired. */
+  quotaSampleState(): { seen: boolean; ignored: boolean } {
+    return { seen: this.quotaSeen, ignored: this.quotaIgnored };
+  }
 
   push(chunk: Uint8Array): void {
     this.buffer += this.decoder.decode(chunk, { stream: true });
@@ -132,6 +152,15 @@ export class ClaudeStreamParser {
       return;
     }
     inspectClaudeStreamEvent(event, this.streamInspection);
+    if (event.type === "rate_limit_event") {
+      const parsed = parseClaudeRateLimitEvent(event, this.now());
+      if (parsed.readings.length > 0) {
+        this.quotaSeen = true;
+        this.quotaEvents.push(...parsed.readings);
+      }
+      if (parsed.ignored || parsed.readings.length === 0) this.quotaIgnored = true;
+      return;
+    }
     if (event.tag === "hook_no_verdict" && isRecord(event.hook_no_verdict)) {
       const noVerdict = event.hook_no_verdict;
       this.noVerdictHooks.push({

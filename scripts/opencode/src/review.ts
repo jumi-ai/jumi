@@ -383,6 +383,8 @@ export interface ReviewOptions {
   cooldownNowMs?: () => number;
   /** Current credential fingerprints by runner name; clears auth cooldowns on rotation. */
   authFingerprints?: Record<string, string | undefined>;
+  /** Shared subscription quota readings and limits for rest enforcement. */
+  quotaRuntime?: import("./subscription_quota.ts").QuotaRuntime;
 }
 
 export type PersistReviewResult =
@@ -2408,14 +2410,16 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
   // start from the eligible chain and rotate. Resolved before independent
   // review so the preference set can reuse it.
   const runnerSelection = resolveRunnerSelection({ selection: opts.runnerSelection ?? undefined });
-  const cooldownOrdering = opts.runnerCooldowns
-    ? {
-        cooldowns: opts.runnerCooldowns,
-        nowMs: opts.cooldownNowMs?.() ?? Date.now(),
-        logger: log,
-        ...(opts.authFingerprints ? { fingerprints: opts.authFingerprints } : {}),
-      }
-    : undefined;
+  const cooldownOrdering =
+    opts.runnerCooldowns || opts.quotaRuntime
+      ? {
+          ...(opts.runnerCooldowns ? { cooldowns: opts.runnerCooldowns } : {}),
+          nowMs: opts.cooldownNowMs?.() ?? opts.quotaRuntime?.now() ?? Date.now(),
+          logger: log,
+          ...(opts.authFingerprints ? { fingerprints: opts.authFingerprints } : {}),
+          ...(opts.quotaRuntime ? { quotaRuntime: opts.quotaRuntime } : {}),
+        }
+      : undefined;
 
   // Parent-owned independent reviewer preference from exact-head writer provenance.
   // Unset/disabled preserves today's behavior without touching provenance storage.
@@ -2568,6 +2572,7 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
     ...(opts.runnerCooldownConfig ? { runnerCooldownConfig: opts.runnerCooldownConfig } : {}),
     ...(opts.cooldownNowMs ? { cooldownNowMs: opts.cooldownNowMs } : {}),
     ...(opts.authFingerprints ? { authFingerprints: opts.authFingerprints } : {}),
+    ...(opts.quotaRuntime ? { quotaRuntime: opts.quotaRuntime } : {}),
   });
 
   await postReviewStatus(

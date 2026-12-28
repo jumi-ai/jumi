@@ -94,6 +94,8 @@ export interface BeginClaimedWorktreeOpts {
   cooldownNowMs?: () => number;
   /** Current credential fingerprints by runner name; clears auth cooldowns on rotation. */
   authFingerprints?: Record<string, string | undefined>;
+  /** Shared subscription quota readings and limits for rest enforcement. */
+  quotaRuntime?: import("./subscription_quota.ts").QuotaRuntime;
 }
 
 export function isClaimedEarlyResult(value: object): value is ClaimedEarlyResult {
@@ -125,14 +127,16 @@ export async function beginClaimedWorktree(
   const pidAlive = opts.pidAlive ?? isPidAlive;
   const git = opts.gitRunner ?? runGit;
   const runnerSelection = resolveRunnerSelection({ selection: opts.runnerSelection ?? undefined });
-  const cooldownOrdering = opts.runnerCooldowns
-    ? {
-        cooldowns: opts.runnerCooldowns,
-        nowMs: opts.cooldownNowMs?.() ?? Date.now(),
-        logger: opts.logger,
-        ...(opts.authFingerprints ? { fingerprints: opts.authFingerprints } : {}),
-      }
-    : undefined;
+  const cooldownOrdering =
+    opts.runnerCooldowns || opts.quotaRuntime
+      ? {
+          ...(opts.runnerCooldowns ? { cooldowns: opts.runnerCooldowns } : {}),
+          nowMs: opts.cooldownNowMs?.() ?? opts.quotaRuntime?.now() ?? Date.now(),
+          logger: opts.logger,
+          ...(opts.authFingerprints ? { fingerprints: opts.authFingerprints } : {}),
+          ...(opts.quotaRuntime ? { quotaRuntime: opts.quotaRuntime } : {}),
+        }
+      : undefined;
   const effectiveChain =
     opts.chain && opts.chain.length > 1
       ? opts.failedRunner
@@ -168,6 +172,7 @@ export async function beginClaimedWorktree(
     ...(opts.runnerCooldownConfig ? { runnerCooldownConfig: opts.runnerCooldownConfig } : {}),
     ...(opts.cooldownNowMs ? { cooldownNowMs: opts.cooldownNowMs } : {}),
     ...(opts.authFingerprints ? { authFingerprints: opts.authFingerprints } : {}),
+    ...(opts.quotaRuntime ? { quotaRuntime: opts.quotaRuntime } : {}),
   });
   const owner = assertSafeSegment(opts.job.owner, "owner");
   const repo = assertSafeSegment(opts.job.repo, "repo");

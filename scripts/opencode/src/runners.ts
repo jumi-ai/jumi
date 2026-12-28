@@ -12,6 +12,7 @@ import {
   type RunnerCooldownConfig,
   type RunnerCooldownStore,
 } from "./runner_cooldown.ts";
+import { type QuotaRuntime, runnerIsResting } from "./subscription_quota.ts";
 import { errorMessage } from "./util/error.ts";
 
 export const RUNNERS_FILE_ENV = "JUMI_RUNNERS_FILE";
@@ -463,6 +464,7 @@ export interface CooldownOrdering {
   nowMs?: number;
   logger?: (message: string) => void;
   fingerprints?: Record<string, string | undefined>;
+  quotaRuntime?: QuotaRuntime;
 }
 
 export function resolveRunnerCooldownConfig(catalog: {
@@ -476,16 +478,30 @@ function applyCooldownToOrder(
   chain: readonly NamedRunner[],
   ordering?: CooldownOrdering
 ): { healthy: NamedRunner[]; ordered: NamedRunner[]; allCooled: boolean } | undefined {
-  if (!ordering?.cooldowns) return undefined;
-  const nowMs = ordering.nowMs ?? Date.now();
+  if (!ordering?.cooldowns && !ordering?.quotaRuntime) return undefined;
+  const nowMs = ordering.nowMs ?? ordering.quotaRuntime?.now() ?? Date.now();
   const store = ordering.cooldowns;
   const healthy: NamedRunner[] = [];
   const cooled: NamedRunner[] = [];
+  const restingRunners: NamedRunner[] = [];
   for (const runner of chain) {
-    if (store.isCooled(runner.name, nowMs, ordering.fingerprints?.[runner.name])) cooled.push(runner);
+    const quotaResting = ordering.quotaRuntime
+      ? runnerIsResting(ordering.quotaRuntime.store, ordering.quotaRuntime.limits, runner, nowMs)
+      : false;
+    if (quotaResting) {
+      restingRunners.push(runner);
+      if (ordering.logger) {
+        logDiagnostic(ordering.logger, "runner_skipped_quota_rest", {
+          runner: runner.name,
+          account: runner.type ?? null,
+        });
+      }
+      continue;
+    }
+    if (store?.isCooled(runner.name, nowMs, ordering.fingerprints?.[runner.name])) cooled.push(runner);
     else healthy.push(runner);
   }
-  if (ordering.logger) {
+  if (ordering.logger && store) {
     for (const runner of cooled) {
       const entry = store.entry(runner.name);
       logDiagnostic(ordering.logger, "runner_skipped_cooldown", {
@@ -495,7 +511,11 @@ function applyCooldownToOrder(
       });
     }
   }
+  if (restingRunners.length > 0 && healthy.length === 0) {
+    return { healthy, ordered: [...cooled, ...restingRunners], allCooled: true };
+  }
   if (healthy.length === 0) {
+    if (!store) return { healthy, ordered: [...cooled], allCooled: true };
     const byExpiry = [...cooled].sort((a, b) => store.cooldownUntil(a.name) - store.cooldownUntil(b.name));
     if (ordering.logger && byExpiry.length > 0) {
       const first = byExpiry[0]!;

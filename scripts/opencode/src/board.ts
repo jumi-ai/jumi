@@ -1294,6 +1294,8 @@ export interface BoardHandlerDeps {
   /** Serving-factory scope for the read-only board filter (unset keeps the view; queued/leased never filtered). */
   scope?: BoardRepoScope;
   maxFollowupRounds?: number;
+  /** Configured subscription quota rest percentages for runner state. */
+  quotaLimits?: import("./subscription_quota.ts").QuotaPercentLimits;
   /**
    * Deployment blocking-question authors (`REVIEW_BLOCKING_QUESTION_AUTHORS`):
    * the board round-cap recheck unions these with the repository lists,
@@ -2282,6 +2284,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
     const runnerState = await collectBoardRunnerState({
       store: deps.store,
       ...(githubAppWarnings !== undefined ? { githubAppWarnings } : {}),
+      ...(deps.quotaLimits ? { quotaLimits: deps.quotaLimits } : {}),
     });
     return {
       runnerState,
@@ -2361,6 +2364,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
         roundCapEffectFor,
         ...(capIssueFor ? { capIssueFor } : {}),
         ...(githubAppWarnings !== undefined ? { githubAppWarnings: [...githubAppWarnings] } : {}),
+        ...(deps.quotaLimits ? { quotaLimits: deps.quotaLimits } : {}),
         runKick: async (body: unknown, idempotencyKey: string) => {
           // Inner kick logs echo the refusal `why`, which can carry a
           // planted secret from the ledger: redact them with the same MCP

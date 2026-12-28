@@ -1,0 +1,272 @@
+/**
+ * Subscription quota rest enforcement for legacy engine spawns (jumi#1540).
+ *
+ * Rest is evaluated from shared per-account readings, never from the
+ * per-runner cooldown store: a successful run must not end a rest and a
+ * multi-day reset is not capped at the 24-hour cooldown ceiling. A fresh
+ * spawn on a resting account is refused with the shared "waiting on a limit"
+ * error so the job parks without spending an attempt or quota-retry budget.
+ */
+
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { resolveCodexResumeThreadId } from "./codex_home.ts";
+import { logDiagnostic } from "./diagnostics.ts";
+import type { EngineRunOptions } from "./engine.ts";
+import { ModelRunLimitWaitError } from "./model_run_limit.ts";
+import { readCodexSessionQuota } from "./quota_samples.ts";
+import {
+  ingestQuotaReadings,
+  type QuotaAccount,
+  type QuotaRuntime,
+  quotaAccountStatus,
+  quotaLimitNames,
+  resolveQuotaRuntime,
+  restingLimitForStatus,
+  runnerQuotaAccount,
+} from "./subscription_quota.ts";
+
+export interface QuotaRunnerLike {
+  name?: string;
+  type?: string;
+  auth?: string;
+}
+
+function logSkippedResting(runner: QuotaRunnerLike, log?: (message: string) => void): void {
+  if (!log) return;
+  logDiagnostic(log, "runner_skipped_quota_rest", {
+    runner: runner.name ?? null,
+    account: runnerQuotaAccount(runner) ?? null,
+  });
+}
+
+/** Filter resting runners for a fresh spawn while preserving continuation on the current runner. */
+async function filterRestingForSpawn<T extends QuotaRunnerLike>(input: {
+  runtime: Pick<QuotaRuntime, "store" | "limits">;
+  runners: readonly T[];
+  index: number;
+  opts: EngineRunOptions;
+  nowMs: number;
+  log?: (message: string) => void;
+}): Promise<{ runners: T[]; index: number; removed: number; continuationKept: boolean }> {
+  const kept: T[] = [];
+  let beforeCount = 0;
+  let removed = 0;
+  let continuationKept = false;
+  for (let i = 0; i < input.runners.length; i++) {
+    const runner = input.runners[i]!;
+    if (runnerResting(runner, input.runtime, input.nowMs)) {
+      const continuation =
+        i === input.index &&
+        input.opts.continueSession === true &&
+        (await isRealContinuationForSpawn(runner, input.opts));
+      if (!continuation) {
+        removed++;
+        logSkippedResting(runner, input.log);
+        continue;
+      }
+      continuationKept = true;
+    }
+    if (i < input.index) beforeCount++;
+    kept.push(runner);
+  }
+  return { runners: kept, index: Math.min(beforeCount, kept.length), removed, continuationKept };
+}
+
+export async function prepareQuotaRunnersForSpawn<T extends QuotaRunnerLike>(input: {
+  runtime: Pick<QuotaRuntime, "store" | "limits">;
+  runners: readonly T[];
+  index: number;
+  opts: EngineRunOptions;
+  nowMs: number;
+  cooledUntil: (runner: QuotaRunnerLike) => number | undefined;
+  log?: (message: string) => void;
+}): Promise<{ runners: T[]; index: number; wait?: ModelRunLimitWaitError }> {
+  const filtered = await filterRestingForSpawn(input);
+  if (filtered.removed <= 0 || filtered.continuationKept) return { runners: filtered.runners, index: filtered.index };
+  const wait = quotaChainWaitError({
+    runtime: input.runtime,
+    runners: input.runners,
+    nowMs: input.nowMs,
+    cooledUntil: input.cooledUntil,
+  });
+  return { runners: filtered.runners, index: filtered.index, ...(wait ? { wait } : {}) };
+}
+
+/** Remove resting targets after the current attempt; returned list keeps `index` stable. */
+async function removeRestingAfter<T extends QuotaRunnerLike>(input: {
+  runtime: Pick<QuotaRuntime, "store" | "limits">;
+  runners: readonly T[];
+  index: number;
+  nowMs: number;
+  log?: (message: string) => void;
+}): Promise<{ runners: T[]; removed: number }> {
+  const kept: T[] = [];
+  let removed = 0;
+  for (let i = 0; i < input.runners.length; i++) {
+    const runner = input.runners[i]!;
+    if (i > input.index && runnerResting(runner, input.runtime, input.nowMs)) {
+      removed++;
+      logSkippedResting(runner, input.log);
+      continue;
+    }
+    kept.push(runner);
+  }
+  return { runners: kept, removed };
+}
+
+export async function pruneRestingWithWait<T extends QuotaRunnerLike>(input: {
+  runtime: Pick<QuotaRuntime, "store" | "limits">;
+  runners: readonly T[];
+  originalRunners: readonly T[];
+  index: number;
+  nowMs: number;
+  cooledUntil: (runner: QuotaRunnerLike) => number | undefined;
+  log?: (message: string) => void;
+}): Promise<{ runners: T[]; wait?: ModelRunLimitWaitError }> {
+  const pruned = await removeRestingAfter(input);
+  if (pruned.removed <= 0) return { runners: pruned.runners };
+  const wait = quotaChainWaitError({
+    runtime: input.runtime,
+    runners: input.originalRunners,
+    nowMs: input.nowMs,
+    cooledUntil: input.cooledUntil,
+  });
+  return { runners: pruned.runners, ...(wait ? { wait } : {}) };
+}
+
+function quotaWaitErrorForAccount(
+  account: QuotaAccount,
+  runtime: Pick<QuotaRuntime, "store" | "limits">,
+  nowMs: number
+): ModelRunLimitWaitError | undefined {
+  const status = quotaAccountStatus(runtime.store, account, runtime.limits, nowMs);
+  if (!status.resting) return undefined;
+  const limitInfo = restingLimitForStatus(status);
+  if (!limitInfo) return undefined;
+  return new ModelRunLimitWaitError({
+    limitName: limitInfo.limitName,
+    limit: limitInfo.limit,
+    dueAtMs: Math.max(status.restUntilMs ?? nowMs + 1, nowMs + 1),
+  });
+}
+
+function runnerResting(
+  runner: QuotaRunnerLike,
+  runtime: Pick<QuotaRuntime, "store" | "limits">,
+  nowMs: number
+): boolean {
+  const account = runnerQuotaAccount(runner);
+  if (!account) return false;
+  return quotaAccountStatus(runtime.store, account, runtime.limits, nowMs).resting;
+}
+
+interface QuotaChainWaitInput {
+  runtime: Pick<QuotaRuntime, "store" | "limits">;
+  runners: readonly QuotaRunnerLike[];
+  nowMs: number;
+  cooledUntil: (runner: QuotaRunnerLike) => number | undefined;
+  /** Resting runners already filtered out of the attempt order. */
+  extraResting?: readonly QuotaRunnerLike[];
+}
+
+/**
+ * The wait error when every runner in the allowed chain is unavailable
+ * (cooled or resting) and at least one is resting. Returns undefined when
+ * some runner is usable or none is resting (existing all-cooled behavior).
+ */
+function quotaChainWaitError(input: QuotaChainWaitInput): ModelRunLimitWaitError | undefined {
+  const { runtime, nowMs } = input;
+  const all = [...input.runners, ...(input.extraResting ?? [])];
+  let earliest: number | undefined;
+  let restingAccount: QuotaAccount | undefined;
+  let anyResting = false;
+  for (const runner of all) {
+    const account = runnerQuotaAccount(runner);
+    const restUntil = account ? quotaUntil(runtime, account, nowMs) : undefined;
+    const cooledUntil = input.cooledUntil(runner);
+    const cooling = cooledUntil !== undefined && cooledUntil > nowMs;
+    if (restUntil === undefined && !cooling) return undefined;
+    if (restUntil !== undefined) {
+      anyResting = true;
+      if (restingAccount === undefined) restingAccount = account;
+      if (earliest === undefined || restUntil < earliest) earliest = restUntil;
+    } else if (cooledUntil !== undefined) {
+      if (earliest === undefined || cooledUntil < earliest) earliest = cooledUntil;
+    }
+  }
+  if (!anyResting || earliest === undefined || restingAccount === undefined) return undefined;
+  const status = quotaAccountStatus(runtime.store, restingAccount, runtime.limits, nowMs);
+  const limitInfo = restingLimitForStatus(status) ?? { limitName: quotaLimitNames()[0]!, limit: 100 };
+  return new ModelRunLimitWaitError({
+    limitName: limitInfo.limitName,
+    limit: limitInfo.limit,
+    dueAtMs: Math.max(earliest, nowMs + 1),
+  });
+}
+
+function quotaUntil(
+  runtime: Pick<QuotaRuntime, "store" | "limits">,
+  account: QuotaAccount,
+  nowMs: number
+): number | undefined {
+  const status = quotaAccountStatus(runtime.store, account, runtime.limits, nowMs);
+  return status.resting ? status.restUntilMs : undefined;
+}
+
+/** Real continuation of the same session, as opposed to a fresh fallback spawn. */
+async function isRealContinuationForSpawn(runner: QuotaRunnerLike, opts: EngineRunOptions): Promise<boolean> {
+  if (opts.continueSession !== true) return false;
+  if (runner.type !== "codex") return true;
+  let requested: string | undefined;
+  try {
+    requested = (await readFile(join(opts.workdir, ".jumi-tmp", "codex-thread-id"), "utf8")).trim() || undefined;
+  } catch {
+    requested = undefined;
+  }
+  if (!requested) return false;
+  const isReview = opts.trace?.kind === "review";
+  const hasWorkerMcp = !!opts.workerMcp && !isReview;
+  const kind = isReview ? "review" : hasWorkerMcp ? "worker" : undefined;
+  return Boolean(await resolveCodexResumeThreadId(opts.workdir, kind, requested));
+}
+
+/** Refuse a fresh spawn on a resting account; a real continuation is allowed. */
+export async function assertQuotaAllowsSpawn(runtime: QuotaRuntime, opts: EngineRunOptions): Promise<void> {
+  const account = runnerQuotaAccount({ type: opts.type, auth: opts.auth });
+  if (!account) return;
+  if (await isRealContinuationForSpawn({ type: opts.type, auth: opts.auth }, opts)) return;
+  const wait = quotaWaitErrorForAccount(account, runtime, runtime.now());
+  if (wait) throw wait;
+}
+
+export async function recordCodexQuotaForSpawn(input: {
+  runtime?: QuotaRuntime;
+  opts: Pick<EngineRunOptions, "auth">;
+  home: string;
+  threadId?: string;
+  startedAtMs: number;
+  log: (message: string) => void;
+}): Promise<void> {
+  if (input.opts.auth === "api-key") return;
+  const runtime = input.runtime ?? resolveQuotaRuntime();
+  const lookup = await readCodexSessionQuota({
+    home: input.home,
+    ...(input.threadId ? { threadId: input.threadId } : {}),
+    sinceMs: input.startedAtMs,
+    nowMs: runtime.now(),
+  });
+  if (lookup.readings.length > 0) await ingestQuotaReadings(runtime, lookup.readings);
+  if (lookup.ignored) {
+    input.log(`codex subscription quota sample ignored (${lookup.reason ?? "unreadable"}); continuing`);
+  }
+}
+
+export function logClaudeQuotaSampleOnce(
+  log: (message: string) => void,
+  input: { runner: string; ignored: boolean; seen: boolean }
+): void {
+  if (!input.ignored && input.seen) return;
+  const reason = input.ignored ? "malformed or expired" : "missing";
+  log(`claude subscription quota sample ignored for ${input.runner} (${reason}); continuing`);
+}
