@@ -28,6 +28,7 @@ const BOT = "jumi";
 const INLINE_REVIEW_ID = 4109;
 const SUMMARY_REVIEW_ID = 4110;
 const REPLY_ID = 86577;
+const REVIEW_REPLY_ID = 86578;
 const QUESTION_INLINE_ID = 9001;
 const NEW_HEAD = "b".repeat(40);
 const BASE_SHA = "c".repeat(40);
@@ -137,7 +138,7 @@ async function seedBare(bare: string, seed: string): Promise<string> {
   return headSha;
 }
 
-type ReplyKind = "inline" | "top-level" | "review-shaped-unverifiable";
+type ReplyKind = "inline" | "top-level" | "review-shaped-unverifiable" | "review-shaped" | "review-shaped-jumi";
 
 interface RunOpts {
   preset: ForgePreset;
@@ -185,10 +186,35 @@ async function runPiMaintainerFollowUp(opts: RunOpts) {
             throw new Error("board down");
           };
         }
+        // Gitea's inline reply wake is review-shaped (worker_webhook routes
+        // `pull_request_review_comment` to a `reviewId` trigger, never a
+        // `commentId`): seed the reply as a PullReview so the gate can
+        // recheck it by ID in `state.reviews`.
+        const giteaInlineReviewShaped = opts.preset.name === "gitea" && opts.replyKind === "inline";
+        const replyReview =
+          opts.replyKind === "review-shaped" || giteaInlineReviewShaped
+            ? {
+                id: REVIEW_REPLY_ID,
+                body: "Answered here: the follow-up issue is filed, thanks.",
+                user: makeUser({ login: "alice" }),
+                commit_id: headSha,
+                submitted_at: "2026-11-19T18:29:30Z",
+                updated_at: "2026-11-19T18:29:30Z",
+              }
+            : opts.replyKind === "review-shaped-jumi"
+              ? {
+                  id: REVIEW_REPLY_ID,
+                  body: "Answered here: the follow-up issue is filed, thanks.",
+                  user: makeUser({ login: BOT }),
+                  commit_id: headSha,
+                  submitted_at: "2026-11-19T18:29:30Z",
+                  updated_at: "2026-11-19T18:29:30Z",
+                }
+              : undefined;
         const state = {
           sessionStarted: false,
           headSha,
-          reviews: heldReviews(headSha) as unknown[],
+          reviews: [...heldReviews(headSha), ...(replyReview ? [replyReview] : [])] as unknown[],
           comments: opts.replyKind === "top-level" ? ([topLevelReply()] as unknown[]) : ([] as unknown[]),
           inlines: [
             questionInline(),
@@ -292,25 +318,32 @@ async function runPiMaintainerFollowUp(opts: RunOpts) {
         } as never);
 
         const trigger =
-          opts.replyKind === "inline"
+          opts.replyKind === "review-shaped" || opts.replyKind === "review-shaped-jumi" || giteaInlineReviewShaped
             ? {
                 event: "pull_request_review_comment",
-                commentId: REPLY_ID,
+                reviewId: REVIEW_REPLY_ID,
                 sender: "alice",
                 body: "Answered here: the follow-up issue is filed, thanks.",
               }
-            : opts.replyKind === "top-level"
+            : opts.replyKind === "inline"
               ? {
-                  event: "issue_comment",
+                  event: "pull_request_review_comment",
                   commentId: REPLY_ID,
                   sender: "alice",
                   body: "Answered here: the follow-up issue is filed, thanks.",
                 }
-              : {
-                  event: "pull_request_review_comment",
-                  sender: "alice",
-                  body: "Answered here: the follow-up issue is filed, thanks.",
-                };
+              : opts.replyKind === "top-level"
+                ? {
+                    event: "issue_comment",
+                    commentId: REPLY_ID,
+                    sender: "alice",
+                    body: "Answered here: the follow-up issue is filed, thanks.",
+                  }
+                : {
+                    event: "pull_request_review_comment",
+                    sender: "alice",
+                    body: "Answered here: the follow-up issue is filed, thanks.",
+                  };
 
         const queued: ReviewJob[] = [];
         const logs: string[] = [];
@@ -453,6 +486,25 @@ test("gitea review-shaped inline wake with sender and text alone does not releas
   const run = await runPiMaintainerFollowUp({
     preset: forgePreset("gitea"),
     replyKind: "review-shaped-unverifiable",
+  });
+  await expectHeld(run);
+  expect(run.api.callsTo("createCommitStatus")).toHaveLength(0);
+  expect(run.logs.some((line) => line.includes("no-authorized-reply"))).toBe(true);
+});
+
+test("gitea review-shaped inline wake with a verifiable reviewId releases the hold", async () => {
+  const run = await runPiMaintainerFollowUp({
+    preset: forgePreset("gitea"),
+    replyKind: "review-shaped",
+  });
+  expectReleased(run);
+  await expect(run.sits.getMaintainerWait(OWNER, REPO, PR)).resolves.toBeUndefined();
+});
+
+test("gitea review-shaped wake whose reviewId names a Jumi review does not release the hold", async () => {
+  const run = await runPiMaintainerFollowUp({
+    preset: forgePreset("gitea"),
+    replyKind: "review-shaped-jumi",
   });
   await expectHeld(run);
   expect(run.api.callsTo("createCommitStatus")).toHaveLength(0);

@@ -724,6 +724,146 @@ describe("maintainer hold release", () => {
       });
     });
   }
+
+  test("legacy follow-up no-changes does not release when the head moved during the round", async () => {
+    await withDirs(async (home, workdir) => {
+      const NEW_SHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+      let currentSha = HELD_SHA;
+      const statuses: Array<{ state: string; description?: string; context?: string }> = [];
+      const logged: string[] = [];
+      const prFor = (sha: string) => {
+        const repo = makeRepo();
+        return makePR({
+          number: 127,
+          title: "Fix the thing",
+          body: "Fixes #12",
+          user: makeUser({ login: "jumi" }),
+          html_url: "https://gitea.kirmanak.stream/kirmanak/demo/pulls/127",
+          head: {
+            label: "kirmanak:jumi/issue-12-fix-the-thing",
+            ref: "jumi/issue-12-fix-the-thing",
+            sha,
+            repo,
+            repo_id: repo.id,
+          },
+        });
+      };
+      const human = makeComment({ id: 55, body: "looks good, thanks", user: makeUser({ login: "alice" }) });
+      const api = followupApi({
+        listOpenPulls: async () => [prFor(currentSha)],
+        listIssueComments: async () => [
+          human,
+          maintainerSticky(
+            "src/foo.ts:12: ❓ maintainer: please file the follow-up issue?\n<!-- jumi-check: success -->",
+            currentSha
+          ),
+        ],
+        createCommitStatus: async (
+          _owner: string,
+          _repo: string,
+          _sha: string,
+          status: { state: string; description?: string; context?: string }
+        ) => {
+          statuses.push(status);
+          return status as never;
+        },
+      } as never);
+      const result = await implementFollowUp({
+        api,
+        job: followUpJob(),
+        giteaUrl: "https://gitea.kirmanak.stream",
+        giteaToken: "bot-token",
+        botUsername: "jumi",
+        model: "openai/gpt-5.5",
+        home,
+        workdir,
+        heartbeatIntervalMs: 0,
+        gitRunner: cleanGitRunner(),
+        openCodeRunner: async () => {
+          currentSha = NEW_SHA;
+          return { status: "ok" };
+        },
+        logger: (line) => logged.push(line),
+      });
+      expect(result).toEqual({ status: "no-changes" });
+      expect(statuses.filter((status) => status.state === "success")).toHaveLength(0);
+      expect(logged.some((line) => line.includes("head-mismatch"))).toBe(true);
+    });
+  });
+
+  test("legacy red-CI escalation handoff returning no-changes does not release the held head", async () => {
+    await withDirs(async (home, workdir) => {
+      const statuses: Array<{ state: string; description?: string; context?: string }> = [];
+      const logged: string[] = [];
+      const queued: unknown[] = [];
+      const human = makeComment({ id: 55, body: "looks good, thanks", user: makeUser({ login: "alice" }) });
+      const api = followupApi({
+        capabilities: FORGE_CAPABILITIES.gitea,
+        listOpenPulls: async () => [heldPr()],
+        listIssueComments: async () => [
+          human,
+          maintainerSticky(
+            "src/foo.ts:12: ❓ maintainer: please file the follow-up issue?\n<!-- jumi-check: success -->"
+          ),
+        ],
+        listCommitStatuses: async () => [
+          { id: 2, context: "build", state: "failure", status: "failure", description: "boom" },
+        ],
+        listCheckRuns: async () => [],
+        listActionJobs: async () => [],
+        getActionJobLogs: async () => "##[error] boom",
+        createCommitStatus: async (
+          _owner: string,
+          _repo: string,
+          _sha: string,
+          status: { state: string; description?: string; context?: string }
+        ) => {
+          statuses.push(status);
+          return status as never;
+        },
+      } as never);
+      const result = await implementFollowUp({
+        api,
+        job: followUpJob(),
+        giteaUrl: "https://gitea.kirmanak.stream",
+        giteaToken: "bot-token",
+        botUsername: "jumi",
+        model: "openai/gpt-5.5",
+        home,
+        workdir,
+        heartbeatIntervalMs: 0,
+        gitRunner: cleanGitRunner(),
+        reviewQueue: {
+          enqueue: (job) => {
+            queued.push(job);
+            return { key: `${job.action}-${job.prNumber}`, queued: true };
+          },
+        },
+        openCodeRunner: async (opts) => {
+          const mcp = (opts as unknown as { workerMcp?: { url: string; token: string } }).workerMcp;
+          if (mcp) {
+            const escalated = await probeWorkerMcpServer(mcp.url, mcp.token, "escalate", {
+              check: "build",
+              reason:
+                "Upstream build tool failure (repro: bun run build in a clean checkout); the fix must land upstream first. Maintainer options: wait for the upstream release or pin an older version.",
+            });
+            expect(escalated.ok).toBe(true);
+            const noted = await probeWorkerMcpServer(mcp.url, mcp.token, "no_changes", {
+              reason: "The maintainer reply resolves the question; the build failure is escalated upstream.",
+            });
+            expect(noted.ok).toBe(true);
+          }
+          return { status: "ok" };
+        },
+        logger: (line) => logged.push(line),
+      });
+      expect(result).toEqual({ status: "no-changes" });
+      expect(queued).toHaveLength(1);
+      expect((queued[0] as { headSha?: string }).headSha).toBe(HELD_SHA);
+      expect(statuses.filter((status) => status.state === "success")).toHaveLength(0);
+      expect(logged.some((line) => line.includes("escalated red-CI handoff"))).toBe(true);
+    });
+  });
 });
 
 describe("maintainer hold release from inlines", () => {

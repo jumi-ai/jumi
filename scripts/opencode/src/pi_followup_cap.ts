@@ -298,27 +298,28 @@ export async function evaluatePiFollowUpCap(
           skipLatches: store,
         }),
       resolveHeld: async (holdKind: "completed" | "skipped", reason?: string) => {
-        const { settleFollowUpHold } = await import("./hold_settlement.ts");
-        await settleFollowUpHold({
-          api: deps.api as never,
+        const { settlePiHold } = await import("./pi_followup_hold_shared.ts");
+        await settlePiHold({
+          api: deps.api,
           owner: deps.owner,
           repo: deps.repo,
           prNumber: deps.prNumber,
-          latches: store,
-          latchKey: { owner: deps.owner, repo: deps.repo, issueNumber: deps.issueNumber },
+          issueNumber: deps.issueNumber,
           intent:
             holdKind === "completed" ? { kind: "completed" } : { kind: "skipped", reason: reason ?? final.reason },
-          ...(opts.triggerEvent || opts.triggerCommentId !== undefined || opts.triggerReviewId !== undefined
-            ? {
-                trigger: {
+          trigger:
+            opts.triggerEvent || opts.triggerCommentId !== undefined || opts.triggerReviewId !== undefined
+              ? {
                   ...(opts.triggerEvent ? { event: opts.triggerEvent } : {}),
                   ...(opts.triggerCommentId !== undefined ? { commentId: opts.triggerCommentId } : {}),
                   ...(opts.triggerReviewId !== undefined ? { reviewId: opts.triggerReviewId } : {}),
-                },
-              }
-            : {}),
+                }
+              : undefined,
           botUsername: opts.botUsername,
           defaultBranch: opts.defaultBranch,
+          ...(holdKind === "completed" ? { expectedHeadSha: liveHead } : {}),
+          skipLatches: store,
+          home: deps.home,
           log,
         });
       },

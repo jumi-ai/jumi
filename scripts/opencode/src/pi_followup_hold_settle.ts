@@ -36,22 +36,22 @@ export async function settlePiFollowUpNoWorkHoldIfNeeded(opts: {
   if ((opts.forgeKind ?? "github") !== "github") return;
   if (opts.reason === CI_PENDING_REASON) return;
   try {
-    const { settleFollowUpHold } = await import("./hold_settlement.ts");
-    const { skipLatchesFor } = await import("./skip_latches.ts");
-    await settleFollowUpHold({
-      api: opts.api as never,
+    const { settlePiHold } = await import("./pi_followup_hold_shared.ts");
+    await settlePiHold({
+      api: opts.api,
       owner: opts.owner,
       repo: opts.repo,
       prNumber: opts.prNumber,
-      latches: opts.skipLatches ?? skipLatchesFor({ home: opts.home }),
-      latchKey: { owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber },
+      issueNumber: opts.issueNumber,
       intent: { kind: "skipped", reason: opts.reason },
-      ...(opts.trigger ? { trigger: opts.trigger } : {}),
+      trigger: opts.trigger,
       botUsername: opts.botUsername,
       defaultBranch: opts.defaultBranch,
-      ...(opts.deploymentTrusted ? { deploymentTrusted: opts.deploymentTrusted } : {}),
+      deploymentTrusted: opts.deploymentTrusted,
+      targetUrl: opts.targetUrl,
+      skipLatches: opts.skipLatches,
+      home: opts.home,
       log,
-      ...(opts.targetUrl ? { targetUrl: opts.targetUrl } : {}),
     });
   } catch {
     // Best-effort: a settlement failure never fails the no-work skip.
