@@ -30,6 +30,13 @@ import { settleHeldCancelThroughGate } from "./hold_cancel.ts";
 import { abandonProvenanceIntent, cancelIssueWork, implementIssue, issueJobKey } from "./implement.ts";
 import { type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
 import { piSeamsWithClock } from "./infra_reconcile.ts";
+import {
+  bindActiveModelRunLease,
+  isModelRunLimitWaitError,
+  resolveModelRunLimit,
+  runWithModelRunRecorder,
+} from "./model_run_limit.ts";
+import { settleModelRunLimitWait } from "./model_run_wait.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import { ownerPolicyField } from "./owner_required_gate.ts";
 import { isPiConflictBaseMovedError } from "./pi_conflict_retry.ts";
@@ -652,7 +659,23 @@ export async function reclaimExpiredWorkerJobs(
   return { requeued: requeued.length, published: publish.length };
 }
 
-export async function processWorkerTick(
+export function processWorkerTick(
+  store: ReviewJobStore,
+  config: WorkerConfig,
+  api: IssueApi,
+  leasedBy: string,
+  extras: RunWorkerJobExtras = {},
+  logger: (message: string) => void = log,
+  aborts?: Map<string, AbortController>,
+  pids?: Map<string, number>
+): Promise<"idle" | "processed"> {
+  return runWithModelRunRecorder(
+    { limit: resolveModelRunLimit(config), now: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now() },
+    () => processWorkerTickLeased(store, config, api, leasedBy, extras, logger, aborts, pids)
+  );
+}
+
+async function processWorkerTickLeased(
   store: ReviewJobStore,
   config: WorkerConfig,
   api: IssueApi,
@@ -710,6 +733,7 @@ export async function processWorkerTick(
   }
   const row = await store.lease(leasedBy, config.leaseMs, new Date(nowMs), WORKER_JOB_KINDS);
   if (!row) return "idle";
+  bindActiveModelRunLease({ jobId: row.id, jobKey: row.jobKey, kind: row.kind, store });
   // Fenced attempt: a session recorded under one harness mode is never
   // resumed under the other. Old rows (no stamp) read as legacy for
   // compatibility and run fresh in either mode. On a mismatch the row runs a
@@ -1663,6 +1687,19 @@ export async function processWorkerTick(
     // Terminal-aware provenance: requeues keep `pending` (fail-closed for retry); terminal exits abandon.
     if (await settleObservedCancel(row.owner, row.repo, row.issueNumber ?? 0, row.jobKey).catch(() => false)) {
       await abandonWorkerProvenance(store, row.id, "job cancelled");
+      return "processed";
+    }
+    if (!extras.abortSignal?.aborted && isModelRunLimitWaitError(err)) {
+      await settleModelRunLimitWait({
+        store,
+        row,
+        leasedBy,
+        err,
+        previousError: row.error,
+        nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+        logger,
+      });
+      await rependWorkerProvenance(store, row.id);
       return "processed";
     }
     if (extras.abortSignal?.aborted || isPiShutdownInterrupted(err)) {

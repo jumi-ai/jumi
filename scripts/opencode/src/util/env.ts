@@ -14,6 +14,18 @@ export function intEnv(env: Env, name: string, fallback: number): number {
   return parsed;
 }
 
+export function parsePositiveIntValue(name: string, value: string): number {
+  const trimmed = value.trim();
+  if (!/^[1-9][0-9]*$/.test(trimmed)) {
+    throw new Error(`Invalid positive integer for ${name}: ${value}`);
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new Error(`Invalid positive integer for ${name}: ${value}`);
+  }
+  return parsed;
+}
+
 export function csvEnv(env: Env, name: string, fallback: string[] = []): string[] {
   const value = env[name];
   if (!value) return fallback;

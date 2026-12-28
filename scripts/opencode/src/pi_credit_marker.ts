@@ -18,11 +18,11 @@ export interface PiCreditDeferMarker {
   carriedMarker?: string;
 }
 
-function toBase64Url(text: string): string {
+export function toBase64Url(text: string): string {
   return Buffer.from(text, "utf8").toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
-function fromBase64Url(value: string): string | undefined {
+export function fromBase64Url(value: string): string | undefined {
   try {
     let b64 = value.replace(/-/g, "+").replace(/_/g, "/");
     const pad = b64.length % 4;

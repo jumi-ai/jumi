@@ -12,6 +12,13 @@ import {
 } from "../src/ci.ts";
 import { EngineFailedError } from "../src/engine.ts";
 import { encodeInfraMarker } from "../src/infra.ts";
+import {
+  MODEL_RUN_WINDOW_MS,
+  ModelRunLimitWaitError,
+  parseLimitWaitMarker,
+  shiftElapsedTimestamps,
+} from "../src/model_run_limit.ts";
+import { settleModelRunLimitWait } from "../src/model_run_wait.ts";
 import { decideQuotaRetry, encodeQuotaWaitMarker, QUOTA_MESSAGE, QuotaWaitError } from "../src/quota.ts";
 import type { ReviewApi } from "../src/review.ts";
 import { encodeConflictWait } from "../src/review_conflict.ts";
@@ -129,6 +136,26 @@ describePg("PgReviewJobStore against real postgres", () => {
     }
   }
 
+  async function waitForBlockedModelRunAdmits(expected: number, timeoutMs = 5_000): Promise<void> {
+    const probe = openTestSqlClient(pgDatabaseUrl);
+    const deadline = Date.now() + timeoutMs;
+    try {
+      while (Date.now() < deadline) {
+        const rows = asRows<{ n: unknown }>(
+          await probe.unsafe(
+            `SELECT COUNT(*)::int AS n FROM pg_stat_activity
+             WHERE wait_event_type = 'Lock' AND query LIKE '%pg_advisory_xact_lock%' AND pid <> pg_backend_pid()`
+          )
+        );
+        if (Number(rows[0]?.n ?? 0) >= expected) return;
+        await Bun.sleep(10);
+      }
+      throw new Error(`timed out waiting for ${expected} model-run admits to block on the advisory lock`);
+    } finally {
+      await probe.close?.();
+    }
+  }
+
   beforeAll(async () => {
     if (!pgDatabaseUrl) return;
     sql = openTestSqlClient(pgDatabaseUrl);
@@ -136,7 +163,7 @@ describePg("PgReviewJobStore against real postgres", () => {
     // Start from an empty database so `migrate()` is exercised from scratch, not against
     // whatever a previous run left behind.
     await sql.unsafe(
-      `DROP TABLE IF EXISTS review_jobs, follow_up_wake_causes, issue_skip_latches, jumi_run_usage, role_gates`
+      `DROP TABLE IF EXISTS review_jobs, follow_up_wake_causes, issue_skip_latches, jumi_run_usage, jumi_model_runs, role_gates`
     );
     await store.migrate();
   });
@@ -148,7 +175,7 @@ describePg("PgReviewJobStore against real postgres", () => {
   beforeEach(async () => {
     if (!pgDatabaseUrl) return;
     await sql.unsafe(
-      `TRUNCATE review_jobs, follow_up_wake_causes, issue_skip_latches, jumi_run_usage RESTART IDENTITY`
+      `TRUNCATE review_jobs, follow_up_wake_causes, issue_skip_latches, jumi_run_usage, jumi_model_runs RESTART IDENTITY`
     );
     await sql.unsafe(`TRUNCATE role_gates`);
     // Re-assert the schema: the migrate test drops an index on purpose.
@@ -2099,6 +2126,119 @@ describePg("PgReviewJobStore against real postgres", () => {
         reason: "x",
       })
     ).resolves.toBe(false);
+  });
+
+  test("two model-run admits racing for the last window slot admit exactly one", async () => {
+    if (!pgDatabaseUrl) return;
+    const t0 = 1_700_000_000_000;
+    const seeded = await store.admitModelRun({
+      jobId: 1,
+      jobKey: "review:o/r#1:seed",
+      kind: "review",
+      limit: 2,
+      now: new Date(t0),
+    });
+    expect(seeded.admitted).toBe(true);
+
+    // Hold the admission advisory lock in an open transaction so both racers
+    // queue at the same check-then-insert boundary before either counts.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let lockHeld!: () => void;
+    const held = new Promise<void>((resolve) => {
+      lockHeld = resolve;
+    });
+    const holder = sql.begin(async (tx) => {
+      await tx.unsafe(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, ["jumi_model_run_limit"]);
+      lockHeld();
+      await gate;
+    });
+    const sqlA = openTestSqlClient(pgDatabaseUrl);
+    const sqlB = openTestSqlClient(pgDatabaseUrl);
+    try {
+      const storeA = new PgReviewJobStore(sqlA);
+      const storeB = new PgReviewJobStore(sqlB);
+      await held;
+      const admitAt = new Date(t0 + 1_000);
+      const racing = [
+        storeA.admitModelRun({ jobId: 2, jobKey: "review:o/r#2:a", kind: "review", limit: 2, now: admitAt }),
+        storeB.admitModelRun({ jobId: 3, jobKey: "review:o/r#3:b", kind: "review", limit: 2, now: admitAt }),
+      ];
+      try {
+        await waitForBlockedModelRunAdmits(2);
+      } finally {
+        release();
+        await holder;
+      }
+      const results = await Promise.all(racing);
+      expect(results.filter((r) => r.admitted)).toHaveLength(1);
+      expect(results.filter((r) => !r.admitted)).toHaveLength(1);
+      const refused = results.find((r) => !r.admitted);
+      expect(refused?.limit).toBe(2);
+      expect(refused?.dueAtMs).toBe(t0 + MODEL_RUN_WINDOW_MS);
+      expect(await store.countModelRunsInWindow(admitAt)).toBe(2);
+      // A later run in the same lease records without rechecking the cap.
+      await store.recordModelRun({ jobId: 2, jobKey: "review:o/r#2:a", kind: "review", now: admitAt });
+      expect(await store.countModelRunsInWindow(admitAt)).toBe(3);
+    } finally {
+      await sqlA.close?.();
+      await sqlB.close?.();
+    }
+  });
+
+  test("a limit-wait park restores its carried marker on lease, through reclaim, and a repeat enqueue keeps it", async () => {
+    if (!pgDatabaseUrl) return;
+    const t0 = 1_700_100_000_000;
+    await store.enqueue(makeJob({ delivery: "park-1" }));
+    const leased = (await store.lease("engine-1", 60_000, new Date(t0)))!;
+    expect(leased.state).toBe("leased");
+    const carried = encodeQuotaWaitMarker(2, t0);
+    const dueAtMs = t0 + 100_000;
+    const parked = await settleModelRunLimitWait({
+      store,
+      row: leased,
+      leasedBy: "engine-1",
+      err: new ModelRunLimitWaitError({ limit: 2, dueAtMs }),
+      previousError: carried,
+      nowMs: t0,
+      logger: () => {},
+    });
+    expect(parked).toBe(true);
+    const held = (await store.get(leased.id))!;
+    expect(held.state).toBe("queued");
+    expect(held.leasedUntil).toBe(dueAtMs);
+    expect(parseLimitWaitMarker(held.error)?.limitName).toBe("MAX_MODEL_RUNS_PER_24H");
+    expect(parseLimitWaitMarker(held.error)?.carriedError).toBe(carried);
+    expect(await store.countModelRunWaiters("MAX_MODEL_RUNS_PER_24H")).toBe(1);
+    expect(await store.countModelRunWaiters("OTHER_LIMIT")).toBe(0);
+
+    // A repeated enqueue does not shorten the wait, with or without its own wait.
+    await store.enqueue(makeJob({ delivery: "park-2" }));
+    await store.enqueue(makeJob({ delivery: "park-3" }), {
+      waitUntilMs: t0 + 1_000,
+      waitMarker: encodeConflictWait(t0),
+    });
+    const afterRepeat = (await store.get(leased.id))!;
+    expect(afterRepeat.state).toBe("queued");
+    expect(afterRepeat.leasedUntil).toBe(dueAtMs);
+    expect(afterRepeat.error).toBe(held.error);
+
+    // The due-time lease restores the carried marker, pausing its elapsed budget by the wait.
+    const resumed = await store.lease("engine-2", 60_000, new Date(dueAtMs));
+    expect(resumed?.id).toBe(leased.id);
+    const expected = shiftElapsedTimestamps(carried, dueAtMs - t0);
+    expect(resumed?.error).toBe(expected);
+    expect((await store.get(leased.id))?.error).toBe(expected);
+
+    // A pod that dies mid-run is reclaimed and the next lease keeps the restored marker unchanged.
+    expect(await store.expireLease(resumed!.id, "engine-2", new Date(dueAtMs + 1_000))).toBe(true);
+    const reclaimed = await store.reclaimExpired(2, new Date(dueAtMs + 2_000));
+    expect(reclaimed.requeued).toHaveLength(1);
+    expect(reclaimed.requeued[0]?.error).toBe(expected);
+    const again = await store.lease("engine-3", 60_000, new Date(dueAtMs + 3_000));
+    expect(again?.error).toBe(expected);
   });
 
   test("job-mode schema check covers the review handover pending table", async () => {

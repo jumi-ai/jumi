@@ -18,6 +18,7 @@ import {
   githubRateLimitMarkerResetAtMs,
   isGithubRateLimitWaitMarker,
 } from "./github_rate_limit.ts";
+import { describeLimitWait, isLimitWaitMarker } from "./model_run_limit.ts";
 import { describePiCreditDeferWait, isPiCreditWaitMarker } from "./pi_pool_hold.ts";
 import { isQuotaWaitMarker } from "./quota.ts";
 import { isConflictLookupRetryMarker, isConflictWaitMarker } from "./review_conflict.ts";
@@ -442,6 +443,7 @@ function capitalizeKind(kind: string): string {
 /** A recorded queued wait's predicate, never raw error text. */
 function describeBoardQueuedWait(error: string | null | undefined, nowMs = Date.now()): string | undefined {
   if (!error) return undefined;
+  if (isLimitWaitMarker(error)) return describeLimitWait(error);
   if (isGithubRateLimitWaitMarker(error)) return describeGithubRateLimitWait(error, nowMs);
   if (isPiCreditWaitMarker(error)) return describePiCreditDeferWait(error, nowMs);
   if (isQuotaWaitMarker(error)) return "waiting on a timed quota retry";
