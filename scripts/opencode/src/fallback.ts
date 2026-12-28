@@ -652,17 +652,17 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
     };
     const quotaArgs = {
       runtime: quotaRuntime,
-      nowMs: quotaNow(),
       cooledUntil,
       ...(logForHop ? { log: logForHop } : {}),
     };
-    const prepared = await prepareQuotaRunnersForSpawn({ ...quotaArgs, runners, index, opts });
+    const prepared = await prepareQuotaRunnersForSpawn({ ...quotaArgs, nowMs: quotaNow(), runners, index, opts });
     if (prepared.wait) throw prepared.wait;
     runners = prepared.runners;
     index = prepared.index;
     const replacedCurrent = prepared.replacedCurrent === true;
     const pruneRestingAfter = async (): Promise<void> => {
-      const pruned = await pruneRestingWithWait({ ...quotaArgs, runners, originalRunners, index });
+      // A spawn can outlast a short rest; re-evaluate the quota clock at prune time.
+      const pruned = await pruneRestingWithWait({ ...quotaArgs, nowMs: quotaNow(), runners, originalRunners, index });
       runners = pruned.runners;
       if (pruned.wait) throw pruned.wait;
     };

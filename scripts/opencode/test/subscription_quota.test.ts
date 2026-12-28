@@ -527,6 +527,39 @@ describe("engine chain rest enforcement", () => {
     });
   });
 
+  test("prune after a long spawn sees a next runner whose rest reset mid-spawn as free", async () => {
+    const store = new SubscriptionQuotaStore();
+    const resetAt = T0 + 20 * 60 * 1000;
+    let now = T0;
+    const runtime = runtimeWith(store, { weekly: 80 }, () => now);
+    const called: string[] = [];
+    const chain = withEngineChain(
+      async (opts) => {
+        const name = opts.runnerName ?? opts.type ?? "";
+        called.push(name);
+        if (name === "claude") {
+          // Another pod rests Codex while this spawn is running, then the
+          // spawn outlasts that short reset before returning a hop-worthy failure.
+          await ingestQuotaReadings(runtime, [
+            reading({ account: "codex", percent: 80, resetAtMs: resetAt, observedAtMs: T0 + 1_000 }),
+          ]);
+          now = resetAt + 1_000;
+          return { status: "exit", exitCode: 1, auth: true };
+        }
+        return { status: "ok", exitCode: 0 };
+      },
+      {
+        chain: [claude, codex],
+        selection: "ordered",
+        quotaRuntime: runtime,
+        quotaNowMs: () => now,
+      }
+    );
+    const result = await chain({ model: "claude-opus-5", type: "claude", workdir: "/w" });
+    expect(result.status).toBe("ok");
+    expect(called).toEqual(["claude", "codex"]);
+  });
+
   test("a continuation that falls back to another runner while Codex rests is a fresh spawn", async () => {
     await withTempDirs(["jumi-quota-cont-"], async (workdir) => {
       const store = new SubscriptionQuotaStore();
