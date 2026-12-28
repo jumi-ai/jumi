@@ -8,11 +8,10 @@ import {
   encodeJson,
   makeIssue,
   makeLinkedIssue,
-  makePayload,
   makePR,
   makeRepo,
-  makeUser,
   makeWorkerConfig,
+  prLabeledOtherPayload,
   pushApi,
   responseJson,
   signBody,
@@ -441,30 +440,6 @@ describe("GitHub routine issue pickup skips leave the sit untouched", () => {
 });
 
 describe("GitHub pull_request label skips still record a sit", () => {
-  function prLabeledBody(number: number) {
-    return makePayload({
-      action: "labeled",
-      label: { name: "other" },
-      repository: githubRepo,
-      sender: makeUser({ login: "alice", type: "User" }),
-      pull_request: makePR({
-        number,
-        title: "chore(deps)",
-        body: "",
-        user: makeUser({ login: "renovate[bot]" }),
-        labels: [{ name: "other" }],
-        html_url: `https://github.com/kirmanak/demo/pull/${number}`,
-        head: {
-          label: "kirmanak:renovate/all-digest",
-          ref: "renovate/all-digest",
-          sha: "headsha",
-          repo: githubRepo,
-          repo_id: githubRepo.id,
-        },
-      }),
-    });
-  }
-
   test("records not-labeled and the board offers sit-clear", async () => {
     const store = new MemoryReviewJobStore();
     const jobs: IssueJob[] = [];
@@ -476,7 +451,7 @@ describe("GitHub pull_request label skips still record a sit", () => {
       },
     });
     const response = await handler(
-      await signedGithubRequest(prLabeledBody(9206), "github-pr-labeled-9206", "pull_request")
+      await signedGithubRequest(prLabeledOtherPayload(9206, githubRepo), "github-pr-labeled-9206", "pull_request")
     );
     expect(response.status).toBe(202);
     expect(await responseJson(response)).toEqual({ skipped: "labeled other label" });
@@ -495,7 +470,7 @@ describe("GitHub pull_request label skips still record a sit", () => {
       enqueue: () => ({ key: "unused", queued: true }),
     });
     const response = await handler(
-      await signedGithubRequest(prLabeledBody(9207), "github-pr-labeled-9207", "pull_request")
+      await signedGithubRequest(prLabeledOtherPayload(9207, githubRepo), "github-pr-labeled-9207", "pull_request")
     );
     expect(response.status).toBe(503);
     expect(await responseJson(response)).toEqual({ error: "queue unavailable" });
