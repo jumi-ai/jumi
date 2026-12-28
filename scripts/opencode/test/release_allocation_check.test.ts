@@ -1412,7 +1412,9 @@ describe("publication order 1-6 and half-finished holds over HTTP fakes", () => 
     workerImage,
   ];
   const absentAdmission = ["--reviewer-admission", "absent", "--worker-admission", "absent"];
+  const exactAdmission = ["--reviewer-admission", "exact", "--worker-admission", "exact"];
   const runFlags = ["--run-id", "42", "--run-attempt", "1"];
+  const rel = (version: string) => ({ tag_name: version, draft: false });
 
   test("both refs absent: full order 1-6, Release created after both version readbacks", async () => {
     await withServerRepo(
@@ -2141,6 +2143,247 @@ describe("publication order 1-6 and half-finished holds over HTTP fakes", () => 
           true
         );
         expect(state.manifests.get(`${repoOf(workerImage)}@latest`)?.body).toBe(workerBody);
+      }
+    );
+  });
+
+  test("stale final list omitting the verified Release still confirms both latest aliases", async () => {
+    await withServerRepo(
+      (state) => {
+        seedExactVersion(state, "v1.0.1");
+        // Both aliases start on the previous release's bytes, except the
+        // worker side, which is already exact and must stay untouched.
+        seedManifest(state, reviewerImage, "latest", otherBody);
+        seedManifest(state, workerImage, "latest", workerBody);
+        state.releases.set("v1.0.0", { tag_name: "v1.0.0", draft: false });
+        // Allocation list, first publication list, then a final list that
+        // still ends at the previous version after v1.0.1 verifies.
+        state.releaseListScript = [[rel("v1.0.0")], [rel("v1.0.0")], [rel("v1.0.0")]];
+      },
+      async ({ state, base, dir, target }) => {
+        state.calls.length = 0;
+        const result = await runCli(
+          join(repoRoot, "scripts/opencode/src/release.ts"),
+          publishArgs(target, "v1.0.1", [...exactAdmission, ...runFlags]),
+          { cwd: dir, base }
+        );
+        expect(result.code).toBe(0);
+        expect(result.stdout).toContain("Published v1.0.1");
+        // The log distinguishes the stale final list from the confirmed aliases.
+        expect(result.stdout).toContain("finalHighestPublished=v1.0.0");
+        expect(result.stdout).toContain("latestConfirmed=true");
+        expect(result.stdout).not.toContain("blockedByHigherVersion");
+        // Only the stale reviewer side is PUT; the exact worker side is left alone.
+        expect(state.calls.some((c) => c.method === "PUT" && c.url.includes("jumi-reviewer/manifests/latest"))).toBe(
+          true
+        );
+        expect(state.calls.some((c) => c.method === "PUT" && c.url.includes("jumi-worker/manifests/latest"))).toBe(
+          false
+        );
+        expect(state.manifests.get(`${repoOf(reviewerImage)}@latest`)?.body).toBe(reviewerBody);
+        expect(state.manifests.get(`${repoOf(workerImage)}@latest`)?.body).toBe(workerBody);
+        expect(state.releases.has("v1.0.1")).toBe(true);
+      }
+    );
+  });
+
+  test("empty final list still confirms both latest aliases and logs none", async () => {
+    await withServerRepo(
+      (state) => {
+        seedExactVersion(state, "v1.0.1");
+        seedManifest(state, reviewerImage, "latest", otherBody);
+        seedManifest(state, workerImage, "latest", thirdBody);
+        state.releases.set("v1.0.0", { tag_name: "v1.0.0", draft: false });
+        state.releaseListScript = [[rel("v1.0.0")], [rel("v1.0.0")], []];
+      },
+      async ({ state, base, dir, target }) => {
+        state.calls.length = 0;
+        const result = await runCli(
+          join(repoRoot, "scripts/opencode/src/release.ts"),
+          publishArgs(target, "v1.0.1", [...exactAdmission, ...runFlags]),
+          { cwd: dir, base }
+        );
+        expect(result.code).toBe(0);
+        expect(result.stdout).toContain("finalHighestPublished=none");
+        expect(result.stdout).toContain("latestConfirmed=true");
+        expect(state.calls.filter((c) => c.method === "PUT" && c.url.includes("/manifests/latest")).length).toBe(2);
+        expect(state.manifests.get(`${repoOf(reviewerImage)}@latest`)?.body).toBe(reviewerBody);
+        expect(state.manifests.get(`${repoOf(workerImage)}@latest`)?.body).toBe(workerBody);
+      }
+    );
+  });
+
+  test("higher version in either list vetoes latest even when the other list omits it", async () => {
+    const finals: Array<{
+      name: string;
+      firstList: Array<{ tag_name: string; draft: boolean }>;
+      finalList: Array<{ tag_name: string; draft: boolean }>;
+      finalHighest: string;
+      makeLatest: string;
+    }> = [
+      {
+        name: "higher in the first list, stale final list",
+        firstList: [rel("v1.0.0"), rel("v1.0.2")],
+        finalList: [rel("v1.0.0")],
+        finalHighest: "v1.0.0",
+        makeLatest: "false",
+      },
+      {
+        name: "higher in the first list, final list containing the verified version",
+        firstList: [rel("v1.0.0"), rel("v1.0.2")],
+        finalList: [rel("v1.0.0"), rel("v1.0.1")],
+        finalHighest: "v1.0.1",
+        makeLatest: "false",
+      },
+      {
+        name: "higher only in the final list",
+        firstList: [rel("v1.0.0")],
+        finalList: [rel("v1.0.0"), rel("v1.0.2")],
+        finalHighest: "v1.0.2",
+        makeLatest: "true",
+      },
+    ];
+    for (const { name, firstList, finalList, finalHighest, makeLatest } of finals) {
+      await withServerRepo(
+        (state) => {
+          seedExactVersion(state, "v1.0.1");
+          seedManifest(state, reviewerImage, "latest", otherBody);
+          seedManifest(state, workerImage, "latest", thirdBody);
+          state.releases.set("v1.0.0", { tag_name: "v1.0.0", draft: false });
+          state.releaseListScript = [firstList, firstList, finalList];
+        },
+        async ({ state, base, dir, target }) => {
+          state.calls.length = 0;
+          const result = await runCli(
+            join(repoRoot, "scripts/opencode/src/release.ts"),
+            publishArgs(target, "v1.0.1", [...exactAdmission, ...runFlags]),
+            { cwd: dir, base }
+          );
+          expect(result.code, name).toBe(0);
+          expect(result.stdout, name).toContain("Published v1.0.1");
+          expect(result.stdout, name).toContain(`finalHighestPublished=${finalHighest}`);
+          expect(result.stdout, name).toContain("latestConfirmed=false");
+          expect(result.stdout, name).toContain("blockedByHigherVersion=v1.0.2");
+          expect(
+            state.calls.some((c) => c.method === "PUT" && c.url.includes("/manifests/latest")),
+            name
+          ).toBe(false);
+          expect(state.manifests.get(`${repoOf(reviewerImage)}@latest`)?.body, name).toBe(otherBody);
+          expect(state.manifests.get(`${repoOf(workerImage)}@latest`)?.body, name).toBe(thirdBody);
+          // The older Release still completes, and GitHub's own latest stays on the higher version.
+          expect(state.releases.has("v1.0.1"), name).toBe(true);
+          expect(state.releases.get("v1.0.1")?.make_latest, name).toBe(makeLatest);
+        }
+      );
+    }
+  });
+
+  test("uncertain latest read in the promotion case stops before any alias PUT", async () => {
+    await withServerRepo(
+      (state) => {
+        seedExactVersion(state, "v1.0.1");
+        seedManifest(state, reviewerImage, "latest", reviewerBody);
+        state.manifests.set(`${repoOf(workerImage)}@latest`, { body: "slow down", status: 429 });
+        state.releases.set("v1.0.0", { tag_name: "v1.0.0", draft: false });
+        state.releaseListScript = [[rel("v1.0.0")], [rel("v1.0.0")], [rel("v1.0.0")]];
+      },
+      async ({ state, base, dir, target }) => {
+        state.calls.length = 0;
+        const result = await runCli(
+          join(repoRoot, "scripts/opencode/src/release.ts"),
+          publishArgs(target, "v1.0.1", [...exactAdmission, ...runFlags]),
+          { cwd: dir, base }
+        );
+        expect(result.code).not.toBe(0);
+        expect(result.stderr).toContain("latest move for worker");
+        expect(result.stderr).toContain("unknown");
+        // The exact reviewer side was left untouched and the uncertain worker side was never PUT.
+        expect(state.calls.some((c) => c.method === "PUT" && c.url.includes("/manifests/latest"))).toBe(false);
+        // The verified Release receipt is preserved for ordinary reconciliation.
+        expect(state.releases.has("v1.0.1")).toBe(true);
+      }
+    );
+  });
+
+  test("failed final publication list stops before either alias write and preserves the Release", async () => {
+    await withServerRepo(
+      (state) => {
+        seedExactVersion(state, "v1.0.1");
+        seedManifest(state, reviewerImage, "latest", otherBody);
+        seedManifest(state, workerImage, "latest", thirdBody);
+        state.releases.set("v1.0.0", { tag_name: "v1.0.0", draft: false });
+        // Allocation and first publication lists succeed; the final list answers HTML.
+        state.releaseListHtmlAfterOkCalls = { okCalls: 2, body: "<html>502 unavailable</html>" };
+      },
+      async ({ state, base, dir, target }) => {
+        state.calls.length = 0;
+        const result = await runCli(
+          join(repoRoot, "scripts/opencode/src/release.ts"),
+          publishArgs(target, "v1.0.1", [...exactAdmission, ...runFlags]),
+          { cwd: dir, base }
+        );
+        expect(result.code).not.toBe(0);
+        expect(result.stderr).toContain("GitHub release list returned invalid JSON");
+        expect(result.stderr).not.toContain("<html>");
+        expect(state.calls.some((c) => c.method === "PUT" && c.url.includes("/manifests/latest"))).toBe(false);
+        expect(state.manifests.get(`${repoOf(reviewerImage)}@latest`)?.body).toBe(otherBody);
+        expect(state.releases.has("v1.0.1")).toBe(true);
+      }
+    );
+  });
+
+  test("reconcile: a higher published Release at selection vetoes the older reservation's latest writes", async () => {
+    await withServerRepo(
+      (state) => {
+        seedSources(state);
+        seedExactVersion(state, "v1.0.1");
+        seedExactVersion(state, "v1.0.2");
+      },
+      async ({ state, base, dir, target }) => {
+        seedReservation(state, { version: "v1.0.1", sha: target });
+        // The higher release carries its own tested digests, distinct from
+        // the older reservation's, so `latest` sitting on the higher
+        // digests is not already exact for the older finish: without the
+        // selection veto its step 6 would PUT `latest` back to the older
+        // (v1.0.1) digests and demote it.
+        seedReservation(state, {
+          version: "v1.0.2",
+          sha: target,
+          runId: "43",
+          reviewerDigest: otherDigest,
+          workerDigest: thirdDigest,
+        });
+        seedManifest(state, reviewerImage, otherDigest, otherBody);
+        seedManifest(state, workerImage, thirdDigest, thirdBody);
+        seedManifest(state, reviewerImage, "v1.0.2", otherBody);
+        seedManifest(state, workerImage, "v1.0.2", thirdBody);
+        state.releases.set("v1.0.2", {
+          tag_name: "v1.0.2",
+          draft: false,
+          body: `- reviewer: \`${reviewerImage}@${otherDigest}\`\n- worker: \`${workerImage}@${thirdDigest}\`\n`,
+        });
+        // The higher release's aliases are exact at its own digests, so it
+        // is complete and not a candidate.
+        seedManifest(state, reviewerImage, "latest", otherBody);
+        seedManifest(state, workerImage, "latest", thirdBody);
+        // Selection list shows v1.0.2; both publication lists in the older finish end below v1.0.1.
+        state.releaseListScript = [[rel("v1.0.2")], [rel("v1.0.0")], [rel("v1.0.0")]];
+        state.calls.length = 0;
+        const result = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+          cwd: dir,
+          base,
+        });
+        expect(result.code).toBe(0);
+        const outcome = JSON.parse(result.stdout) as { kind: string; resumed: Array<{ version: string }> };
+        expect(outcome.kind).toBe("clear");
+        expect(outcome.resumed.map((entry) => entry.version)).toEqual(["v1.0.1"]);
+        // The older Release completes, with no alias PUTs in this invocation:
+        // `latest` stays on the higher release's digests, never demoted to
+        // the older reservation's.
+        expect(state.releases.has("v1.0.1")).toBe(true);
+        expect(state.calls.some((c) => c.method === "PUT" && c.url.includes("/manifests/latest"))).toBe(false);
+        expect(state.manifests.get(`${repoOf(reviewerImage)}@latest`)?.body).toBe(otherBody);
+        expect(state.manifests.get(`${repoOf(workerImage)}@latest`)?.body).toBe(thirdBody);
       }
     );
   });
