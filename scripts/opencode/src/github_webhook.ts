@@ -697,11 +697,13 @@ export async function handleGithubWebhookEvent(
         );
         if ("waiting" in gated) {
           logger(`waiting ${gated.key} delivery=${delivery}`);
+          await settlePushObligationForAdmittedJob(deps.review as never, partial, logger, gated.queued);
           continue;
         }
         const result = gated;
         reviewResults.push(result);
         logger(`${result.queued ? "queued" : "deduped"} ${result.key} delivery=${delivery}`);
+        await settlePushObligationForAdmittedJob(deps.review as never, partial, logger, result.queued);
         if (result.queued) {
           const cleared = await clearGithubSit(
             reviewSitsFor(deps),
@@ -1377,11 +1379,13 @@ export async function handleGithubWebhookEvent(
             );
             if ("waiting" in gated) {
               logger(`waiting ${gated.key} delivery=${delivery}`);
+              await settlePushObligationForAdmittedJob(deps.review as never, partial, logger, gated.queued);
               continue;
             }
             const result = gated;
             reviewResults.push(result);
             logger(`${result.queued ? "queued" : "deduped"} ${result.key} delivery=${delivery}`);
+            await settlePushObligationForAdmittedJob(deps.review as never, partial, logger, result.queued);
             if (result.queued) {
               const cleared = await clearGithubSit(
                 reviewSitsFor(deps),
