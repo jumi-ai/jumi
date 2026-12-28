@@ -1,11 +1,11 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import { JUMI_REVIEW_CONTEXT } from "../src/ci.ts";
 import { makeIssueApi } from "../src/forge_fake.ts";
 import { GithubAPI } from "../src/github_api.ts";
 import { readPiConflictLatestBase } from "../src/pi_conflict_catchup.ts";
 import { checkPiConflictPreCommit } from "../src/pi_conflict_merge.ts";
-import { createPiParentGitCredentials } from "../src/pi_git_credentials.ts";
+import { createPiParentGitCredentials, type PiResolvedGitCredential } from "../src/pi_git_credentials.ts";
 import type { PiJobSeams } from "../src/pi_jobs.ts";
 import { PI_GO_MODEL_ID, PI_GO_PROVIDER_ID } from "../src/pi_opencode_go.ts";
 import { PI_PARENT_GIT_EXPECTED_ORIGIN_ENV, runPiParentGit } from "../src/pi_parent_git.ts";
@@ -113,10 +113,10 @@ describe("pi parent git credentials", () => {
       { username: "x-access-token", token: "tok en" },
       { username: "x-access-token", token: 42 },
       { username: "x-access-token", token: "ghs", expiresAt: 1_000 },
-      { username: "x-access-token", token: "ghs", expiresAt: "not-a-date" },
-      { username: "x-access-token", token: "ghs", expired: true },
+      { username: "x-access-token", token: "ghs", expiresAt: Number.NaN },
+      { token: "ghs" },
+      { username: "   ", token: "ghs" },
       new Error("renewal boom"),
-      { error: "renewal boom" },
     ];
     for (const result of badResults) {
       const now = 1_700_000_000_000;
@@ -127,7 +127,7 @@ describe("pi parent git credentials", () => {
       const credentials = createPiParentGitCredentials({
         env,
         nowMs: () => now,
-        resolve: async () => result,
+        resolve: async () => result as PiResolvedGitCredential,
       });
       credentials.markModelRun();
       let thrown: unknown;
@@ -181,6 +181,82 @@ describe("pi parent git credentials", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  test("transport subcommands renew a stale credential before spawn; ls-remote uses it", async () => {
+    await withTempDirs(["jumi-pi-creds-transport-"], async (root) => {
+      const bare = join(root!, "demo.git");
+      await seedRemote(root!, bare, join(root!, "seed"));
+      const baseEnv = (): Record<string, string | undefined> => ({
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        HOME: process.env.HOME ?? "/root",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_AUTH_HOST: "github.com",
+        GIT_AUTH_USERNAME: "x-access-token",
+        GIT_AUTH_TOKEN: "checkout-token",
+        [PI_PARENT_GIT_EXPECTED_ORIGIN_ENV]: bare,
+      });
+      const failures: Array<{ label: string; resolve: () => Promise<PiResolvedGitCredential> }> = [
+        {
+          label: "renewal failed",
+          resolve: async () => {
+            throw new Error("renewal failed");
+          },
+        },
+        {
+          label: "expired",
+          resolve: async () => ({ username: "x-access-token", token: "ghs_expired", expiresAt: 1_000 }),
+        },
+      ];
+      for (const failure of failures) {
+        for (const args of [
+          ["fetch", "origin"],
+          ["ls-remote", "origin"],
+          ["push", "origin", "HEAD:refs/heads/feature"],
+        ]) {
+          const env = baseEnv();
+          const credentials = createPiParentGitCredentials({ env, resolve: failure.resolve });
+          credentials.markModelRun();
+          const spawnSpy = spyOn(Bun, "spawn");
+          try {
+            await expect(runPiParentGit(args, { cwd: root!, env, credentials })).rejects.toThrow(failure.label);
+            expect(spawnSpy.mock.calls).toHaveLength(0);
+          } finally {
+            spawnSpy.mockRestore();
+          }
+          expect(env.GIT_AUTH_TOKEN).toBe("");
+        }
+      }
+      const env = baseEnv();
+      let calls = 0;
+      const credentials = createPiParentGitCredentials({
+        env,
+        resolve: async () => {
+          calls += 1;
+          return { username: "x-access-token", token: "fresh-ls-remote", expiresAt: Date.now() + 60_000 };
+        },
+      });
+      credentials.markModelRun();
+      await withEnv({ JUMI_TEST_ALLOW_FILE_PROTOCOL: "1" }, async () => {
+        const spawnSpy = spyOn(Bun, "spawn");
+        try {
+          const refs = await runPiParentGit(["ls-remote", "origin"], { cwd: root!, env, credentials });
+          expect(refs).toContain("refs/heads/main");
+          const lsRemoteCall = spawnSpy.mock.calls.find((call) => {
+            const argv = call[0] as string[];
+            return argv.includes("ls-remote");
+          });
+          expect(lsRemoteCall).toBeDefined();
+          const spawnOpts = lsRemoteCall?.[1] as { env?: Record<string, string | undefined> } | undefined;
+          expect(spawnOpts?.env?.GIT_AUTH_TOKEN).toBe("fresh-ls-remote");
+          expect(spawnOpts?.env?.GIT_AUTH_USERNAME).toBe("x-access-token");
+        } finally {
+          spawnSpy.mockRestore();
+        }
+      });
+      expect(calls).toBe(1);
+    });
   });
 
   test("conflict base fetches propagate credential failures and local git skips renewal", async () => {

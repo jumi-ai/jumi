@@ -42,11 +42,19 @@ export interface PiParentGitCredentials {
   ensureFresh(signal?: AbortSignal, targetEnv?: Record<string, string | undefined>): Promise<void>;
 }
 
+/** Credential shape returned by the repository's Git auth resolver (`GitAuth`). */
+export interface PiResolvedGitCredential {
+  username: string;
+  token: string;
+  /** Installation token expiry in milliseconds, when the resolver reports one. */
+  expiresAt?: number;
+}
+
 export interface CreatePiParentGitCredentialsOptions {
   /** Parent-owned release env mutated in place with the renewed credential. */
   env: Record<string, string | undefined>;
   /** Resolve a fresh credential for the job repository. */
-  resolve: (signal?: AbortSignal) => Promise<unknown>;
+  resolve: (signal?: AbortSignal) => Promise<PiResolvedGitCredential>;
   /** Injectable clock (tests drive expiry deterministically). */
   nowMs?: () => number;
   /** Expiry of the checkout credential when its resolver reported one. */
@@ -71,21 +79,6 @@ function readClock(nowMs: (() => number) | undefined): number {
 
 function validExpiry(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
-}
-
-function parseExpiry(value: unknown): number | undefined {
-  if (typeof value === "number") {
-    if (!Number.isFinite(value)) return undefined;
-    // Accept both millisecond timestamps and whole-second timestamps.
-    return value < 1e11 ? value * 1000 : value;
-  }
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (!trimmed) return undefined;
-    const parsed = Date.parse(trimmed);
-    return Number.isFinite(parsed) ? parsed : undefined;
-  }
-  return undefined;
 }
 
 function hasMalformedCredentialChars(value: string): boolean {
@@ -113,18 +106,16 @@ function credentialText(value: unknown, part: "token" | "username"): string {
   return value;
 }
 
-function readCredentialExpiry(record: Record<string, unknown>): number | undefined {
-  let earliest: number | undefined;
-  for (const key of ["expiresAt", "expiresAtMs", "expires_at"]) {
-    const raw = record[key];
-    if (raw === undefined || raw === null) continue;
-    const parsed = parseExpiry(raw);
-    if (parsed === undefined) {
-      throw new PiGitCredentialRefreshError(`pi git credential refresh returned a malformed ${key}`);
-    }
-    if (earliest === undefined || parsed < earliest) earliest = parsed;
+function readCredentialExpiry(record: Record<string, unknown>, nowMs: number): number | undefined {
+  const raw = record.expiresAt;
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
+    throw new PiGitCredentialRefreshError("pi git credential refresh returned a malformed credential expiresAt");
   }
-  return earliest;
+  if (raw <= nowMs) {
+    throw new PiGitCredentialRefreshError("pi git credential refresh returned an expired credential");
+  }
+  return raw;
 }
 
 function credentialRefreshFailure(err: unknown, prefix: string): unknown {
@@ -138,7 +129,6 @@ function credentialRefreshFailure(err: unknown, prefix: string): unknown {
 function validateRenewedCredential(
   raw: unknown,
   nowMs: number,
-  fallbackUsername: string,
   previous: CachedCredential | undefined
 ): { username: string; token: string; expiresAt?: number } {
   if (raw instanceof Error) throw credentialRefreshFailure(raw, "pi git credential refresh returned an error");
@@ -149,26 +139,10 @@ function validateRenewedCredential(
     throw new PiGitCredentialRefreshError("pi git credential refresh returned a malformed credential");
   }
   const record = raw as Record<string, unknown>;
-  if (record.error !== undefined && record.error !== null && record.error !== false) {
-    throw credentialRefreshFailure(record.error, "pi git credential refresh returned an error");
-  }
-  if (record.expired === true) {
-    throw new PiGitCredentialRefreshError("pi git credential refresh returned an expired credential");
-  }
   const token = credentialText(record.token, "token");
-  const username =
-    record.username === undefined || record.username === null
-      ? fallbackUsername
-      : credentialText(record.username, "username");
-  if (!username) {
-    throw new PiGitCredentialRefreshError("pi git credential refresh returned a missing credential username");
-  }
-  const expiresAt = readCredentialExpiry(record);
-  if (expiresAt !== undefined) {
-    if (expiresAt <= nowMs) {
-      throw new PiGitCredentialRefreshError("pi git credential refresh returned an expired credential");
-    }
-  } else if (previous && previous.token === token && previous.expiresAt <= nowMs) {
+  const username = credentialText(record.username, "username");
+  const expiresAt = readCredentialExpiry(record, nowMs);
+  if (expiresAt === undefined && previous && previous.token === token && previous.expiresAt <= nowMs) {
     // The renewal handed back the credential we already know has expired.
     throw new PiGitCredentialRefreshError("pi git credential refresh returned an expired credential");
   }
@@ -210,7 +184,7 @@ export function createPiParentGitCredentials(opts: CreatePiParentGitCredentialsO
     } catch (err) {
       throw credentialRefreshFailure(err, "pi git credential refresh failed");
     }
-    const validated = validateRenewedCredential(raw, resolvedAt, initialUsername, previous);
+    const validated = validateRenewedCredential(raw, resolvedAt, previous);
     const expiresAt = validated.expiresAt ?? resolvedAt + PI_GIT_CREDENTIAL_LIFETIME_MS;
     opts.env.GIT_AUTH_USERNAME = validated.username;
     opts.env.GIT_AUTH_TOKEN = validated.token;
