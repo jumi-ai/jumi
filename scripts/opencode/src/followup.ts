@@ -2505,6 +2505,9 @@ export async function implementFollowUp(
       trigger: opts.job.trigger,
       botUsername: opts.botUsername,
       defaultBranch: opts.job.defaultBranch,
+      // Same round-head tie as the Pi completed-round release (jumi#1571):
+      // settlement from this round never touches a head it did not run on.
+      expectedHeadSha: pr.head.sha,
       deploymentTrusted: opts.trustedSenderLogins,
       deploymentIgnore: opts.followupIgnoreLogins,
       deploymentBlocking: opts.blockingQuestionAuthors,
@@ -3256,6 +3259,10 @@ export async function implementFollowUp(
     prTitleEligible: prTitleEligibleUpFront,
   });
   const workerMcpRef = { url: workerServer.url, token: workerServer.token };
+  // Set when the worker escalates a named unhandled red check: the round
+  // hands off to a queued review, so its `no-changes` must never release a
+  // maintainer hold (jumi#1571, mirroring the Pi escalation-handoff guard).
+  let escalationHandoff = false;
   let followUpResult: FollowUpResult;
   try {
     followUpResult = await runClaimedLoop(
@@ -3920,6 +3927,7 @@ export async function implementFollowUp(
             refreshTitle: () =>
               refreshPullRequestTitle(workerStore.getPrTitle(), sha || pr.head.sha).then(() => undefined),
           });
+          if (escalationOutcome.escalated) escalationHandoff = true;
           if (escalationOutcome.escalated && escalationOutcome.remaining.length === 0) {
             return { status: "no-changes" };
           }
@@ -4266,7 +4274,13 @@ export async function implementFollowUp(
   // nothing: the next review posts `success` itself. Never throws.
   if (typeof followUpResult === "object" && followUpResult !== null && "status" in followUpResult) {
     if (followUpResult.status === "no-changes") {
-      await resolveHeld("completed");
+      if (escalationHandoff) {
+        log(
+          `hold settlement kept for ${owner}/${repo}#${pr.number}: escalated red-CI handoff to review (no-changes does not release)`
+        );
+      } else {
+        await resolveHeld("completed");
+      }
       // Refused-schedule retry: fresh labels/base inside the helper so a
       // mid-round label change is visible. Best-effort, never changes result.
       try {

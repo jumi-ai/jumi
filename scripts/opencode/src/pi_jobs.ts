@@ -1402,6 +1402,8 @@ export interface PiWorkerJobOptions {
    * fence. Unset keeps the per-HOME memory fallback (tests, local/dev).
    */
   skipLatches?: import("./skip_latches.ts").SkipLatchStore;
+  /** Router sits for the guarded maintainer-wait clear on hold release. */
+  sits?: import("./router_sits.ts").RouterSitStore;
   /** Ledger cancellation check for a visibility-deferred due follow-up. */
   isCancelRequested?: () => Promise<boolean>;
   /** Due-lease ownership/generation/no-result recheck around visibility reads. */
@@ -2367,9 +2369,29 @@ export async function runPiWorkerJob(
       opts.kind === "follow-up" && followUpCi && !followUpCi.pending && followUpCi.unhandled.length > 0
         ? followUpCi
         : undefined;
+    // A red-CI escalation naming an unhandled failing check hands the round
+    // to a queued review; that handoff never releases the maintainer hold.
+    const escalationHandoff =
+      escalation !== undefined &&
+      (redCi?.unhandled.some((check) => check.name.trim() === escalation.check.trim()) ?? false);
+    const settleCompletedHold = async (status: string): Promise<void> => {
+      if (opts.kind !== "follow-up" || status !== "no-changes" || escalationHandoff) return;
+      try {
+        const { settlePiFollowUpCompletedHold } = await import("./pi_followup_completed_hold.ts");
+        await settlePiFollowUpCompletedHold({
+          api: opts.api,
+          job: opts,
+          liveHeadSha: followUpGateState?.liveHeadSha ?? opts.headSha ?? "",
+          log,
+        });
+      } catch (err) {
+        log(`hold settlement kept for ${opts.owner}/${opts.repo}#${opts.prNumber}: unknown (${errorMessage(err)})`);
+      }
+    };
     if (seamWorkdir !== undefined && (skipReason || escalation)) {
       // Test seam with no work to release: record the stamp and report the
-      // session outcome without touching git or the forge.
+      // session outcome without touching git; a completed follow-up still
+      // settles its held maintainer check through the shared gate above.
       if (redCi !== undefined && opts.kind === "follow-up" && opts.prNumber !== undefined) {
         const publishSecrets = workerPublishSecrets(opts.config.giteaToken, []);
         const redactedSkipReason = skipReason ? redactGitSecrets(skipReason, publishSecrets) : undefined;
@@ -2399,12 +2421,14 @@ export async function runPiWorkerJob(
         const saveReason = redResult.status === "skipped" ? redResult.reason : fallbackSave;
         await savePi({ kind: "skip", reason: saveReason, piAttempt: stamp });
         await abandonPiWorkerNoPushIntent(piProvenanceOpts, saveReason, log);
+        await settleCompletedHold(redResult.status);
         return redResult;
       }
       const seamSkipReason =
         skipReason ?? (escalation ? `escalated ${escalation.check}: ${escalation.reason}` : "pi worker: no changes");
       await savePi({ kind: "skip", reason: seamSkipReason, piAttempt: stamp });
       await abandonPiWorkerNoPushIntent(piProvenanceOpts, seamSkipReason, log);
+      await settleCompletedHold(opts.kind === "follow-up" ? "no-changes" : "skipped");
       if (opts.kind === "implement") return { status: "no-changes" };
       if (opts.kind === "follow-up") return { status: "no-changes" };
       return { status: "skipped", reason: seamSkipReason };
@@ -2412,7 +2436,8 @@ export async function runPiWorkerJob(
 
     if (seamWorkdir !== undefined) {
       // Test seam: the caller observes the diff itself. Record the stamp and
-      // report the session outcome without touching git or the forge.
+      // report the session outcome without touching git; a completed
+      // follow-up still settles its held maintainer check (see above).
       const prBody = store.getPrBody() ?? "";
       await savePi({
         kind: "markdown",
@@ -2433,6 +2458,7 @@ export async function runPiWorkerJob(
       }
       if (opts.kind === "follow-up") {
         await abandonPiWorkerNoPushIntent(piProvenanceOpts, "pi worker: no changes", log);
+        await settleCompletedHold("no-changes");
         return { status: "no-changes" };
       }
       await abandonPiWorkerNoPushIntent(piProvenanceOpts, "pi worker: up-to-date", log);
@@ -2595,6 +2621,7 @@ export async function runPiWorkerJob(
         log,
       });
     }
+    await settleCompletedHold(result.status);
     return result;
   } catch (err) {
     const { handlePiConflictThrowForJob } = await import("./pi_conflict_cap.ts");

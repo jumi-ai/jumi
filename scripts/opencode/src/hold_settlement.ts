@@ -277,6 +277,12 @@ export interface SettleFollowUpHoldOpts {
   ownerPolicy?: import("./owner_settings.ts").OwnerPolicy;
   log?: (message: string) => void;
   targetUrl?: string;
+  /**
+   * Head the completed round ran on. When set, settlement only proceeds
+   * while the live head still matches it: a moved head (even to a new held
+   * review) leaves both commits' statuses and the stored wait untouched.
+   */
+  expectedHeadSha?: string;
   /** Signed-block verification coordinates for this settlement decision. */
   trust?: ReviewTrustCtx;
 }
@@ -362,6 +368,13 @@ export async function settleFollowUpHold(opts: SettleFollowUpHoldOpts): Promise<
     if (hold?.headSha && hold.headSha.toLowerCase() !== currentHeadSha.toLowerCase()) {
       log(
         `hold settlement kept for ${opts.owner}/${opts.repo}#${opts.prNumber}: unknown (head-mismatch held ${hold.headSha} vs ${currentHeadSha})`
+      );
+      return;
+    }
+    const expectedHead = (opts.expectedHeadSha ?? "").trim();
+    if (expectedHead && !headsMatch(expectedHead, currentHeadSha)) {
+      log(
+        `hold settlement kept for ${opts.owner}/${opts.repo}#${opts.prNumber}: unknown (head-mismatch round ${expectedHead} vs ${currentHeadSha})`
       );
       return;
     }
