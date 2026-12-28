@@ -1,0 +1,282 @@
+/**
+ * Shared, durable subscription quota readings (jumi#1540).
+ *
+ * Readings live per subscription account and quota window so reviews (engine
+ * role) and worker jobs read and write the same newest sample across pods.
+ * The memory and Postgres stores share newest-observation-wins semantics.
+ */
+
+import { isLimitWaitMarker, parseLimitWaitMarker } from "./model_run_limit.ts";
+import { type SqlClient, wrapSqlError } from "./sql_client.ts";
+import {
+  normalizeQuotaReading,
+  type QuotaPercentLimits,
+  type QuotaReading,
+  type QuotaRuntime,
+  quotaAccountStatuses,
+  resolveQuotaLimits,
+  SubscriptionQuotaStore,
+} from "./subscription_quota.ts";
+
+export const RUNNER_QUOTA_READINGS_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS runner_quota_readings (
+  account TEXT NOT NULL,
+  window_name TEXT NOT NULL,
+  percent DOUBLE PRECISION NOT NULL,
+  reset_at TIMESTAMPTZ NOT NULL,
+  observed_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (account, window_name)
+);
+`;
+
+export async function pgRecordRunnerQuotaReading(sql: SqlClient, raw: QuotaReading): Promise<void> {
+  const reading = normalizeQuotaReading(raw);
+  if (!reading) return;
+  try {
+    await sql.unsafe(
+      `INSERT INTO runner_quota_readings (account, window_name, percent, reset_at, observed_at, updated_at)
+       VALUES ($1, $2, $3, $4::timestamptz, $5::timestamptz, NOW())
+       ON CONFLICT (account, window_name) DO UPDATE SET
+         percent = EXCLUDED.percent,
+         reset_at = EXCLUDED.reset_at,
+         observed_at = EXCLUDED.observed_at,
+         updated_at = NOW()
+       WHERE EXCLUDED.observed_at >= runner_quota_readings.observed_at`,
+      [
+        reading.account,
+        reading.window,
+        reading.percent,
+        new Date(reading.resetAtMs).toISOString(),
+        new Date(reading.observedAtMs).toISOString(),
+      ]
+    );
+  } catch (err) {
+    wrapSqlError(err);
+  }
+}
+
+function timeToMs(raw: unknown): number {
+  if (raw instanceof Date) return raw.getTime();
+  if (typeof raw === "number") return raw;
+  if (typeof raw === "string") return Date.parse(raw);
+  return Number.NaN;
+}
+
+export async function pgListRunnerQuotaReadings(sql: SqlClient): Promise<QuotaReading[]> {
+  try {
+    const result = await sql.unsafe(
+      `SELECT account, window_name, percent, reset_at, observed_at FROM runner_quota_readings ORDER BY account, window_name`
+    );
+    const rows = Array.isArray(result) ? (result as Array<Record<string, unknown>>) : [];
+    const out: QuotaReading[] = [];
+    for (const row of rows) {
+      const reading = normalizeQuotaReading({
+        account: typeof row.account === "string" ? row.account : undefined,
+        window: typeof row.window_name === "string" ? row.window_name : undefined,
+        percent: typeof row.percent === "number" ? row.percent : Number(row.percent),
+        resetAtMs: timeToMs(row.reset_at),
+        observedAtMs: timeToMs(row.observed_at),
+      });
+      if (reading) out.push(reading);
+    }
+    return out;
+  } catch (err) {
+    wrapSqlError(err);
+  }
+}
+
+function escapeLike(value: string): string {
+  return value.replace(/[!%_]/g, (ch) => `!${ch}`);
+}
+
+export async function pgWakeQuotaRestWaiters(
+  sql: SqlClient,
+  limitNames: readonly string[],
+  now = new Date()
+): Promise<number> {
+  if (limitNames.length === 0) return 0;
+  try {
+    const patterns = limitNames.map((name) => `limit-wait:${escapeLike(encodeURIComponent(name))}:%`);
+    const clauses = patterns.map((_, index) => `error LIKE $${index + 2} ESCAPE '!'`).join(" OR ");
+    const result = await sql.unsafe(
+      `UPDATE review_jobs
+       SET leased_until = NULL, updated_at = NOW()
+       WHERE state = 'queued' AND leased_until IS NOT NULL AND leased_until > $1::timestamptz
+         AND (${clauses})
+       RETURNING id`,
+      [now.toISOString(), ...patterns]
+    );
+    return Array.isArray(result) ? result.length : 0;
+  } catch (err) {
+    wrapSqlError(err);
+  }
+}
+
+export function memoryWakeQuotaRestWaiters(
+  rows: Array<{ state: string; error: string | null; leasedUntil: number | null; updatedAt: number }>,
+  limitNames: readonly string[],
+  nowMs = Date.now()
+): number {
+  const names = new Set(limitNames);
+  let woken = 0;
+  for (const row of rows) {
+    if (row.state !== "queued" || row.leasedUntil == null || row.leasedUntil <= nowMs) continue;
+    if (!isLimitWaitMarker(row.error)) continue;
+    const parsed = parseLimitWaitMarker(row.error);
+    if (!parsed || !names.has(parsed.limitName)) continue;
+    row.leasedUntil = null;
+    row.updatedAt = nowMs;
+    woken++;
+  }
+  return woken;
+}
+
+export interface QuotaReadingLedger {
+  listRunnerQuotaReadings?(): Promise<QuotaReading[]>;
+  recordRunnerQuotaReading?(reading: QuotaReading): Promise<void>;
+  wakeQuotaRestWaiters?(limitNames: readonly string[], now?: Date): Promise<number>;
+}
+
+export interface PrepareQuotaRuntimeInput {
+  store: QuotaReadingLedger;
+  config?: { maxQuotaPercent5h?: number | null; maxQuotaPercentWeekly?: number | null };
+  prior?: QuotaRuntime;
+  now?: () => number;
+  log?: (message: string) => void;
+}
+
+/**
+ * Per-tick runtime: hydrate the newest persisted readings and wire write-through
+ * persistence plus early wake when a newer reading ends a rest.
+ */
+export async function prepareQuotaRuntime(input: PrepareQuotaRuntimeInput): Promise<QuotaRuntime> {
+  const limits = input.prior
+    ? { ...resolveQuotaLimits(input.config ?? {}, process.env), ...input.prior.limits }
+    : resolveQuotaLimits(input.config ?? {}, process.env);
+  const store = input.prior?.store ?? new SubscriptionQuotaStore();
+  const baseNow = input.now ?? input.prior?.now ?? (() => Date.now());
+  const ledger = input.store;
+  const refresh =
+    input.prior?.refresh ??
+    (typeof ledger.listRunnerQuotaReadings === "function"
+      ? async () => {
+          const persisted = (await ledger.listRunnerQuotaReadings?.()) ?? [];
+          for (const reading of persisted) store.restore(reading);
+        }
+      : undefined);
+  const runtime: QuotaRuntime = {
+    store,
+    limits,
+    now: baseNow,
+    ...(refresh ? { refresh } : {}),
+    ...(input.prior?.persist
+      ? { persist: input.prior.persist }
+      : typeof ledger.recordRunnerQuotaReading === "function"
+        ? {
+            persist: async (reading: QuotaReading) => {
+              await ledger.recordRunnerQuotaReading?.(reading);
+            },
+          }
+        : {}),
+    ...(input.prior?.wakeWaiters
+      ? { wakeWaiters: input.prior.wakeWaiters }
+      : typeof ledger.wakeQuotaRestWaiters === "function"
+        ? {
+            wakeWaiters: async ({ limitNames }: { limitNames: string[] }) => {
+              await ledger.wakeQuotaRestWaiters?.(limitNames, new Date(baseNow()));
+            },
+          }
+        : {}),
+    ...((input.log ?? input.prior?.log) ? { log: input.log ?? input.prior?.log } : {}),
+  };
+  if (refresh) {
+    try {
+      await refresh();
+    } catch (err) {
+      // A lookup error is not an empty reading list: log and fail the tick
+      // before it leases a job that could spawn past a shared rest.
+      const log = input.log ?? input.prior?.log;
+      log?.(`quota reading hydration failed: ${err instanceof Error ? err.message : String(err)}`);
+      throw err;
+    }
+  }
+  return runtime;
+}
+
+export interface QuotaMetricsOpts {
+  limits?: QuotaPercentLimits;
+}
+
+function escapeLabel(value: string): string {
+  return value.replaceAll("\\", "\\\\").replaceAll("\n", "\\n").replaceAll('"', '\\"');
+}
+
+/** Prometheus text for the shared quota readings and rest state. */
+export async function renderQuotaRestMetrics(
+  store: Pick<QuotaReadingLedger, "listRunnerQuotaReadings">,
+  now = new Date(),
+  opts: QuotaMetricsOpts = {}
+): Promise<string> {
+  const readings = (await store.listRunnerQuotaReadings?.()) ?? [];
+  const quotaStore = new SubscriptionQuotaStore();
+  for (const reading of readings) quotaStore.restore(reading);
+  const limits = opts.limits ?? resolveQuotaLimits({}, process.env);
+  const statuses = quotaAccountStatuses(quotaStore, limits, now.getTime());
+  const lines: string[] = [
+    "# HELP jumi_runner_quota_used_percent Newest subscription quota utilization percentage by account and window",
+    "# TYPE jumi_runner_quota_used_percent gauge",
+  ];
+  const pushWindow = (account: string, window: string, value: number) => {
+    lines.push(
+      `jumi_runner_quota_used_percent{account="${escapeLabel(account)}",window="${escapeLabel(window)}"} ${value}`
+    );
+  };
+  for (const status of statuses) {
+    for (const window of ["5h", "weekly"] as const) {
+      const entry = status.windows[window];
+      pushWindow(status.account, window, entry.percent ?? 0);
+    }
+  }
+  lines.push(
+    "# HELP jumi_runner_quota_limit_percent Configured rest limit percentage by account and window (0 when unset)",
+    "# TYPE jumi_runner_quota_limit_percent gauge"
+  );
+  for (const status of statuses) {
+    for (const window of ["5h", "weekly"] as const) {
+      const entry = status.windows[window];
+      lines.push(
+        `jumi_runner_quota_limit_percent{account="${escapeLabel(status.account)}",window="${window}"} ${entry.limitPercent ?? 0}`
+      );
+    }
+  }
+  lines.push(
+    "# HELP jumi_runner_quota_reset_seconds Subscription quota window reset time in unix seconds (0 when unknown)",
+    "# TYPE jumi_runner_quota_reset_seconds gauge"
+  );
+  for (const status of statuses) {
+    for (const window of ["5h", "weekly"] as const) {
+      const entry = status.windows[window];
+      lines.push(
+        `jumi_runner_quota_reset_seconds{account="${escapeLabel(status.account)}",window="${window}"} ${entry.resetAtMs ? Math.floor(entry.resetAtMs / 1000) : 0}`
+      );
+    }
+  }
+  lines.push(
+    "# HELP jumi_runner_quota_resting Whether a subscription account is resting at its quota limit (1 = resting)",
+    "# TYPE jumi_runner_quota_resting gauge"
+  );
+  for (const status of statuses) {
+    lines.push(`jumi_runner_quota_resting{account="${escapeLabel(status.account)}"} ${status.resting ? 1 : 0}`);
+  }
+  lines.push(
+    "# HELP jumi_runner_quota_rest_until_seconds Unix seconds when a resting account's latest offending window resets (0 when not resting)",
+    "# TYPE jumi_runner_quota_rest_until_seconds gauge"
+  );
+  for (const status of statuses) {
+    lines.push(
+      `jumi_runner_quota_rest_until_seconds{account="${escapeLabel(status.account)}"} ${status.restUntilMs ? Math.floor(status.restUntilMs / 1000) : 0}`
+    );
+  }
+  return `${lines.join("\n")}\n`;
+}

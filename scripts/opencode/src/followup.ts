@@ -2953,6 +2953,7 @@ export async function implementFollowUp(
       ...(opts.runnerCooldownConfig ? { runnerCooldownConfig: opts.runnerCooldownConfig } : {}),
       ...(opts.cooldownNowMs ? { cooldownNowMs: opts.cooldownNowMs } : {}),
       ...(opts.authFingerprints ? { authFingerprints: opts.authFingerprints } : {}),
+      ...(opts.quotaRuntime ? { quotaRuntime: opts.quotaRuntime } : {}),
       owner,
       repo,
       prNumber: pr.number,

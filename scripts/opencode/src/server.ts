@@ -82,6 +82,7 @@ import {
 import { dueLeaseCurrent, handlePiVisibilityTickError } from "./pi_visibility_tick.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { isQuotaWaitError, type QuotaCooldown } from "./quota.ts";
+import { prepareQuotaRuntime } from "./quota_ledger.ts";
 import { handleReclaimPublishFailure } from "./reclaim_publish.ts";
 import {
   effectiveLeaseMs,
@@ -133,6 +134,7 @@ import { orderedRunners, runnerNameForStamp } from "./runners.ts";
 import { workerMailboxApi } from "./server_mailbox.ts";
 import { installProcessShutdown, releaseLeaseOnShutdown } from "./shutdown.ts";
 import { describeTriedRunnersSuffix } from "./sticky_failure.ts";
+import { resolveQuotaLimits, runWithQuotaRuntime } from "./subscription_quota.ts";
 import type { ReviewJob } from "./types.ts";
 import { errorMessage, isAbortError } from "./util/error.ts";
 import {
@@ -235,6 +237,8 @@ export interface RunReviewJobExtras {
   cooldownNowMs?: () => number;
   /** Current credential fingerprints by runner name; clears auth cooldowns on rotation. */
   authFingerprints?: Record<string, string | undefined>;
+  /** Shared subscription quota readings and limits for rest enforcement. */
+  quotaRuntime?: import("./subscription_quota.ts").QuotaRuntime;
   ciRelistDelayMs?: number;
   /** Lookup budget expired with no checks. Review, and say the repository has no CI. */
   assumeNoCi?: boolean;
@@ -486,6 +490,7 @@ export async function runReviewJob(
         : {}),
       ...(extras.cooldownNowMs ? { cooldownNowMs: extras.cooldownNowMs } : {}),
       ...(extras.authFingerprints ? { authFingerprints: extras.authFingerprints } : {}),
+      ...(extras.quotaRuntime ? { quotaRuntime: extras.quotaRuntime } : {}),
     });
     logger(`${job.owner}/${job.repo}#${job.prNumber} ${result.status}${result.reason ? `: ${result.reason}` : ""}`);
     return result;
@@ -1477,7 +1482,18 @@ export function processEngineTick(
 ): Promise<"idle" | "processed"> {
   return runWithModelRunRecorder(
     { limit: resolveModelRunLimit(config), now: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now() },
-    () => processEngineTickLeased(store, config, api, leasedBy, extras, logger)
+    async () => {
+      const quotaRuntime = await prepareQuotaRuntime({
+        store,
+        config,
+        ...(extras.quotaRuntime ? { prior: extras.quotaRuntime } : {}),
+        now: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+        log: logger,
+      });
+      return runWithQuotaRuntime(quotaRuntime, () =>
+        processEngineTickLeased(store, config, api, leasedBy, { ...extras, quotaRuntime }, logger)
+      );
+    }
   );
 }
 
@@ -2411,7 +2427,7 @@ export async function startReviewer(config: ServiceConfig, deps: StartReviewerDe
         queue: store,
         logger,
         renderMetrics: async () =>
-          `${await renderQueueMetrics(store, new Date(), config.maxModelRunsPer24h !== undefined ? { limit: config.maxModelRunsPer24h } : undefined)}${renderWebhookMetrics()}${renderGithubMetrics()}${await renderLedgerMetrics(store)}`,
+          `${await renderQueueMetrics(store, new Date(), { ...(config.maxModelRunsPer24h !== undefined ? { limit: config.maxModelRunsPer24h } : {}), quotaLimits: resolveQuotaLimits(config) })}${renderWebhookMetrics()}${renderGithubMetrics()}${await renderLedgerMetrics(store)}`,
         getPR: (owner, repo, index) => api.getPR(owner, repo, index),
         ciApi: api,
         ciHome: config.home,
@@ -2486,6 +2502,7 @@ export async function startReviewer(config: ServiceConfig, deps: StartReviewerDe
             forgeApi: boardForge,
             maxFollowupRounds: config.maxFollowupRounds,
             blockingQuestionAuthors: config.blockingQuestionAuthors,
+            quotaLimits: resolveQuotaLimits(config),
             home: config.home,
             githubAppWarnings,
             signInAnchors: boardSignInAnchors({

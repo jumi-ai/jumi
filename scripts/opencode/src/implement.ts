@@ -456,6 +456,8 @@ export interface ImplementOptions extends PickupPolicy {
   cooldownNowMs?: () => number;
   /** Current credential fingerprints by runner name; clears auth cooldowns on rotation. */
   authFingerprints?: Record<string, string | undefined>;
+  /** Shared subscription quota readings and limits for rest enforcement. */
+  quotaRuntime?: import("./subscription_quota.ts").QuotaRuntime;
   /**
    * Opt-in runner distribution. `ordered` (default when absent) keeps
    * configured order; `random-start` uniformly picks a start per fresh job.

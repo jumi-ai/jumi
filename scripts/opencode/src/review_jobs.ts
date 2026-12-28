@@ -100,6 +100,7 @@ import {
 } from "./push_confirm.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { QUOTA_WAIT_PREFIX } from "./quota.ts";
+import * as quotaLedger from "./quota_ledger.ts";
 import { canonicalKickCoords, type RequeueForgeSnapshot, requeueForgeRefusal } from "./requeue_gate.ts";
 import { BODY_ONLY_REVIEW_ACTION, isTerminalSkipReason, type PersistReviewResult, reviewJobKey } from "./review.ts";
 import {
@@ -165,6 +166,7 @@ import {
 } from "./strict_refresh_queue.ts";
 import { deleteReviewStuckLatch } from "./stuck.ts";
 import * as stuckKickTargetModule from "./stuck_kick_target.ts";
+import { type QuotaReading, SubscriptionQuotaStore } from "./subscription_quota.ts";
 import { isExternalIssueJob } from "./tracker.ts";
 import type { IssueJob, IssueJobTrigger, ReviewJob } from "./types.ts";
 import { assertValidIssueJobForEnqueue } from "./worker_intent.ts";
@@ -483,6 +485,9 @@ export interface PeekRunnableExclude {
 }
 
 export interface ReviewJobStore extends modelRunLimit.ModelRunCapacityStore {
+  recordRunnerQuotaReading?(reading: QuotaReading): Promise<void>;
+  listRunnerQuotaReadings?(): Promise<QuotaReading[]>;
+  wakeQuotaRestWaiters?(limitNames: readonly string[], now?: Date): Promise<number>;
   migrate(): Promise<void>;
   /** Job-mode check: fail clearly when the schema is too old. Never migrates. */
   assertSchema?(): Promise<void>;
@@ -1798,6 +1803,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   private nextRunUsageId = 1;
   readonly runUsage: Array<NewRunUsageRow & { id: number }> = [];
   readonly modelRuns: modelRunLimit.ModelRunRow[] = [];
+  private readonly quotaReadings = new SubscriptionQuotaStore();
   private nextReclaimId = 1;
   readonly jobReclaims: Array<NewJobReclaimRow & { id: number; createdAt: number }> = [];
   private nextSuggestionId = 1;
@@ -2845,6 +2851,13 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     mrs.memoryParkModelRunWait(this, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}) });
   countModelRunsInWindow = (now?: Date) => mrs.memoryCountModelRunsInWindow(this, now);
   countModelRunWaiters = (limitName?: string) => mrs.memoryCountModelRunWaiters(this, limitName);
+  recordRunnerQuotaReading = (reading: QuotaReading) => {
+    this.quotaReadings.restore(reading);
+    return Promise.resolve();
+  };
+  listRunnerQuotaReadings = () => Promise.resolve(this.quotaReadings.list());
+  wakeQuotaRestWaiters = (limitNames: readonly string[], now = new Date()) =>
+    this.locked(() => quotaLedger.memoryWakeQuotaRestWaiters(this.rows, limitNames, now.getTime()));
 
   getRunUsageTokenTotals(): Promise<TokenTotalRow[]> {
     return this.locked(() => {
@@ -4952,6 +4965,7 @@ const REQUIRED_LEDGER_TABLES = [
   "pi_first_pr_publications",
   "pi_pool_holds",
   "jumi_model_runs",
+  "runner_quota_readings",
 ] as const;
 
 const REQUIRED_REVIEW_JOB_COLUMNS = [
@@ -5146,6 +5160,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(AUTOMERGE_RECONCILE_SCHEMA_SQL);
         await tx.unsafe(PUSH_CONFIRM_SCHEMA_SQL);
         await tx.unsafe(mrs.MODEL_RUNS_SCHEMA_SQL);
+        await tx.unsafe(quotaLedger.RUNNER_QUOTA_READINGS_SCHEMA_SQL);
         await tx.unsafe(PI_POOL_HOLDS_SCHEMA_SQL);
         // Recovery-board repair suppressions share this ledger: create them
         // here so board reads and in-tx deletes never hit a missing table.
@@ -6832,6 +6847,10 @@ export class PgReviewJobStore implements ReviewJobStore {
     mrs.pgParkModelRunWait(this.sql, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}) });
   countModelRunsInWindow = (now?: Date) => mrs.pgCountModelRunsInWindow(this.sql, now);
   countModelRunWaiters = (limitName?: string) => mrs.pgCountModelRunWaiters(this.sql, limitName);
+  recordRunnerQuotaReading = (reading: QuotaReading) => quotaLedger.pgRecordRunnerQuotaReading(this.sql, reading);
+  listRunnerQuotaReadings = () => quotaLedger.pgListRunnerQuotaReadings(this.sql);
+  wakeQuotaRestWaiters = (limitNames: readonly string[], now = new Date()) =>
+    quotaLedger.pgWakeQuotaRestWaiters(this.sql, limitNames, now);
 
   async getRunUsageTokenTotals(): Promise<TokenTotalRow[]> {
     const rows = asRows<{
@@ -8797,7 +8816,7 @@ export function isJobMode(env: Record<string, string | undefined> = process.env)
 export async function renderQueueMetrics(
   store: ReviewJobStore,
   now = new Date(),
-  opts?: { limit?: number | null }
+  opts?: { limit?: number | null; quotaLimits?: import("./subscription_quota.ts").QuotaPercentLimits }
 ): Promise<string> {
   const counts = await store.countByKindState();
   const ages = await store.oldestQueuedAgeSeconds(now);
@@ -8834,5 +8853,10 @@ export async function renderQueueMetrics(
   );
   lines.push("# TYPE jumi_review_ci_waiting_queued gauge");
   lines.push(`jumi_review_ci_waiting_queued ${waiting}`);
-  return `${lines.join("\n")}\n${await modelRunLimit.renderModelRunMetrics(store, now, opts)}`;
+  const quotaMetrics = await quotaLedger.renderQuotaRestMetrics(
+    store,
+    now,
+    opts?.quotaLimits ? { limits: opts.quotaLimits } : {}
+  );
+  return `${lines.join("\n")}\n${await modelRunLimit.renderModelRunMetrics(store, now, opts)}${quotaMetrics}`;
 }
