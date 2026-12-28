@@ -4,6 +4,7 @@ import {
   handleRecoveryReopen,
   isBoardCandidateClosed,
   isRecoveryReopenAction,
+  type RepairRecoveryInput,
   repairRecoveryBoardSnapshot,
 } from "../src/board_recovery_closure.ts";
 import { QueueUnavailableError } from "../src/sql_client.ts";
@@ -35,7 +36,8 @@ describe("recovery closure repair snapshot", () => {
       ],
       sitting: [{ owner: "kirmanak", repo: "demo", number: 9, kind: "implement" }],
     };
-    const result = await repairRecoveryBoardSnapshot({ sits, forge, snapshot });
+    const input: RepairRecoveryInput = { sits, forge, snapshot, localForge: "gitea" };
+    const result = await repairRecoveryBoardSnapshot(input);
     expect(result.checked).toBe(4);
     expect(result.suppressed).toBe(2);
     expect(prCalls.get(7)).toBe(1);
@@ -53,8 +55,12 @@ describe("recovery closure repair snapshot", () => {
       getPR: async () => ({ state: "closed", merged: false }),
       getIssue: async () => ({ state: "open" }),
     };
-    const snapshot = [{ owner: "kirmanak", repo: "demo", number: 21, kind: "review" }];
-    const result = await repairRecoveryBoardSnapshot({ sits, forge, snapshot });
+    const snapshot = {
+      needs_kick: [{ owner: "kirmanak", repo: "demo", number: 21, kind: "review" }],
+      sitting: [],
+    };
+    const input: RepairRecoveryInput = { sits, forge, snapshot, localForge: "gitea" };
+    const result = await repairRecoveryBoardSnapshot(input);
     expect(result.suppressed).toBe(1);
     expect(await isBoardCandidateClosed(sits, new Set(), "kirmanak", "demo", 21)).toBe(true);
     await handleRecoveryReopen(sits, "kirmanak", "demo", 21);
@@ -140,8 +146,12 @@ describe("recovery closure repair snapshot", () => {
       getPR: async () => ({ state: "closed", merged: false }),
       getIssue: async () => ({ state: "open" }),
     };
-    const snapshot = [{ owner: "o", repo: "r", number: 31, kind: "review" }];
-    const result = await repairRecoveryBoardSnapshot({ sits, forge, snapshot });
+    const snapshot = {
+      needs_kick: [{ owner: "o", repo: "r", number: 31, kind: "review" }],
+      sitting: [],
+    };
+    const input: RepairRecoveryInput = { sits, forge, snapshot, localForge: "gitea" };
+    const result = await repairRecoveryBoardSnapshot(input);
     expect(result.suppressed).toBe(1);
     expect(await isBoardCandidateClosed(sits, new Set(), "o", "r", 31)).toBe(true);
     await expect(handleRecoveryReopen(sits, "o", "r", 31)).rejects.toBeInstanceOf(QueueUnavailableError);
