@@ -396,6 +396,24 @@ describe("subscription quota readings and rest", () => {
     expect(row.leasedUntil).toBeNull();
     expect(parseLimitWaitMarker(row.error)?.limitName).toBe(MAX_QUOTA_PERCENT_WEEKLY_ENV);
   });
+
+  test("a failed wake logs instead of silently leaving waiters parked", async () => {
+    const store = new SubscriptionQuotaStore();
+    store.ingest(reading({ percent: 80 }), T0);
+    const logs: string[] = [];
+    const runtime = runtimeWith(store, { weekly: 80 }, () => T0 + 5_000, {
+      persist: () => undefined,
+      wakeWaiters: async () => {
+        throw new Error("wake query failed");
+      },
+      log: (line) => logs.push(line),
+    });
+    await ingestQuotaReadings(runtime, [reading({ percent: 70, observedAtMs: T0 + 5_000 })]);
+    expect(quotaAccountStatus(store, "claude", { weekly: 80 }, T0 + 5_000).resting).toBe(false);
+    expect(
+      logs.some((line) => line.includes("quota rest waiter wake failed") && line.includes("wake query failed"))
+    ).toBe(true);
+  });
 });
 
 describe("engine chain rest enforcement", () => {

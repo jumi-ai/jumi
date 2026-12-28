@@ -121,7 +121,7 @@ export async function pgWakeQuotaRestWaiters(
   if (limitNames.length === 0) return 0;
   try {
     const patterns = limitNames.map((name) => `limit-wait:${escapeLike(encodeURIComponent(name))}:%`);
-    const clauses = patterns.map((_, index) => `error LIKE ${index + 2} ESCAPE '!'`).join(" OR ");
+    const clauses = patterns.map((_, index) => `error LIKE $${index + 2} ESCAPE '!'`).join(" OR ");
     const result = await sql.unsafe(
       `UPDATE review_jobs
        SET leased_until = NULL, updated_at = NOW()

@@ -346,8 +346,10 @@ async function ingestQuotaReading(runtime: QuotaRuntime, raw: QuotaReading): Pro
   if (beforeResting && !after.resting && runtime.wakeWaiters) {
     try {
       await runtime.wakeWaiters({ limitNames: quotaLimitNames() });
-    } catch {
-      // Best-effort: a failed wake leaves the row to its due time.
+    } catch (err) {
+      // Best-effort: a failed wake leaves the row to its due time, but log it
+      // so a broken wake query is visible instead of silently waiting for days.
+      runtime.log?.(`quota rest waiter wake failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   return true;
