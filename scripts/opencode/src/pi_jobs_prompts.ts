@@ -43,15 +43,16 @@ export function piReviewPrompt(
  * first Pi worker prompt for implement jobs and follow-up runs admitted
  * with feedback work, even when no base review rules are supplied; the
  * feedback-specific rerun sentence joins only admitted feedback
- * follow-up. CI-only follow-up, conflict resolution, merge-only refresh
- * and parent verify-repair turns get none of it. The PR-body sentence
- * asks for a brief self-report of locally run checks and leaves the
- * parent-owned `Verify:` receipt to the parent.
+ * follow-up, including the sibling-case check for a finding fixed in
+ * code (jumi#1493). CI-only follow-up, conflict resolution, merge-only
+ * refresh and parent verify-repair turns get none of it. The PR-body
+ * sentence asks for a brief self-report of locally run checks and
+ * leaves the parent-owned `Verify:` receipt to the parent.
  */
 const PI_WORKER_TASK_CHECK =
   "Before finishing, match each locally checkable requirement in the full staged task and supplied feedback to evidence in the resulting tree. Trace the changed behavior through its real caller and check one relevant failure or competing case. Confirm that named tests exercise the requested path and that docs match any changed contract. Fix in-scope omissions.";
 const PI_WORKER_FEEDBACK_FOLLOWUP_CHECK =
-  "On feedback follow-up, make the smallest complete fix that preserves agreed behavior. After editing, recheck each supplied finding and rerun the affected acceptance and regression cases that can run locally.";
+  "On feedback follow-up, make the smallest complete fix that preserves agreed behavior. After editing, recheck each supplied finding and rerun the affected acceptance and regression cases that can run locally. When fixing a supplied finding in code — a finding you decline or only answer needs no extra check — check directly similar branches and callers in the behavior this pull request adds or changes, including the fix being made now. Fix a reachable case of the same mistake in this round as part of the smallest complete fix; required tests, docs and parity still apply. Do not search the whole repository or add speculative hardening or unrelated repairs; a defect this pull request does not affect stays out even in a touched file, and if scope or reachability cannot be established, leave that candidate alone.";
 const PI_WORKER_PR_BODY_CHECK_NOTE =
   "When writing PR prose via `jumi_set_pr_body`, briefly report the checks you ran, their results and any gaps. If nothing ran, say so. Leave the `Verify:` receipt to the parent.";
 
