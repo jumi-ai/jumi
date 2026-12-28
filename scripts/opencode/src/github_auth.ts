@@ -31,6 +31,11 @@ type CachedToken = {
   expiresAt: number;
 };
 
+export type GithubInstallationTokenInfo = {
+  token: string;
+  expiresAt: number;
+};
+
 function requireText(value: string | undefined, message: string): string {
   if (!value?.trim()) throw new Error(message);
   return value;
@@ -194,13 +199,27 @@ export class GithubAppAuth {
   }
 
   async getInstallationToken(target: GithubTokenTarget = {}, signal?: AbortSignal): Promise<string> {
-    const installationId = await this.resolveInstallationId(target, signal);
-    const cached = this.tokens.get(installationId);
-    if (cached && cached.expiresAt > this.now()) return cached.token;
-    return this.mintInstallationToken(installationId, signal);
+    return (await this.getInstallationTokenInfo(target, signal)).token;
   }
 
   async refreshInstallationToken(target: GithubTokenTarget = {}, signal?: AbortSignal): Promise<string> {
+    return (await this.refreshInstallationTokenInfo(target, signal)).token;
+  }
+
+  async getInstallationTokenInfo(
+    target: GithubTokenTarget = {},
+    signal?: AbortSignal
+  ): Promise<GithubInstallationTokenInfo> {
+    const installationId = await this.resolveInstallationId(target, signal);
+    const cached = this.tokens.get(installationId);
+    if (cached && cached.expiresAt > this.now()) return cached;
+    return this.mintInstallationToken(installationId, signal);
+  }
+
+  async refreshInstallationTokenInfo(
+    target: GithubTokenTarget = {},
+    signal?: AbortSignal
+  ): Promise<GithubInstallationTokenInfo> {
     const installationId = await this.resolveInstallationId(target, signal);
     return this.mintInstallationToken(installationId, signal);
   }
@@ -248,7 +267,7 @@ export class GithubAppAuth {
     return readRepositoryInstallationId(text);
   }
 
-  private async mintInstallationToken(installationId: string, signal?: AbortSignal): Promise<string> {
+  private async mintInstallationToken(installationId: string, signal?: AbortSignal): Promise<CachedToken> {
     const url = `${this.apiUrl}/app/installations/${encodeURIComponent(installationId)}/access_tokens`;
     const jwt = this.createJwt();
     const res = await this.fetchImpl(url, {
@@ -273,6 +292,6 @@ export class GithubAppAuth {
     }
     const minted = readInstallationToken(text);
     this.tokens.set(installationId, minted);
-    return minted.token;
+    return minted;
   }
 }

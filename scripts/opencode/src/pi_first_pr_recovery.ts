@@ -1530,6 +1530,8 @@ export interface PiFirstPrAfterCommitArgs extends PiFirstPrContext {
   publisher?: RunnerStamp | null;
   /** Parent-resolved closing keyword; absent resolves from settings before the push. */
   closingKeyword?: string;
+  /** Renew the release Git credential before the durable pre-push record. */
+  preparePush?: () => Promise<void>;
 }
 
 /**
@@ -1705,6 +1707,14 @@ export async function publishPiFirstPrAfterCommit(args: PiFirstPrAfterCommitArgs
   const prepared = buildRecord("prepared");
   if (!(await leaseOk(ctx))) {
     throw infraError(ctx, prepared, "lease lost or cancelled; refusing further publication writes");
+  }
+  if (!(pre.present && pre.sha === verifiedSha) && args.preparePush) {
+    try {
+      await args.preparePush();
+    } catch (err) {
+      if (isGithubRateLimitError(err) || isGithubRateLimitWaitError(err)) throw err;
+      throw infraError(ctx, prepared, `git credential refresh failed before push: ${causeOf(ctx, err)}`);
+    }
   }
   let created: boolean;
   try {

@@ -11,6 +11,7 @@
  */
 
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
+import { isPiGitCredentialFailure } from "./pi_git_credentials.ts";
 import { hopCreditDeferral, hopTerminalResult, isPiHopPropagatedError } from "./pi_hop_continue.ts";
 import {
   type PiHopAttemptOutcome,
@@ -287,7 +288,11 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
       let proceed = true;
       try {
         proceed = (await request.beforeRetry({ attemptIndex: index, previous: continuing })) !== false;
-      } catch {
+      } catch (err) {
+        if (isPiGitCredentialFailure(err)) {
+          await settleOutcome(route, undefined, "provider-failure", false, { swallow: true });
+          throw err;
+        }
         proceed = false;
       }
       if (!proceed) {
