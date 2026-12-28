@@ -63,7 +63,7 @@ describePg("PgPushConfirmStore against real postgres", () => {
     expect(exhausted[0]?.expectedSha).toBe("sha-a");
   });
 
-  test("defer retries without spending the mismatch budget and honours a stated delay", async () => {
+  test("defer retries without spending the mismatch budget and a stated delay floors the retry past the cap", async () => {
     const sub = store.pushConfirm;
     await sub.request("o", "r", 7, "sha-a", "branch", "sha-a", 1_000);
     let now = 1_000 + 180_000;
@@ -76,10 +76,22 @@ describePg("PgPushConfirmStore against real postgres", () => {
       now += 2_000_000;
     }
     expect(await sub.listExhausted(10)).toEqual([]);
+    // Six inconclusive failures in, the standard backoff is at its
+    // 30-minute cap, so a stated 20-minute delay floors the retry without
+    // shortening it: still not due at +20m, due at the cap.
     const claimed = (await sub.claimDue("tok-delay", 60_000, 10, now))[0]!;
     expect(await sub.defer("o", "r", 7, "tok-delay", claimed.generation, "limited", now, 20 * 60_000)).toBe("retry");
-    expect(await sub.claimDue("peek", 60_000, 10, now + 19 * 60_000)).toEqual([]);
-    expect((await sub.claimDue("tok-late", 60_000, 10, now + 20 * 60_000)).length).toBe(1);
+    expect(await sub.claimDue("peek", 60_000, 10, now + 20 * 60_000)).toEqual([]);
+    expect(await sub.claimDue("peek-cap", 60_000, 10, now + 29 * 60_000)).toEqual([]);
+    const cappedAt = now + 30 * 60_000;
+    const capped = (await sub.claimDue("tok-cap", 60_000, 10, cappedAt))[0]!;
+    // A stated delay beyond the cap (a rate-limit reset) is honoured past
+    // it instead of being clamped to the cap.
+    expect(await sub.defer("o", "r", 7, "tok-cap", capped.generation, "limited past cap", cappedAt, 40 * 60_000)).toBe(
+      "retry"
+    );
+    expect(await sub.claimDue("peek-past", 60_000, 10, cappedAt + 39 * 60_000)).toEqual([]);
+    expect((await sub.claimDue("tok-late", 60_000, 10, cappedAt + 40 * 60_000)).length).toBe(1);
   });
 
   test("legacy two-field retry markers stay compatible and spend no mismatch budget", async () => {
