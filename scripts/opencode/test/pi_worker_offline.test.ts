@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
@@ -196,6 +196,15 @@ async function initRepoWithFixture(): Promise<{ dir: string; cleanup: () => Prom
   gitSync(["add", "-A"], dir);
   gitSync(["commit", "-m", "init"], dir);
   return { dir, cleanup: () => rm(dir, { recursive: true, force: true }) };
+}
+
+async function makeGuardedEditTool(dir: string) {
+  const scratchDir = join(dir, ".jumi-tmp", "scratch");
+  const shellHome = join(dir, ".jumi-tmp", "home");
+  await mkdir(scratchDir, { recursive: true });
+  await mkdir(shellHome, { recursive: true });
+  const scope = buildPiWorkerScope({ workdir: dir, scratchDir, agentDir: join(dir, "agent"), shellHome });
+  return createGuardedPiWorkerEditTool({ scope, onCall: () => undefined });
 }
 
 describe("pi offline worker", () => {
@@ -824,6 +833,93 @@ describe("pi offline worker", () => {
       expect(result.dirty).toBe(false);
     } finally {
       await cleanup();
+    }
+  });
+
+  test("guarded edit inserts replacement text literally, including dollar patterns", async () => {
+    const dir = await tempWorkdir();
+    try {
+      const edit = await makeGuardedEditTool(dir);
+      for (const replacement of ["$$", "$&", "$`", "$'", "$1"]) {
+        await writeFile(join(dir, "f.txt"), "left OLD right", "utf8");
+        const result = await edit.execute(
+          "1",
+          { path: "f.txt", edits: [{ oldText: "OLD", newText: replacement }] },
+          undefined,
+          undefined,
+          undefined
+        );
+        expect(result.isError).toBeUndefined();
+        expect(result.content.map((part) => part.text).join("\n")).toBe("edited f.txt");
+        expect(await readFile(join(dir, "f.txt"), "utf8")).toBe("left " + replacement + " right");
+      }
+      await writeFile(join(dir, "f.txt"), "left OLD right", "utf8");
+      const empty = await edit.execute(
+        "1",
+        { path: "f.txt", edits: [{ oldText: "OLD", newText: "" }] },
+        undefined,
+        undefined,
+        undefined
+      );
+      expect(empty.isError).toBeUndefined();
+      expect(empty.content.map((part) => part.text).join("\n")).toBe("edited f.txt");
+      expect(await readFile(join(dir, "f.txt"), "utf8")).toBe("left  right");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("guarded edit applies entries in order against the text produced so far", async () => {
+    const dir = await tempWorkdir();
+    try {
+      const edit = await makeGuardedEditTool(dir);
+      await writeFile(join(dir, "f.txt"), "left OLD right", "utf8");
+      const result = await edit.execute(
+        "1",
+        {
+          path: "f.txt",
+          edits: [
+            { oldText: "OLD", newText: "$$VAR" },
+            { oldText: "$$VAR", newText: "$&" },
+          ],
+        },
+        undefined,
+        undefined,
+        undefined
+      );
+      expect(result.isError).toBeUndefined();
+      expect(result.content.map((part) => part.text).join("\n")).toBe("edited f.txt");
+      expect(await readFile(join(dir, "f.txt"), "utf8")).toBe("left $& right");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("guarded edit rejected later entry leaves the file as it was before the call", async () => {
+    const dir = await tempWorkdir();
+    try {
+      const edit = await makeGuardedEditTool(dir);
+      await writeFile(join(dir, "f.txt"), "left OLD right", "utf8");
+      const result = await edit.execute(
+        "1",
+        {
+          path: "f.txt",
+          edits: [
+            { oldText: "OLD", newText: "$$VAR" },
+            { oldText: "MISSING", newText: "$&" },
+          ],
+        },
+        undefined,
+        undefined,
+        undefined
+      );
+      expect(result.isError).toBe(true);
+      expect(result.content.map((part) => part.text).join("\n")).toBe(
+        "edit failed: oldText must match exactly once (matched 0)"
+      );
+      expect(await readFile(join(dir, "f.txt"), "utf8")).toBe("left OLD right");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });
