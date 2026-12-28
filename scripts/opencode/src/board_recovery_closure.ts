@@ -34,7 +34,7 @@ interface RecoveryForgeIssue {
   is_pull?: unknown;
 }
 
-interface RecoveryForge {
+export interface RecoveryForge {
   getPR?: (owner: string, repo: string, number: number) => Promise<RecoveryForgePR | null | undefined>;
   getIssue?: (owner: string, repo: string, number: number) => Promise<RecoveryForgeIssue | null | undefined>;
 }
@@ -508,16 +508,21 @@ interface RecoveryBoardItem {
   forge?: unknown;
 }
 
-interface RepairRecoverySnapshotInput {
-  needs_kick?: unknown;
-  needsKick?: unknown;
-  sitting?: unknown;
-  sitting_on_purpose?: unknown;
-  sittingOnPurpose?: unknown;
-  items?: unknown;
+/** The two displayed recovery groups built by the server for one local factory. */
+export interface RepairRecoverySnapshot {
+  needs_kick: readonly RecoveryBoardItem[];
+  sitting: readonly RecoveryBoardItem[];
 }
 
-function toBoardItems(value: unknown): RecoveryBoardItem[] {
+/** One typed input for operator repair: serving forge, its client, sit store, and displayed groups. */
+export interface RepairRecoveryInput {
+  localForge: string;
+  forge: RecoveryForge;
+  sits: unknown;
+  snapshot: RepairRecoverySnapshot;
+}
+
+function boardItemsOf(value: unknown): RecoveryBoardItem[] {
   if (!Array.isArray(value)) return [];
   const out: RecoveryBoardItem[] = [];
   for (const entry of value) {
@@ -526,86 +531,9 @@ function toBoardItems(value: unknown): RecoveryBoardItem[] {
   return out;
 }
 
-function snapshotItems(snapshot: unknown): RecoveryBoardItem[] {
-  if (Array.isArray(snapshot)) return toBoardItems(snapshot);
+function snapshotItems(snapshot: RepairRecoverySnapshot | undefined): RecoveryBoardItem[] {
   if (!snapshot || typeof snapshot !== "object") return [];
-  const rec = snapshot as RepairRecoverySnapshotInput & Record<string, unknown>;
-  if (Array.isArray(rec.items)) return toBoardItems(rec.items);
-  const out: RecoveryBoardItem[] = [];
-  for (const key of ["needs_kick", "needsKick", "sitting", "sitting_on_purpose", "sittingOnPurpose"] as const) {
-    out.push(...toBoardItems(rec[key]));
-  }
-  // A bare BoardGroups-shaped snapshot without the two known keys but with
-  // in_progress only carries no recovery cards: stop without extra reads.
-  return out;
-}
-
-function sitsOf(store: unknown): unknown {
-  if (!store || typeof store !== "object") return undefined;
-  const rec = store as Record<string, unknown>;
-  if (rec.sits && typeof rec.sits === "object") return rec.sits;
-  // A RouterSitStore passed directly also carries the marker methods.
-  if (typeof rec.isPullClosed === "function" || typeof rec.markPullClosed === "function") return store;
-  return undefined;
-}
-
-function forgeOf(...candidates: unknown[]): RecoveryForge | undefined {
-  for (const candidate of candidates) {
-    if (!candidate || typeof candidate !== "object") continue;
-    const rec = candidate as Record<string, unknown>;
-    if (typeof rec.getPR === "function" || typeof rec.getIssue === "function") {
-      return candidate as RecoveryForge;
-    }
-    for (const key of ["forge", "api", "tracker", "forgeApi"]) {
-      const nested = rec[key];
-      if (nested && typeof nested === "object") {
-        const nrec = nested as Record<string, unknown>;
-        if (typeof nrec.getPR === "function" || typeof nrec.getIssue === "function") {
-          return nested as RecoveryForge;
-        }
-      }
-    }
-  }
-  return undefined;
-}
-
-function snapshotOf(...candidates: unknown[]): unknown {
-  for (const candidate of candidates) {
-    if (Array.isArray(candidate)) return candidate;
-    if (!candidate || typeof candidate !== "object") continue;
-    const rec = candidate as Record<string, unknown>;
-    if (
-      Array.isArray(rec.needs_kick) ||
-      Array.isArray(rec.needsKick) ||
-      Array.isArray(rec.sitting) ||
-      Array.isArray(rec.sitting_on_purpose) ||
-      Array.isArray(rec.items)
-    ) {
-      return candidate;
-    }
-  }
-  return undefined;
-}
-
-function storeOf(...candidates: unknown[]): unknown {
-  for (const candidate of candidates) {
-    if (!candidate || typeof candidate !== "object") continue;
-    const rec = candidate as Record<string, unknown>;
-    if (rec.sits && typeof rec.sits === "object") return candidate;
-    if (typeof rec.isPullClosed === "function" || typeof rec.markPullClosed === "function") return candidate;
-    if (typeof rec.listTerminalReviews === "function") return candidate;
-  }
-  return undefined;
-}
-
-function localForgeOf(input: unknown): string | undefined {
-  if (!input || typeof input !== "object") return undefined;
-  const rec = input as Record<string, unknown>;
-  for (const key of ["localForge", "forge", "servingForge"]) {
-    const value = rec[key];
-    if (typeof value === "string" && value.trim() !== "") return value.trim().toLowerCase();
-  }
-  return undefined;
+  return [...boardItemsOf(snapshot.needs_kick), ...boardItemsOf(snapshot.sitting)];
 }
 
 type RepairCandidateKind = "pr" | "issue" | "skip";
@@ -669,21 +597,16 @@ interface RepairRecoveryResult {
  * the snapshot queues no work and preserves history. A reopen between the
  * repair read and its write discards the stale observation.
  */
-export async function repairRecoveryBoardSnapshot(...args: unknown[]): Promise<RepairRecoveryResult> {
-  const opts = (
-    args.length === 1 && args[0] && typeof args[0] === "object" && !Array.isArray(args[0])
-      ? (args[0] as Record<string, unknown>)
-      : {}
-  ) as Record<string, unknown>;
-  const store = storeOf(opts.store, opts.reviewStore, opts.queue, opts.ledger, ...args) ?? opts;
-  const sits = sitsOf(store) ?? storeOf(...args) ?? opts.sits ?? store;
-  const forge = forgeOf(opts.forge, opts.api, opts.tracker, ...args);
-  const snapshot = snapshotOf(opts.snapshot, opts.groups, opts.board, opts.displayed, ...args) ?? opts;
+export async function repairRecoveryBoardSnapshot(input: RepairRecoveryInput): Promise<RepairRecoveryResult> {
+  const rec = (input && typeof input === "object" ? input : {}) as Partial<RepairRecoveryInput>;
+  const sits = rec.sits;
+  const forge = rec.forge;
   const localForge =
-    localForgeOf(opts) ?? (typeof opts.forgeName === "string" ? String(opts.forgeName).toLowerCase() : undefined);
-  const items = snapshotItems(snapshot);
-  const observedAt = Number.isFinite(opts.observedAt) ? Number(opts.observedAt) : Date.now();
-  const repairStart = Number.isFinite(opts.repairStart) ? Number(opts.repairStart) : observedAt;
+    typeof rec.localForge === "string" && rec.localForge.trim() !== ""
+      ? rec.localForge.trim().toLowerCase()
+      : undefined;
+  const items = snapshotItems(rec.snapshot);
+  const repairStart = Date.now();
   if (items.length === 0 || !forge) return { suppressed: 0, checked: 0, skipped: items.length };
   const seen = new Map<string, { owner: string; repo: string; number: number; kind: RepairCandidateKind }>();
   for (const item of items) {
