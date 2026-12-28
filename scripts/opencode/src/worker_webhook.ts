@@ -35,6 +35,7 @@ import {
 import { buildLockReleaseSweep, enqueueJobListWithReplay, enrichLockReleaseJobs } from "./lock_release_ingress.ts";
 import { isReleaseCandidateSkipReason, tryReleaseMaintainerHold } from "./maintainer_hold_release.ts";
 import { normalizeBlankTrustedSenders, withIssueAuthorPermission } from "./permissions.ts";
+import { settlePushObligationForAdmittedJob } from "./push_confirm.ts";
 import { parsePushPayload, shouldEnqueuePushConflicts } from "./push_webhook.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { resolveRepoPolicy } from "./repo_policy.ts";
@@ -910,11 +911,13 @@ export async function handleWorkerWebhookEvent(
         );
         if ("waiting" in gated) {
           logger(`waiting ${gated.key} delivery=${delivery}`);
+          await settlePushObligationForAdmittedJob(deps.review as never, partial, logger, gated.queued);
           continue;
         }
         const result = gated;
         reviewResults.push(result);
         logger(`${result.queued ? "queued" : "deduped"} ${result.key} delivery=${delivery}`);
+        await settlePushObligationForAdmittedJob(deps.review as never, partial, logger, result.queued);
         if (result.queued && deps.sits) {
           const cleared = await clearSitForEnqueue(deps.sits, partial.owner, partial.repo, partial.prNumber, logger);
           if (cleared) return cleared;
@@ -977,11 +980,13 @@ export async function handleWorkerWebhookEvent(
             );
             if ("waiting" in gated) {
               logger(`waiting ${gated.key} delivery=${delivery}`);
+              await settlePushObligationForAdmittedJob(deps.review as never, partial, logger, gated.queued);
               continue;
             }
             const result: EnqueueResult = gated;
             reviewResults.push(result);
             logger(`${result.queued ? "queued" : "deduped"} ${result.key} delivery=${delivery}`);
+            await settlePushObligationForAdmittedJob(deps.review as never, partial, logger, result.queued);
             if (result.queued && deps.sits) {
               const cleared = await clearSitForEnqueue(
                 deps.sits,

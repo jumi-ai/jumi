@@ -37,7 +37,9 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { z } from "zod";
 import { type BoardItem, type BuildBoardGroupsOpts, buildBoardGroups } from "./board.ts";
 import { listGithubRateLimitWaits } from "./board_runner_state.ts";
+import { buildBoardQuotaAccounts } from "./quota_runner_state.ts";
 import type { ReviewJobStore } from "./review_jobs.ts";
+import { type QuotaPercentLimits, resolveQuotaLimits } from "./subscription_quota.ts";
 import { errorMessage } from "./util/error.ts";
 import { redactGitSecrets } from "./workspace.ts";
 
@@ -84,6 +86,8 @@ export interface BoardMcpDeps {
    * in the `runners` result so "why is nothing happening" has an answer.
    */
   githubAppWarnings?: readonly string[];
+  /** Configured subscription quota rest percentages for the runners tool. */
+  quotaLimits?: QuotaPercentLimits;
   /**
    * True when this request authenticated with the kick bearer. Only then are
    * the `kick` and `repair_recovery` tools listed; a call without it is a
@@ -354,13 +358,23 @@ function createBoardMcpServer(deps: BoardMcpDeps): McpServer {
         const quotaResets = (await store.getRunnerQuotaResets())
           .map((row) => ({ runner: redact(row.runner, secrets), resetAtSeconds: row.resetAtSeconds }))
           .sort((a, b) => a.runner.localeCompare(b.runner));
+        const quotaReadings =
+          typeof store.listRunnerQuotaReadings === "function" ? await store.listRunnerQuotaReadings() : [];
+        const quotaAccounts = buildBoardQuotaAccounts(
+          Array.isArray(quotaReadings) ? quotaReadings : [],
+          deps.quotaLimits ?? resolveQuotaLimits({}, process.env),
+          Date.now()
+        );
         const githubRateLimitWaits = await listGithubRateLimitWaits(store);
         const githubAppWarnings = [...(deps.githubAppWarnings ?? [])].map((line) => redact(line, secrets));
         logger(
           `[board-mcp] tool=runners -/-#- rows=${cooldowns.length + quotaResets.length + githubRateLimitWaits.length} ms=${Date.now() - started}`
         );
         return mcpResult(
-          redact(JSON.stringify({ cooldowns, quotaResets, githubRateLimitWaits, githubAppWarnings }), secrets)
+          redact(
+            JSON.stringify({ cooldowns, quotaResets, quotaAccounts, githubRateLimitWaits, githubAppWarnings }),
+            secrets
+          )
         );
       } catch (err) {
         logger(`[board-mcp] tool=runners -/-#- rows=0 ms=${Date.now() - started}`);

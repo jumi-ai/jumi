@@ -47,6 +47,26 @@ export function runnerStampsFromChain(chain: readonly NamedRunner[], uptoIndex?:
   return out;
 }
 
+export function narrowedContributors(
+  runners: readonly NamedRunner[],
+  uptoIndex: number,
+  excluded: ReadonlySet<NamedRunner>
+): RunnerStamp[] {
+  const out: RunnerStamp[] = [];
+  const seen = new Set<string>();
+  const end = Math.min(uptoIndex, runners.length - 1);
+  for (let i = 0; i <= end; i++) {
+    const entry = runners[i];
+    if (!entry || excluded.has(entry)) continue;
+    const stamp = runnerStamp(entry);
+    const key = `${stamp.type}|${stamp.model}|${stamp.effort ?? stamp.variant ?? ""}|${stamp.auth ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(stamp);
+  }
+  return out;
+}
+
 export function chainIndexForRunner(chain: readonly NamedRunner[], runner: RunnerStamp): number | undefined {
   const normalized = normalizeRunnerStamp(runner);
   if (!normalized) return undefined;

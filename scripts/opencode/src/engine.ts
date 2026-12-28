@@ -1,6 +1,7 @@
 import type { ClaudeRefusal } from "./claude_refusal.ts";
 import type { ReviewVerdictContract } from "./review_verdict_contract.ts";
 import { type RunnerStamp, type RunnerType, runnerStamp } from "./runners.ts";
+import type { QuotaRuntime } from "./subscription_quota.ts";
 import { redactGitSecrets } from "./workspace.ts";
 
 export type TraceKind = "review" | "implement" | "follow-up" | "conflict";
@@ -86,6 +87,8 @@ export interface EngineRunOptions {
    * without loading the head's project config.
    */
   baseInstructionsDir?: string;
+  /** Subscription quota runtime for this spawn (set by the engine chain when configured). */
+  quotaRuntime?: QuotaRuntime;
 }
 
 type EngineStatus = "ok" | "timeout" | "exit" | "stuck";

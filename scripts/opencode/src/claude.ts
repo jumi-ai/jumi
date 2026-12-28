@@ -43,6 +43,7 @@ import { resolveOpenCodePrompt } from "./git.ts";
 import { stageImageSkillsForClaude } from "./image_skills.ts";
 import { looksLikeInfraStderr } from "./infra.ts";
 import { CREDIT_QUOTA_MESSAGE, isCreditBalanceText, QUOTA_MESSAGE, type QuotaClass } from "./quota.ts";
+import { assertQuotaAllowsSpawn, logClaudeQuotaSampleOnce } from "./quota_rest.ts";
 import { stageBaseSkillsForClaude } from "./review_base.ts";
 import { claudeMcpArgs, REVIEW_MCP_SERVER_NAME, REVIEW_MCP_TOOL_NAMES } from "./review_mcp.ts";
 import {
@@ -56,6 +57,7 @@ import {
   writeClaudeReviewShellPlugin,
 } from "./review_sandbox.ts";
 import { claudeSearxngMcpConfig, SEARXNG_CLAUDE_TOOL, searxngForgeHost, searxngUrlFromEnv } from "./searxng.ts";
+import { ingestQuotaReadings, resolveQuotaRuntime } from "./subscription_quota.ts";
 import { recordClaudeUsage } from "./token_metrics.ts";
 import { engineExitMessage } from "./util/engine.ts";
 import { errorMessage } from "./util/error.ts";
@@ -240,17 +242,23 @@ export function limitText(text: string, label: string, maxBytes?: number): { tex
   return { text: `${head}${truncateNote(label, maxBytes, "head")}`, totalBytes: bytes.byteLength };
 }
 
-async function readClaudeStdout(stream: ReadableStream<Uint8Array>, parser: ClaudeStreamParser): Promise<void> {
+async function readClaudeStdout(
+  stream: ReadableStream<Uint8Array>,
+  parser: ClaudeStreamParser,
+  onQuotaReadings?: () => Promise<void>
+): Promise<void> {
   const reader = stream.getReader();
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
       parser.push(value);
+      if (onQuotaReadings) await onQuotaReadings();
     }
   } finally {
     reader.releaseLock();
     parser.end();
+    if (onQuotaReadings) await onQuotaReadings();
   }
 }
 
@@ -539,6 +547,8 @@ export function inspectClaudeUsageLimit(text: string | null | undefined): QuotaC
 
 export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
   const log = opts.logger ?? ((message: string) => console.log(message));
+  const quotaRuntime = resolveQuotaRuntime(opts.quotaRuntime);
+  if (!isClaudeApiKeyRunner(opts)) await assertQuotaAllowsSpawn(quotaRuntime, { ...opts, type: "claude" });
   await ensureEngineScratchIgnored(opts.workdir);
   const prompt = await resolveOpenCodePrompt(opts);
   const isReview = opts.trace?.kind === "review";
@@ -692,13 +702,17 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
           }, opts.timeoutMs)
         : undefined;
 
-    const parser = new ClaudeStreamParser();
+    const parser = new ClaudeStreamParser({ now: () => quotaRuntime.now() });
+    const onQuotaReadings = async () => {
+      if (isClaudeApiKeyRunner(opts)) return;
+      await ingestQuotaReadings(quotaRuntime, parser.takeQuotaReadings());
+    };
     let stderrResult: { text: string; totalBytes: number } = { text: "", totalBytes: 0 };
     let exitCode: number | null = null;
     let runError: unknown;
     try {
       [, stderrResult, exitCode] = await Promise.all([
-        readClaudeStdout(proc.stdout, parser),
+        readClaudeStdout(proc.stdout, parser, onQuotaReadings),
         readStreamLimited(proc.stderr, "claude stderr", CLAUDE_STDERR_MAX_BYTES, "tail"),
         proc.exited,
       ]);
@@ -709,6 +723,9 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
       if (timeout) clearTimeout(timeout);
     }
 
+    if (!isClaudeApiKeyRunner(opts)) {
+      logClaudeQuotaSampleOnce(log, { runner: claudeRunnerDisplayName(opts), ...parser.quotaSampleState() });
+    }
     // Parent-held usage at child end, whatever the outcome (ok, non-zero,
     // timeout, 143, cancel). Fail-open: no usage records nothing.
     const parsedUsage = parser.usage();

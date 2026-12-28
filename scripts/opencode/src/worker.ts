@@ -56,6 +56,7 @@ import { conflictJobIfUnmergeable, pushedPrNumber } from "./pickup.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import { ReviewQueue } from "./queue.ts";
 import { isQuotaWaitError, type QuotaCooldown } from "./quota.ts";
+import { prepareQuotaRuntime } from "./quota_ledger.ts";
 import { deriveRepoPolicy } from "./repo_policy.ts";
 import {
   effectiveLeaseMs,
@@ -88,6 +89,7 @@ import { releaseLeaseOnShutdown } from "./shutdown.ts";
 import { type SkipLatchStore, skipLatchesFor } from "./skip_latches.ts";
 import { MERGE_DEFAULT_STUCK_TEXT } from "./skip_why_texts.ts";
 import { describeTriedRunnersSuffix } from "./sticky_failure.ts";
+import { runWithQuotaRuntime } from "./subscription_quota.ts";
 import type { HoldStatusPort } from "./suggestion_hold.ts";
 import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
@@ -145,6 +147,8 @@ export interface RunWorkerJobExtras {
   cooldownNowMs?: () => number;
   /** Current credential fingerprints by runner name; clears auth cooldowns on rotation. */
   authFingerprints?: Record<string, string | undefined>;
+  /** Shared subscription quota readings and limits for rest enforcement. */
+  quotaRuntime?: import("./subscription_quota.ts").QuotaRuntime;
   now?: () => number;
   /** One-shot jobs inject a full-clone runtime (no shared cache). Long-running keeps the standing pod. */
   runtime?: StandingPodRuntime;
@@ -671,7 +675,18 @@ export function processWorkerTick(
 ): Promise<"idle" | "processed"> {
   return runWithModelRunRecorder(
     { limit: resolveModelRunLimit(config), now: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now() },
-    () => processWorkerTickLeased(store, config, api, leasedBy, extras, logger, aborts, pids)
+    async () => {
+      const quotaRuntime = await prepareQuotaRuntime({
+        store,
+        config,
+        ...(extras.quotaRuntime ? { prior: extras.quotaRuntime } : {}),
+        now: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+        log: logger,
+      });
+      return runWithQuotaRuntime(quotaRuntime, () =>
+        processWorkerTickLeased(store, config, api, leasedBy, { ...extras, quotaRuntime }, logger, aborts, pids)
+      );
+    }
   );
 }
 
@@ -1166,6 +1181,7 @@ async function processWorkerTickLeased(
         extras.runnerCooldownConfig ??
         (effectiveConfig as { runnerCooldown?: RunWorkerJobExtras["runnerCooldownConfig"] }).runnerCooldown,
       ...((extras.cooldownNowMs ?? extras.now) ? { cooldownNowMs: extras.cooldownNowMs ?? extras.now } : {}),
+      ...(extras.quotaRuntime ? { quotaRuntime: extras.quotaRuntime } : {}),
       authFingerprints:
         extras.authFingerprints ??
         runnerAuthFingerprints(orderedRunners(effectiveConfig), { home: effectiveConfig.home }),

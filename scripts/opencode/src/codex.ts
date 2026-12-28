@@ -33,6 +33,7 @@ import { resolveOpenCodePrompt } from "./git.ts";
 import { stageWorkdirImageSkills } from "./image_skills.ts";
 import { looksLikeInfraStderr } from "./infra.ts";
 import { parseQuotaResetAtMs, QUOTA_MESSAGE, type QuotaClass } from "./quota.ts";
+import { assertQuotaAllowsSpawn, recordCodexQuotaForSpawn } from "./quota_rest.ts";
 import { stageBaseSkillsIntoWorkdir, writeCodexReviewHome } from "./review_base.ts";
 import {
   assertReviewRunnerSandboxable,
@@ -49,6 +50,7 @@ import {
 } from "./review_verdict_contract.ts";
 import { CODEX_DEFAULT_EFFORT } from "./runners.ts";
 import { codexSearxngArgs, searxngForgeHost, searxngUrlFromEnv } from "./searxng.ts";
+import { resolveQuotaRuntime } from "./subscription_quota.ts";
 import { recordCodexUsage } from "./token_metrics.ts";
 import { engineExitMessage } from "./util/engine.ts";
 import { errorMessage } from "./util/error.ts";
@@ -354,6 +356,7 @@ function cancelled(): Error {
 
 export async function runCodex(opts: EngineRunOptions): Promise<EngineResult> {
   const log = opts.logger ?? ((message: string) => console.log(message));
+  const quotaRuntime = resolveQuotaRuntime(opts.quotaRuntime);
   await ensureEngineScratchIgnored(opts.workdir);
   const prompt = await resolveOpenCodePrompt(opts);
   const isReview = opts.trace?.kind === "review";
@@ -500,6 +503,9 @@ export async function runCodex(opts: EngineRunOptions): Promise<EngineResult> {
       requestedThreadId
     );
     const args = codexArgv(opts, threadId);
+    if (opts.auth !== "api-key") {
+      await assertQuotaAllowsSpawn(quotaRuntime, { ...opts, type: "codex" });
+    }
     if (opts.sanitizeEnv) {
       const request = childProxyRequestFrom(opts.extraEnv, opts.trace);
       if (request) {
@@ -575,6 +581,15 @@ export async function runCodex(opts: EngineRunOptions): Promise<EngineResult> {
 
     const model = parser.modelSeen() || opts.model;
     recordCodexUsage(parser.usage(model));
+    const codexQuotaHome = reviewHome ?? workerHome ?? join(opts.home ?? process.env.HOME ?? opts.workdir, ".codex");
+    await recordCodexQuotaForSpawn({
+      runtime: quotaRuntime,
+      opts,
+      home: codexQuotaHome,
+      threadId: parser.threadIdValue() ?? threadId,
+      startedAtMs,
+      log,
+    });
     await exportCodexTrace(parser.traceEvents(), opts.trace, model);
     const newThread = parser.threadIdValue();
     if (newThread) await writeFile(codexThreadPath(opts.workdir), `${newThread}\n`).catch(() => {});

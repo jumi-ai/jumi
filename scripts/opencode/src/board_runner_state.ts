@@ -21,9 +21,11 @@ import {
 import { describeLimitWait, isLimitWaitMarker } from "./model_run_limit.ts";
 import { describePiCreditDeferWait, isPiCreditWaitMarker } from "./pi_pool_hold.ts";
 import { isQuotaWaitMarker } from "./quota.ts";
+import { type BoardQuotaAccount, buildBoardQuotaAccounts, sanitizeBoardQuotaAccounts } from "./quota_runner_state.ts";
 import { isConflictLookupRetryMarker, isConflictWaitMarker } from "./review_conflict.ts";
 import type { ReviewJobStore } from "./review_jobs.ts";
 import { isStrictRefreshWaitMarker } from "./strict_refresh.ts";
+import { type QuotaPercentLimits, resolveQuotaLimits } from "./subscription_quota.ts";
 import { isXaiModel } from "./xai_auth.ts";
 
 /** Same bounded in-flight snapshot size the board MCP `runners` tool uses. */
@@ -79,6 +81,7 @@ export interface BoardRunnerState {
   reason?: string;
   cooldowns?: BoardRunnerCooldown[];
   quotaResets?: BoardRunnerQuotaReset[];
+  quotaAccounts?: BoardQuotaAccount[];
   githubRateLimitWaits?: BoardGithubRateLimitSummary;
   githubAppWarnings?: string[];
   githubAppSubscriptions?: BoardGithubAppSubscriptionState;
@@ -284,9 +287,12 @@ function summarizeGithubRateLimits(snapshot: GithubRateLimitSnapshot): BoardGith
 }
 
 export interface CollectBoardRunnerStateInput {
-  store: Partial<Pick<ReviewJobStore, "listInflight" | "listRunnerCooldowns" | "getRunnerQuotaResets">>;
+  store: Partial<
+    Pick<ReviewJobStore, "listInflight" | "listRunnerCooldowns" | "getRunnerQuotaResets" | "listRunnerQuotaReadings">
+  >;
   githubAppWarnings?: readonly string[];
   nowMs?: number;
+  quotaLimits?: QuotaPercentLimits;
 }
 
 /**
@@ -320,6 +326,13 @@ export async function collectBoardRunnerState(input: CollectBoardRunnerStateInpu
       }
     }
     quotaResets.sort((a, b) => a.runner.localeCompare(b.runner));
+    const quotaReadings =
+      typeof store.listRunnerQuotaReadings === "function" ? await store.listRunnerQuotaReadings() : [];
+    const quotaAccounts = buildBoardQuotaAccounts(
+      Array.isArray(quotaReadings) ? quotaReadings : [],
+      input.quotaLimits ?? resolveQuotaLimits({}, process.env),
+      nowMs
+    );
 
     const snapshot = await loadGithubRateLimitSnapshot(store);
     const warnings = sanitizeGithubAppWarnings(input.githubAppWarnings);
@@ -329,6 +342,7 @@ export async function collectBoardRunnerState(input: CollectBoardRunnerStateInpu
       status: "known",
       cooldowns,
       quotaResets,
+      quotaAccounts,
       githubRateLimitWaits: summarizeGithubRateLimits(snapshot),
       githubAppWarnings: warnings,
       githubAppSubscriptions: subscriptionStatus(warnings, input.githubAppWarnings !== undefined),
@@ -393,6 +407,7 @@ export function sanitizeBoardRunnerState(value: unknown, nowMs = Date.now()): Bo
     if (reset) quotaResets.push(reset);
   }
   quotaResets.sort((a, b) => a.runner.localeCompare(b.runner));
+  const quotaAccounts = sanitizeBoardQuotaAccounts(value.quotaAccounts, nowMs);
 
   const resetAtMs =
     typeof summary.resetAtMs === "number" && summary.resetAtMs > 0 ? Math.trunc(summary.resetAtMs) : null;
@@ -429,6 +444,7 @@ export function sanitizeBoardRunnerState(value: unknown, nowMs = Date.now()): Bo
     status: "known",
     cooldowns,
     quotaResets,
+    quotaAccounts,
     githubRateLimitWaits,
     githubAppWarnings: warnings,
     githubAppSubscriptions: { status, warnings },

@@ -7,12 +7,7 @@
  * the ladder 1m, 2m, 5m, then a 15m cap; a recognized GitHub limit with a
  * longer stated delay wins over the ladder.
  */
-import {
-  githubRateLimitResetAtMs,
-  githubRateLimitRetryAfterMs,
-  isGithubRateLimitError,
-  isGithubRateLimitWaitError,
-} from "./github_rate_limit.ts";
+import { githubRateLimitDelayMs } from "./github_rate_limit.ts";
 
 /** Deferral ladder: first through fourth+ deferral. */
 export const PI_FOLLOWUP_ABORT_DEFER_DELAYS_MS = [60_000, 120_000, 300_000, 900_000] as const;
@@ -26,9 +21,6 @@ export const PI_FOLLOWUP_ABORT_CHECK_INTERVAL_MS = PI_FOLLOWUP_ABORT_MIN_CHECK_I
 export const PI_FOLLOWUP_ABORT_WRITE_RETRY_MS = 60_000;
 /** Claim lease: a crashed check is retried after this interval. */
 export const PI_FOLLOWUP_ABORT_CLAIM_LEASE_MS = 60_000;
-/** Secondary GitHub limits without headers ask for at least one minute. */
-const GITHUB_RATE_LIMIT_FALLBACK_MS = 60_000;
-
 /** Delay for the next deferral given how many deferrals are already persisted. */
 export function piFollowupAbortDeferDelayMs(deferralsAlready: number): number {
   const index = Math.max(0, Math.min(Math.trunc(deferralsAlready), PI_FOLLOWUP_ABORT_DEFER_DELAYS_MS.length - 1));
@@ -49,20 +41,5 @@ export function nextPiFollowupAbortWriteRetryMs(nowMs: number, attempts = 1): nu
 
 /** Recognized GitHub rate-limit retry delay in ms, honoring Retry-After/reset. */
 export function piFollowupAbortRateLimitDelayMs(err: unknown, nowMs: number): number | undefined {
-  if (isGithubRateLimitWaitError(err)) {
-    const backoff = Number.isFinite(err.backoffMs) && err.backoffMs > 0 ? err.backoffMs : GITHUB_RATE_LIMIT_FALLBACK_MS;
-    const resetDelay =
-      typeof err.resetAtMs === "number" && Number.isFinite(err.resetAtMs) && err.resetAtMs > nowMs
-        ? err.resetAtMs - nowMs
-        : 0;
-    const delay = Math.max(backoff, resetDelay);
-    return delay > 0 ? delay : GITHUB_RATE_LIMIT_FALLBACK_MS;
-  }
-  if (!isGithubRateLimitError(err)) return undefined;
-  let delay = 0;
-  const retry = githubRateLimitRetryAfterMs(err, nowMs);
-  if (typeof retry === "number" && Number.isFinite(retry) && retry > 0) delay = Math.max(delay, retry);
-  const reset = githubRateLimitResetAtMs(err);
-  if (typeof reset === "number" && Number.isFinite(reset) && reset > nowMs) delay = Math.max(delay, reset - nowMs);
-  return delay > 0 ? delay : GITHUB_RATE_LIMIT_FALLBACK_MS;
+  return githubRateLimitDelayMs(err, nowMs);
 }

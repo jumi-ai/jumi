@@ -393,7 +393,7 @@ export function createGuardedPiWorkerEditTool(opts: {
         if (occurrences !== 1) {
           return workerToolError(`edit failed: oldText must match exactly once (matched ${occurrences})`);
         }
-        next = next.replace(oldText, newText);
+        next = next.replace(oldText, () => newText);
       }
       if (signal?.aborted) return workerToolError("cancelled");
       try {

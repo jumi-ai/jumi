@@ -11,6 +11,7 @@ import {
   runnerCredentialFingerprint,
 } from "../src/runner_cooldown.ts";
 import { type NamedRunner, orderChainForJob, orderChainForRetry, parseRunnersCatalog } from "../src/runners.ts";
+import { type QuotaRuntime, SubscriptionQuotaStore } from "../src/subscription_quota.ts";
 
 const codex: NamedRunner = { name: "codex", type: "codex", model: "codex/model-a", effort: "high" };
 const claude: NamedRunner = { name: "claude", type: "claude", model: "claude/model-b", effort: "high" };
@@ -217,6 +218,31 @@ describe("runner cooldown", () => {
       nowMs: 0,
     });
     expect(order.map((r) => r.name)[0]).toBe("claude");
+  });
+
+  test("retry with a quota-only ordering drops resting runners and keeps rotated survivor order", () => {
+    const T0 = 1_800_000_000_000;
+    const third: NamedRunner = { name: "opencode", type: "opencode", model: "xai/grok-4.6", variant: "high" };
+    const quotaStore = new SubscriptionQuotaStore();
+    quotaStore.ingest(
+      {
+        account: "claude",
+        window: "weekly",
+        percent: 80,
+        resetAtMs: T0 + 4 * 24 * 60 * 60 * 1000,
+        observedAtMs: T0,
+      },
+      T0
+    );
+    const quotaRuntime: QuotaRuntime = {
+      store: quotaStore,
+      limits: { weekly: 80 },
+      now: () => T0 + 1_000,
+    };
+    const order = orderChainForRetry([claude, codex, third], "random-start", () => 0.99, "codex", {
+      quotaRuntime,
+    });
+    expect(order.map((r) => r.name)).toEqual(["opencode", "codex"]);
   });
 
   test("a shorter cooldown never shortens a longer one", () => {
