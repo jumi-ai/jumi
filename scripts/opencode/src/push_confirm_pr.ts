@@ -71,14 +71,16 @@ export async function classifyPushPr(
     return pending("PR head repository does not match the recorded push");
   }
   if (fields.headRef !== row.branch) return pending("PR head branch does not match the recorded push");
-  if (fields.headSha.toLowerCase() !== row.expectedSha.toLowerCase()) {
-    return { kind: "mismatch", actualSha: fields.headSha };
-  }
-
+  // Definitive ineligibility retires quietly before the SHA comparison,
+  // and unreadable eligibility evidence stays pending: only an eligible
+  // PR on the recorded repository/branch may spend mismatch budget.
   const policyOutcome = await resolveProbeRepoPolicy(api, row.owner, row.repo, fields.baseRef);
   if (policyOutcome.kind === "pending") return policyOutcome;
   const skip = probeEligibilitySkipReason(title, draft, policyOutcome.policy);
   if (skip) return { kind: "retire", reason: skip };
+  if (fields.headSha.toLowerCase() !== row.expectedSha.toLowerCase()) {
+    return { kind: "mismatch", actualSha: fields.headSha };
+  }
   const prUpdatedAt = fields.updatedAt;
   return { kind: "matched", ...(prUpdatedAt ? { prUpdatedAt } : {}) };
 }

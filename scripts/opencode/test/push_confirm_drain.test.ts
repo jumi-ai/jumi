@@ -354,6 +354,75 @@ describe("drainPushConfirm", () => {
     expect(await store.sits.get("o", "r", 7)).toBeUndefined();
   });
 
+  test("draft PR without opt-in retires quietly even when the head SHA differs", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.pushConfirm.request("o", "r", 7, "sha-a", "branch", "cause-a", 1_000);
+    const { api, notes } = drainApi("sha-other", {
+      getPR: async () => prWithHead("sha-other", { draft: true }),
+    });
+    const summary = await drainPushConfirm(store, api as never, config(), () => undefined, 50, {
+      nowMs: 1_000 + PUSH_CONFIRM_DELAY_MS,
+    });
+    expect(summary.completed).toBe(1);
+    expect(await store.listInflight(10)).toEqual([]);
+    expect(await store.pushConfirm.listExhausted(10)).toEqual([]);
+    expect(await store.sits.get("o", "r", 7)).toBeUndefined();
+    expect(notes).toEqual([]);
+  });
+
+  test("repository mode off retires quietly even when the head SHA differs", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.pushConfirm.request("o", "r", 7, "sha-a", "branch", "cause-a", 1_000);
+    const { api, notes } = drainApi("sha-other", {
+      getRepoFile: async (_owner: string, repo: string) =>
+        repo === "r" ? { found: true, content: "mode: off\n" } : { found: false },
+    });
+    const summary = await drainPushConfirm(store, api as never, config(), () => undefined, 50, {
+      nowMs: 1_000 + PUSH_CONFIRM_DELAY_MS,
+    });
+    expect(summary.completed).toBe(1);
+    expect(await store.listInflight(10)).toEqual([]);
+    expect(await store.pushConfirm.listExhausted(10)).toEqual([]);
+    expect(await store.sits.get("o", "r", 7)).toBeUndefined();
+    expect(notes).toEqual([]);
+  });
+
+  test("unreadable eligibility with a differing head SHA spends no mismatch budget", async () => {
+    const store = new MemoryReviewJobStore();
+    const base = 1_700_000_000_000;
+    await store.pushConfirm.request("o", "r", 7, "sha-a", "branch", "cause-a", base);
+    let policyReadable = false;
+    let headSha = "sha-other";
+    const { api, notes } = drainApi("sha-other", {
+      getPR: async () => prWithHead(headSha),
+      getRepo: async () => {
+        if (!policyReadable) throw new Error("forge exploded \u2192 503: Service Unavailable");
+        return {
+          name: "demo",
+          full_name: "o/r",
+          html_url: "https://example.test/o/r",
+          clone_url: "https://example.test/o/r.git",
+          default_branch: "main",
+          owner: { login: "o" },
+        };
+      },
+    });
+    let nowMs = base + PUSH_CONFIRM_DELAY_MS;
+    for (let i = 0; i < 4; i++) {
+      const summary = await drainPushConfirm(store, api as never, config(), () => undefined, 50, { nowMs });
+      expect(summary.retried).toBe(1);
+      nowMs += 2_000_000;
+    }
+    expect(await store.pushConfirm.listExhausted(10)).toEqual([]);
+    expect(await store.sits.get("o", "r", 7)).toBeUndefined();
+    expect(notes).toEqual([]);
+    policyReadable = true;
+    headSha = "sha-a";
+    const recovered = await drainPushConfirm(store, api as never, config(), () => undefined, 50, { nowMs });
+    expect(recovered.completed).toBe(1);
+    expect((await store.listInflight(10))[0]?.headSha).toBe("sha-a");
+  });
+
   test("head on another branch spends no mismatch budget", async () => {
     const store = new MemoryReviewJobStore();
     const base = 1_700_000_000_000;
