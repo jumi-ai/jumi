@@ -18,6 +18,7 @@ import {
   piConflictBaseMovedExhaustedReason,
   piConflictBaseMovedMessage,
 } from "./pi_conflict_retry.ts";
+import { isPiGitCredentialFailure, type PiParentGitCredentials } from "./pi_git_credentials.ts";
 import { runPiParentGit } from "./pi_parent_git.ts";
 import { effectivePiRetryError } from "./pi_pool_hold.ts";
 
@@ -32,12 +33,13 @@ async function piGit(
   workdir: string,
   env: Record<string, string | undefined>,
   args: string[],
-  abortSignal?: AbortSignal
+  abortSignal?: AbortSignal,
+  credentials?: PiParentGitCredentials
 ): Promise<string> {
   // The `file://` test hatch lives in the shared wrapper now (jumi#1143).
   return abortSignal
-    ? runPiParentGit(args, { cwd: workdir, env, signal: abortSignal })
-    : runPiParentGit(args, { cwd: workdir, env });
+    ? runPiParentGit(args, { cwd: workdir, env, signal: abortSignal, ...(credentials ? { credentials } : {}) })
+    : runPiParentGit(args, { cwd: workdir, env, ...(credentials ? { credentials } : {}) });
 }
 
 async function piIsAncestor(
@@ -85,8 +87,9 @@ export async function readPiConflictLatestBase(opts: {
   env: Record<string, string | undefined>;
   defaultBranch: string;
   abortSignal?: AbortSignal;
+  credentials?: PiParentGitCredentials;
 }): Promise<PiConflictLatestBase> {
-  const { workdir, env, defaultBranch, abortSignal } = opts;
+  const { workdir, env, defaultBranch, abortSignal, credentials } = opts;
   const originDefault = `origin/${defaultBranch}`;
   let fetchOk = true;
   try {
@@ -94,9 +97,11 @@ export async function readPiConflictLatestBase(opts: {
       workdir,
       env,
       ["fetch", "origin", `+refs/heads/${defaultBranch}:refs/remotes/${originDefault}`],
-      abortSignal
+      abortSignal,
+      credentials
     );
-  } catch {
+  } catch (err) {
+    if (isPiGitCredentialFailure(err)) throw err;
     fetchOk = false;
   }
   try {
@@ -167,14 +172,16 @@ async function catchUpPiConflictToLatestBase(opts: {
   author: { name: string; email: string };
   log: (message: string) => void;
   abortSignal?: AbortSignal;
+  credentials?: PiParentGitCredentials;
 }): Promise<PiConflictCatchUpOutcome> {
-  const { workdir, env, defaultBranch, commitMessage, author, log, abortSignal } = opts;
+  const { workdir, env, defaultBranch, commitMessage, author, log, abortSignal, credentials } = opts;
   let pinned = opts.pinnedBaseSha?.trim() || "";
   for (let refresh = 0; refresh <= PI_CONFLICT_CATCHUP_MAX_REFRESHES; refresh += 1) {
     const latest = await readPiConflictLatestBase({
       workdir,
       env,
       defaultBranch,
+      ...(credentials ? { credentials } : {}),
       ...(abortSignal ? { abortSignal } : {}),
     });
     if (!latest.baseSha || !latest.fetchOk) {
@@ -201,7 +208,7 @@ async function catchUpPiConflictToLatestBase(opts: {
       );
       return { status: "base-moved", latestBaseSha: newest, pinnedBaseSha: pinned };
     }
-    const committed = await piCommitAll(workdir, env, commitMessage, author, abortSignal);
+    const committed = await piCommitAll(workdir, env, commitMessage, author, abortSignal, credentials);
     if (!committed) continue;
     const rechecked = await checkPiConflictCommitted({
       workdir,
@@ -220,6 +227,7 @@ async function catchUpPiConflictToLatestBase(opts: {
         workdir,
         env,
         defaultBranch,
+        ...(credentials ? { credentials } : {}),
         ...(abortSignal ? { abortSignal } : {}),
       });
       if (latestAgain.baseSha && latestAgain.fetchOk && latestAgain.baseSha.trim() !== pinned) {
@@ -232,6 +240,7 @@ async function catchUpPiConflictToLatestBase(opts: {
     workdir,
     env,
     defaultBranch,
+    ...(credentials ? { credentials } : {}),
     ...(abortSignal ? { abortSignal } : {}),
   });
   if (!latest.baseSha || !latest.fetchOk) {
@@ -318,6 +327,7 @@ export interface PiConflictPublishCheck {
   defaultBranch: string;
   pinnedBaseSha?: string;
   abortSignal?: AbortSignal;
+  credentials?: PiParentGitCredentials;
   settlement: PiConflictBaseMovedSettlement;
 }
 
@@ -326,7 +336,7 @@ export async function checkPiConflictNoChanges(
   check: PiConflictPublishCheck,
   saveError: (reason: string) => Promise<void>
 ): Promise<{ status: "skipped"; reason: string } | undefined> {
-  const { workdir, env, defaultBranch, pinnedBaseSha, abortSignal, settlement } = check;
+  const { workdir, env, defaultBranch, pinnedBaseSha, abortSignal, credentials, settlement } = check;
   const checked = await checkPiConflictCommitted({
     workdir,
     env,
@@ -343,6 +353,7 @@ export async function checkPiConflictNoChanges(
     workdir,
     env,
     defaultBranch,
+    ...(credentials ? { credentials } : {}),
     ...(abortSignal ? { abortSignal } : {}),
   });
   if (latest.baseSha && latest.fetchOk) {
@@ -375,7 +386,7 @@ export async function checkAndCatchUpPiConflict(
   },
   saveError: (reason: string) => Promise<void>
 ): Promise<{ status: "skipped"; reason: string } | undefined> {
-  const { workdir, env, defaultBranch, pinnedBaseSha, abortSignal, settlement } = check;
+  const { workdir, env, defaultBranch, pinnedBaseSha, abortSignal, credentials, settlement } = check;
   const checked = await checkPiConflictCommitted({
     workdir,
     env,
@@ -395,6 +406,7 @@ export async function checkAndCatchUpPiConflict(
     commitMessage: check.commitMessage,
     author: check.author,
     log: settlement.log,
+    ...(credentials ? { credentials } : {}),
     ...(abortSignal ? { abortSignal } : {}),
   });
   if (caughtUp.status !== "base-moved") return undefined;

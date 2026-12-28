@@ -105,6 +105,7 @@ import { pushConfirmForJobOpts } from "./push_confirm.ts";
 
 export { piChainAdmitsPrivateScope, piScopeRefusalReason };
 
+import type { PiParentGitCredentials } from "./pi_git_credentials.ts";
 import type { PiDeployment } from "./pi_runtime.ts";
 import { createPiSessionDepsForRoute, piChainForJob, piEligibleRoutesForJob } from "./pi_runtime.ts";
 import { stagePiWorkerTaskFile } from "./pi_task_brief.ts";
@@ -1756,6 +1757,7 @@ export async function runPiWorkerJob(
       throw err;
     }
   }
+  const piGitCredentials = release?.gitCredentials;
   // Follow-up carries the same snapshot/feedback markdown the legacy path
   // stages: the parent builds it here, writes JUMI_FEEDBACK.md into the Pi
   // worktree, and inlines it (bounded) in the session prompt.
@@ -2081,6 +2083,7 @@ export async function runPiWorkerJob(
           env: release.env,
           defaultBranch,
           log,
+          ...(piGitCredentials ? { credentials: piGitCredentials } : {}),
           ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
         });
       } catch (err) {
@@ -2137,6 +2140,7 @@ export async function runPiWorkerJob(
                 env: release.env,
                 defaultBranch: conflictDefaultBranch,
                 log,
+                ...(piGitCredentials ? { credentials: piGitCredentials } : {}),
                 ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
                 setPinned: (pinned) => {
                   conflictPinned = pinned;
@@ -2196,6 +2200,7 @@ export async function runPiWorkerJob(
           logPiClaudeRefusal(log, route, piResult);
           return piResult;
         } finally {
+          piGitCredentials?.markModelRun();
           const piAfter = await snapshotPiHopWorktree(workdir, seamWorkdir);
           piHopSnapshots.push({ route, before: piBefore, after: piAfter });
         }
@@ -2484,6 +2489,7 @@ export async function runPiWorkerJob(
           ...(piVerifyNote !== undefined ? { verifyNote: piVerifyNote } : {}),
           ...(piCollector ? { provenanceCollector: piCollector } : {}),
           ...(conflictPinned !== undefined ? { conflictPinned } : {}),
+          ...(piGitCredentials ? { gitCredentials: piGitCredentials } : {}),
         },
         release!,
         workdir
@@ -2604,6 +2610,7 @@ async function publishPiWorkerRelease(
     verifyNote?: string;
     provenanceCollector?: ProvenanceCollector;
     conflictPinned?: { headSha: string; baseSha: string };
+    gitCredentials?: PiParentGitCredentials;
   },
   release: PiWorkerCheckout,
   workdir: string
@@ -2627,6 +2634,7 @@ async function publishPiWorkerRelease(
       workdir,
       env: release.env,
       defaultBranch,
+      ...(opts.gitCredentials ? { credentials: opts.gitCredentials } : {}),
       ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
     });
     if (!checked.ok) {
@@ -2644,7 +2652,8 @@ async function publishPiWorkerRelease(
     release.env,
     opts.title?.trim() ? opts.title.trim() : `jumi pi ${opts.kind} ${opts.owner}/${opts.repo}#${opts.issueNumber}`,
     { name: gitName, email: gitEmail },
-    opts.abortSignal
+    opts.abortSignal,
+    opts.gitCredentials
   );
   if (!dirty) {
     if (opts.kind === "conflict") {
@@ -2660,6 +2669,7 @@ async function publishPiWorkerRelease(
           env: release.env,
           defaultBranch,
           ...(opts.conflictPinned?.baseSha ? { pinnedBaseSha: opts.conflictPinned.baseSha } : {}),
+          ...(opts.gitCredentials ? { credentials: opts.gitCredentials } : {}),
           ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
           settlement: {
             savePi: opts.savePi,
@@ -2699,6 +2709,7 @@ async function publishPiWorkerRelease(
         env: release.env,
         defaultBranch,
         ...(opts.conflictPinned?.baseSha ? { pinnedBaseSha: opts.conflictPinned.baseSha } : {}),
+        ...(opts.gitCredentials ? { credentials: opts.gitCredentials } : {}),
         ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
         settlement: {
           savePi: opts.savePi,
@@ -2724,8 +2735,8 @@ async function publishPiWorkerRelease(
   // command execution (jumi#1143).
   const run = (args: string[], cwd: string) =>
     opts.abortSignal
-      ? runPiParentGit(args, { cwd, env: release.env, signal: opts.abortSignal })
-      : runPiParentGit(args, { cwd, env: release.env });
+      ? runPiParentGit(args, { cwd, env: release.env, credentials: opts.gitCredentials, signal: opts.abortSignal })
+      : runPiParentGit(args, { cwd, env: release.env, credentials: opts.gitCredentials });
   // Legacy refuses to push when the tip tracks scratch or staged inputs
   // (fixes for #333 and #421): the same refusal applies here so a tracked
   // `.jumi-tmp` or `.jumi-attachments` path can never be published, even when
@@ -2769,7 +2780,7 @@ async function publishPiWorkerRelease(
   } else if (!opts.seams?.skipPush) {
     if (isPiFirstPrRecoveryApplicable(opts)) {
       // biome-ignore format: compact first-PR handoff for the file-size ratchet.
-      return publishPiFirstPrAfterCommit({ ...piFirstPrContextOf(opts, opts.savePi, opts.log), runGit: (a, c) => run(a, c), workdir, branch: release.branch, description: opts.prBody, remaining: opts.prRemaining, ...(opts.closingKeyword !== undefined ? { closingKeyword: opts.closingKeyword } : {}), verifyNote: opts.verifyNote, stamp: opts.stamp, contributors: opts.provenanceCollector?.getContributors() ?? [], publisher: opts.provenanceCollector?.getPublisher() ?? null });
+      return publishPiFirstPrAfterCommit({ ...piFirstPrContextOf(opts, opts.savePi, opts.log), runGit: (a, c) => run(a, c), workdir, branch: release.branch, description: opts.prBody, remaining: opts.prRemaining, ...(opts.closingKeyword !== undefined ? { closingKeyword: opts.closingKeyword } : {}), ...(opts.gitCredentials ? { preparePush: () => opts.gitCredentials!.ensureFresh(opts.abortSignal) } : {}), verifyNote: opts.verifyNote, stamp: opts.stamp, contributors: opts.provenanceCollector?.getContributors() ?? [], publisher: opts.provenanceCollector?.getPublisher() ?? null });
     }
     await run(["push", "origin", release.branch], workdir);
   }

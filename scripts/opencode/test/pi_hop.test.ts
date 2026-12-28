@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createPiParentGitCredentials } from "../src/pi_git_credentials.ts";
 import type { PiHopAttempt, PiHopLease, PiHopRequest, PiHopStatus } from "../src/pi_hop.ts";
 import { PI_HOP_MAX_ROUTES, resolvePiHopResetAtMs, runPiHop } from "../src/pi_hop.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
@@ -242,6 +243,39 @@ describe("pi bounded hop", () => {
     });
     expect(result.status).toBe("failed");
     expect(result.quotaResetAtMs).toBeUndefined();
+  });
+
+  test("credential refresh failure in beforeRetry propagates instead of failing the hop", async () => {
+    const env: Record<string, string | undefined> = { GIT_AUTH_TOKEN: "checkout-token" };
+    const credentials = createPiParentGitCredentials({
+      env,
+      resolve: async () => {
+        throw new Error("renewal failed");
+      },
+    });
+    const invoked: string[] = [];
+    await expect(
+      runPiHop({
+        routes: ["pi-zen-main", "pi-zen-teams"],
+        catalog: catalog(),
+        deploymentAllowlist: ["pi-zen-main", "pi-zen-teams"],
+        scope: "private",
+        role: "implement",
+        lease: leaseOk(),
+        beforeRetry: async () => {
+          credentials.markModelRun();
+          await credentials.ensureFresh();
+          return true;
+        },
+        invoke: (route) => {
+          invoked.push(route.name);
+          return piAdapterProviderFailure("stream interrupted", true);
+        },
+      })
+    ).rejects.toThrow("renewal failed");
+    // The second route is never invoked and the expired checkout token is gone.
+    expect(invoked).toEqual(["pi-zen-main"]);
+    expect(env.GIT_AUTH_TOKEN).toBe("");
   });
 
   test("refused final handoff keeps the prior route's retryable stop or quota result", async () => {

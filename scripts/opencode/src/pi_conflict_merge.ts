@@ -12,6 +12,7 @@
 import { EngineFailedError } from "./engine.ts";
 import { ATTACHMENTS_DIR, ENGINE_TEMP_DIR } from "./engine_scratch.ts";
 import { forgeCommitterEmail, forgeCommitterName } from "./forge.ts";
+import { isPiGitCredentialFailure, type PiParentGitCredentials } from "./pi_git_credentials.ts";
 import { runPiParentGit } from "./pi_parent_git.ts";
 import type { IssueApi } from "./ports.ts";
 
@@ -20,12 +21,13 @@ export async function piCommitAll(
   env: Record<string, string | undefined>,
   message: string,
   author: { name: string; email: string },
-  abortSignal?: AbortSignal
+  abortSignal?: AbortSignal,
+  credentials?: PiParentGitCredentials
 ): Promise<boolean> {
   const run = (args: string[]) =>
     abortSignal
-      ? runPiParentGit(args, { cwd: workdir, env, signal: abortSignal })
-      : runPiParentGit(args, { cwd: workdir, env });
+      ? runPiParentGit(args, { cwd: workdir, env, signal: abortSignal, ...(credentials ? { credentials } : {}) })
+      : runPiParentGit(args, { cwd: workdir, env, ...(credentials ? { credentials } : {}) });
   const withoutScratch = (status: string): string =>
     status
       .split(/\r?\n/)
@@ -73,13 +75,14 @@ async function piGitOrThrow(
   workdir: string,
   env: Record<string, string | undefined>,
   args: string[],
-  abortSignal?: AbortSignal
+  abortSignal?: AbortSignal,
+  credentials?: PiParentGitCredentials
 ): Promise<string> {
   // The `file://` test hatch lives in the shared wrapper now; the trailing
   // `-c` there still wins over the earlier `never` (jumi#1143).
   return abortSignal
-    ? runPiParentGit(args, { cwd: workdir, env, signal: abortSignal })
-    : runPiParentGit(args, { cwd: workdir, env });
+    ? runPiParentGit(args, { cwd: workdir, env, signal: abortSignal, ...(credentials ? { credentials } : {}) })
+    : runPiParentGit(args, { cwd: workdir, env, ...(credentials ? { credentials } : {}) });
 }
 
 async function piIsAncestor(
@@ -165,8 +168,9 @@ export async function startPiConflictMerge(opts: {
   defaultBranch: string;
   log: (message: string) => void;
   abortSignal?: AbortSignal;
+  credentials?: PiParentGitCredentials;
 }): Promise<{ status: "up-to-date" | "conflicted"; headSha: string; baseSha: string }> {
-  const { workdir, env, defaultBranch, log, abortSignal } = opts;
+  const { workdir, env, defaultBranch, log, abortSignal, credentials } = opts;
   const originDefault = `origin/${defaultBranch}`;
   // `git merge` (even `--no-commit`) requires a committer identity and
   // fails with exit 128 when neither the repo, the config, nor the env
@@ -183,7 +187,8 @@ export async function startPiConflictMerge(opts: {
     workdir,
     mergeEnv,
     ["fetch", "origin", `+refs/heads/${defaultBranch}:refs/remotes/${originDefault}`],
-    abortSignal
+    abortSignal,
+    credentials
   );
   const headSha = (await piGitOrThrow(workdir, mergeEnv, ["rev-parse", "HEAD"], abortSignal)).trim();
   const baseSha = (await piGitOrThrow(workdir, mergeEnv, ["rev-parse", originDefault], abortSignal)).trim();
@@ -215,17 +220,20 @@ export async function checkPiConflictPreCommit(opts: {
   env: Record<string, string | undefined>;
   defaultBranch: string;
   abortSignal?: AbortSignal;
+  credentials?: PiParentGitCredentials;
 }): Promise<{ ok: true } | { ok: false; reason: string }> {
-  const { workdir, env, defaultBranch, abortSignal } = opts;
+  const { workdir, env, defaultBranch, abortSignal, credentials } = opts;
   const originDefault = `origin/${defaultBranch}`;
   try {
     await piGitOrThrow(
       workdir,
       env,
       ["fetch", "origin", `+refs/heads/${defaultBranch}:refs/remotes/${originDefault}`],
-      abortSignal
+      abortSignal,
+      credentials
     );
-  } catch {
+  } catch (err) {
+    if (isPiGitCredentialFailure(err)) throw err;
     // The checks below fail closed when the fetch fails.
   }
   const markers = await piMarkerPaths(workdir, env, abortSignal);
