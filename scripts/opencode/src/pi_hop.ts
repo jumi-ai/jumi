@@ -65,6 +65,8 @@ export interface PiHopRequest {
     route: PiResolvedRoute,
     ctx: { sessionId: string; attemptIndex: number }
   ) => Promise<PiAdapterResult> | PiAdapterResult;
+  /** Last admission check before a route attempt starts a model run. A throw aborts the hop without counting an attempt. */
+  admitAttempt?: (route: PiResolvedRoute, ctx: { attemptIndex: number }) => void | Promise<void>;
   /**
    * Optional pre-attempt clean-handoff hook for a later route in the same
    * worktree. Returning false stops the hop at the previous route's result
@@ -320,6 +322,7 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
       creditHeldUntil.set(route.fundingPool, gateAfterRetry.untilMs);
       continue;
     }
+    if (request.admitAttempt) await request.admitAttempt(route, { attemptIndex: index });
     // Fresh provider session per attempt: never replay opaque tool ids or
     // ambiguous side effects from a previous attempt.
     const sessionId = piHopSessionId(request.newSessionId);

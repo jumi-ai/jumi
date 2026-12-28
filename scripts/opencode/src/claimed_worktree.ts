@@ -9,6 +9,7 @@ import { ATTACHMENTS_DIR, ENGINE_TEMP_DIR, ensureEngineScratchIgnored } from "./
 import { withEngineChain } from "./fallback.ts";
 import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import { isInfraFailure } from "./infra.ts";
+import { isModelRunLimitWaitError } from "./model_run_limit.ts";
 import type { IssueApi } from "./ports.ts";
 import { isQuotaWaitError } from "./quota.ts";
 import type { RunnerCooldownConfig, RunnerCooldownStore } from "./runner_cooldown.ts";
@@ -735,6 +736,7 @@ export async function runClaimedLoop<T>(
     }
     if (
       isInfraFailure(err) ||
+      isModelRunLimitWaitError(err) ||
       isQuotaWaitError(err) ||
       isGithubRateLimitWaitError(err) ||
       isGithubRateLimitError(err)
@@ -748,6 +750,7 @@ export async function runClaimedLoop<T>(
     } catch (next) {
       if (
         isInfraFailure(next) ||
+        isModelRunLimitWaitError(next) ||
         isQuotaWaitError(next) ||
         isGithubRateLimitWaitError(next) ||
         isGithubRateLimitError(next)

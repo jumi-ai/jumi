@@ -136,7 +136,7 @@ describePg("PgReviewJobStore against real postgres", () => {
     // Start from an empty database so `migrate()` is exercised from scratch, not against
     // whatever a previous run left behind.
     await sql.unsafe(
-      `DROP TABLE IF EXISTS review_jobs, follow_up_wake_causes, issue_skip_latches, jumi_run_usage, role_gates`
+      `DROP TABLE IF EXISTS review_jobs, follow_up_wake_causes, issue_skip_latches, jumi_run_usage, jumi_model_runs, role_gates`
     );
     await store.migrate();
   });
@@ -148,7 +148,7 @@ describePg("PgReviewJobStore against real postgres", () => {
   beforeEach(async () => {
     if (!pgDatabaseUrl) return;
     await sql.unsafe(
-      `TRUNCATE review_jobs, follow_up_wake_causes, issue_skip_latches, jumi_run_usage RESTART IDENTITY`
+      `TRUNCATE review_jobs, follow_up_wake_causes, issue_skip_latches, jumi_run_usage, jumi_model_runs RESTART IDENTITY`
     );
     await sql.unsafe(`TRUNCATE role_gates`);
     // Re-assert the schema: the migrate test drops an index on purpose.

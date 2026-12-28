@@ -13,6 +13,7 @@ import {
   resolveQuotaResetAtMs,
 } from "./engine.ts";
 import { looksLikeProviderUnavailable } from "./infra.ts";
+import { withModelRunAdmission } from "./model_run_limit.ts";
 import {
   isPolicyOnlyHopError,
   isPolicyOnlyHopResult,
@@ -517,7 +518,7 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
   // model, including hops, retries, and artifact-recovery rounds. One edit
   // here covers the review and worker flows alike; callers only set the
   // ambient recorder for the leased job (server/worker ticks).
-  const recording = withLedgerRunUsage(engine);
+  const recording = withModelRunAdmission(withLedgerRunUsage(engine));
   // Without a chain the bare engine runs and stamps fall back to the spawn
   // options, which workers never type, so they read `opencode`. A Claude
   // primary must therefore arrive through `chain` (a 1-entry one is fine).

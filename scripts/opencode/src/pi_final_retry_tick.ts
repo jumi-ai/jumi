@@ -9,6 +9,7 @@ import { recordJobCompleted } from "./control_metrics.ts";
 import { publishedJobResult, publishedState, settleFailedEngineRow } from "./engine_settle.ts";
 import { payloadGenerationOf } from "./followup_wake_causes.ts";
 import { piSeamsWithClock } from "./infra_reconcile.ts";
+import { isModelRunLimitError } from "./model_run_limit.ts";
 import { ownerPolicyField } from "./owner_required_gate.ts";
 import type { PiAttemptStamp } from "./pi_attempt.ts";
 import {
@@ -408,6 +409,10 @@ export async function handleDueFinalRetryRow(deps: DueFinalRetryDeps): Promise<b
     return true;
   } catch (finalErr) {
     const finalCause = errorMessage(finalErr) || parsedFinal.cause;
+    if (isModelRunLimitError(finalErr)) {
+      finishHeartbeat();
+      throw finalErr;
+    }
     if (isPiPoolHoldLedgerError(finalErr)) {
       finishHeartbeat();
       logger(`final-retry hold ledger error ${row.jobKey}: ${finalCause.slice(0, 200)}`);

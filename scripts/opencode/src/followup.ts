@@ -1907,9 +1907,7 @@ async function runMergeOnlyFollowUp(
         log,
       });
       const { mergeDefaultIntoWorktree } = await import("./conflict.ts");
-      const { resolveEngine } = await import("./engine.ts");
-      const { registeredEngine } = await import("./engine_dispatch.ts");
-      const baseEngine = resolveEngine(opts as never, registeredEngine);
+      const baseEngine = (claimed as unknown as import("./claimed_worktree.ts").ClaimedWorktree).engine;
       const mergeResult = await mergeDefaultIntoWorktree({
         git: loop.runConfiguredGit,
         env: loop.env,
