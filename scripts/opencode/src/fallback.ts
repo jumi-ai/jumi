@@ -23,7 +23,15 @@ import {
   markPolicyRefusalError,
   markPolicyRefusalResult,
 } from "./policy_refusal.ts";
+import { narrowedContributors } from "./provenance_contributors.ts";
 import { isCreditBalanceText, isQuotaError, isQuotaText } from "./quota.ts";
+import {
+  chainAnchorIndex,
+  isQuotaRestWaitError,
+  prepareQuotaRunnersForSpawn,
+  pruneRestingWithWait,
+  type QuotaRunnerLike,
+} from "./quota_rest.ts";
 import { withLedgerRunUsage } from "./run_usage.ts";
 import {
   logRunnerCooldown,
@@ -38,11 +46,11 @@ import {
   orderChainForJob,
   RUNNER_SELECTION_ORDERED,
   type RunnerSelectionMode,
-  type RunnerStamp,
   resolveRunnerSelection,
   runnerStamp,
   usesEffort,
 } from "./runners.ts";
+import { type QuotaRuntime, resolveQuotaRuntime, runWithQuotaRuntime } from "./subscription_quota.ts";
 import { isAbortError } from "./util/error.ts";
 
 const OPENCODE_SESSION_DB = "opencode-session.db";
@@ -92,6 +100,10 @@ export interface EngineChainOptions extends ModelHopOptions {
   cooldownNowMs?: () => number;
   /** Current credential fingerprints by runner name for auth cooldowns. */
   authFingerprints?: Record<string, string | undefined>;
+  /** Shared subscription quota readings and limits for rest enforcement. */
+  quotaRuntime?: QuotaRuntime;
+  /** Injectable quota clock for deterministic tests. Defaults to the runtime clock. */
+  quotaNowMs?: () => number;
 }
 
 function modelProviderPrefix(model: string): string {
@@ -358,6 +370,7 @@ function hopCauseFromResult(result: EngineResult): HopCause {
 }
 
 function hopCauseFromError(err: unknown): HopCause {
+  if (isQuotaRestWaitError(err)) return "quota";
   if (err instanceof EngineFailedError) {
     if (err.auth) return "auth";
     if (isCreditQuotaError(err) || isQuotaError(err)) return "quota";
@@ -374,8 +387,9 @@ function hopResetFromResult(result: EngineResult): number | null {
   return typeof atMs === "number" && Number.isFinite(atMs) ? Math.floor(atMs / 1000) : null;
 }
 
-/** Absolute reset the hop carries, unix seconds, when the thrown error states a retry delay. */
+/** Absolute reset the hop carries, unix seconds, when the thrown error states one. */
 function hopResetFromError(err: unknown): number | null {
+  if (isQuotaRestWaitError(err)) return Math.floor(err.dueAtMs / 1000);
   const retryAfterMs = err instanceof EngineFailedError ? err.retryAfterMs : undefined;
   if (typeof retryAfterMs !== "number" || !Number.isFinite(retryAfterMs)) return null;
   return Math.floor((Date.now() + retryAfterMs) / 1000);
@@ -491,34 +505,16 @@ async function probeWorktreeDirty(
   }
 }
 
-function narrowedContributors(
-  runners: readonly NamedRunner[],
-  uptoIndex: number,
-  excluded: Set<number>
-): RunnerStamp[] {
-  const out: RunnerStamp[] = [];
-  const seen = new Set<string>();
-  const end = Math.min(uptoIndex, runners.length - 1);
-  for (let i = 0; i <= end; i++) {
-    if (excluded.has(i)) continue;
-    const entry = runners[i];
-    if (!entry) continue;
-    const stamp = runnerStamp(entry);
-    const key = `${stamp.type}|${stamp.model}|${stamp.effort ?? stamp.variant ?? ""}|${stamp.auth ?? ""}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(stamp);
-  }
-  return out;
-}
-
 export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine {
   // Ledger recording wraps the base engine, not the chain: every spawn of any
   // harness (`opencode` / `claude` / `agy` / `codex`) writes one ledger row per
   // model, including hops, retries, and artifact-recovery rounds. One edit
   // here covers the review and worker flows alike; callers only set the
   // ambient recorder for the leased job (server/worker ticks).
-  const recording = withModelRunAdmission(withLedgerRunUsage(engine));
+  const quotaRuntime = resolveQuotaRuntime(hop.quotaRuntime);
+  const baseRecording = withModelRunAdmission(withLedgerRunUsage(engine));
+  const recording: Engine = (runOpts) =>
+    runWithQuotaRuntime(quotaRuntime, () => baseRecording({ ...runOpts, quotaRuntime }));
   // Without a chain the bare engine runs and stamps fall back to the spawn
   // options, which workers never type, so they read `opencode`. A Claude
   // primary must therefore arrive through `chain` (a 1-entry one is fine).
@@ -539,7 +535,7 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
   if (hop.chain && hop.chain.length > 0) configured = [...hop.chain];
   let effective: NamedRunner[] | undefined;
   let selectionLogged = false;
-  let index = 0;
+  let chainIndex = 0;
 
   const ensureEffective = (opts: EngineRunOptions, base: NamedRunner[]): NamedRunner[] => {
     if (effective) return effective;
@@ -551,9 +547,10 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
     // excluded before the random pick so a dead runner is not rediscovered.
     effective = orderChainForJob(base, selection, hop.random ?? Math.random, {
       ...(hop.runnerCooldowns ? { cooldowns: hop.runnerCooldowns } : {}),
-      nowMs: cooldownNowMs(hop),
+      nowMs: hop.quotaNowMs?.() ?? hop.cooldownNowMs?.() ?? quotaRuntime.now(),
       logger: hop.logger ?? opts.logger,
       ...(hop.authFingerprints ? { fingerprints: hop.authFingerprints } : {}),
+      quotaRuntime: opts.continueSession ? undefined : quotaRuntime,
     });
     if (!selectionLogged) {
       selectionLogged = true;
@@ -585,16 +582,16 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
     return ensureEffective(opts, lazy);
   };
 
-  const excludedClean = new Set<number>();
+  const excludedClean = new Set<NamedRunner>();
 
   const noteCleanHop = (
     hopIndex: number,
     runnersRef: readonly NamedRunner[],
     log: ((message: string) => void) | undefined
   ) => {
-    excludedClean.add(hopIndex);
+    const entry = runnersRef[hopIndex];
+    if (entry) excludedClean.add(entry);
     if (log) {
-      const entry = runnersRef[hopIndex];
       logDiagnostic(log, "provenance", {
         review: null,
         narrowing: "clean-hop-excluded",
@@ -629,9 +626,45 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
   return async (opts: EngineRunOptions): Promise<EngineResult> => {
     // Resolve (and, on the fresh job, randomly order) before any hop logic so
     // availability hops can still reach entries that originally preceded the
-    // selected start. Chain positions below are in effective attempt order.
-    const runners = runnersFor(opts);
+    // selected start. Local positions below are in this call's quota-filtered
+    // attempt order; `chainIndex` stays anchored in the cached effective array.
+    let runners = runnersFor(opts);
+    const originalRunners = [...runners];
     const logForHop = hop.logger ?? opts.logger;
+    const quotaNow = () => hop.quotaNowMs?.() ?? hop.cooldownNowMs?.() ?? quotaRuntime.now();
+    const cooledUntil = (runner: QuotaRunnerLike): number | undefined => {
+      const store = hop.runnerCooldowns;
+      const name = runner.name ?? "";
+      if (!store || !name || !store.isCooled(name, quotaNow(), hop.authFingerprints?.[name])) return undefined;
+      return store.cooldownUntil(name);
+    };
+    const quotaArgs = {
+      runtime: quotaRuntime,
+      cooledUntil,
+      ...(logForHop ? { log: logForHop } : {}),
+    };
+    const prepared = await prepareQuotaRunnersForSpawn({
+      ...quotaArgs,
+      nowMs: quotaNow(),
+      runners,
+      index: chainIndex,
+      opts,
+    });
+    if (prepared.wait) throw prepared.wait;
+    runners = prepared.runners;
+    let index = prepared.index;
+    const advance = (): void => {
+      index++;
+      chainIndex = chainAnchorIndex(originalRunners, runners, index, chainIndex);
+    };
+    chainIndex = chainAnchorIndex(originalRunners, runners, index, chainIndex);
+    const replacedCurrent = prepared.replacedCurrent === true;
+    const pruneRestingAfter = async (): Promise<void> => {
+      // A spawn can outlast a short rest; re-evaluate the quota clock at prune time.
+      const pruned = await pruneRestingWithWait({ ...quotaArgs, nowMs: quotaNow(), runners, originalRunners, index });
+      runners = pruned.runners;
+      if (pruned.wait) throw pruned.wait;
+    };
     // Parent key-var names across the effective chain. Every Claude spawn
     // strips these from its child env so the operator's variable never leaks
     // into any child under its own name (subscription children included).
@@ -641,6 +674,7 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
       // The hop is always from scratch to the *next* runner, so anything that
       // rules that out — a continued session, an abort, no next entry, no lease
       // left — is a refusal. Never re-spawn the runner that just produced nothing.
+      if (prepared.hopWait && (await leaseAllowsHop(hop, opts.timeoutMs))) throw prepared.hopWait;
       const next = opts.continueSession || opts.abortSignal?.aborted ? undefined : runners[index + 1];
       if (!next || !(await leaseAllowsHop(hop, opts.timeoutMs))) {
         // Nothing ran: say so rather than look like a runner that produced nothing.
@@ -650,28 +684,34 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
       // worktree is verifiably clean the previous runner did not contribute.
       await maybeExcludeCleanHop(index, runners, opts.workdir, logForHop);
       await beginHop(hop, opts, runners[index]!, next, "incomplete", null);
-      index++;
+      advance();
     }
 
     if (index > 0 && opts.hopFromIncomplete !== true) {
       const current = runners[index]!;
-      const next = runners[index + 1];
+      let next = runners[index + 1];
       let result: EngineResult | undefined;
+      const currentExtra: Partial<EngineRunOptions> = replacedCurrent
+        ? { deferQuotaExit: true, continueSession: false }
+        : { deferQuotaExit: true };
       try {
         result = stampRunner(
-          await recording(engineOptsForRunner(opts, current, { deferQuotaExit: true }, keyEnvNames)),
+          await recording(engineOptsForRunner(opts, current, currentExtra, keyEnvNames)),
           current,
-          index
+          chainIndex
         );
       } catch (err) {
-        attachRunner(err, runnerStamp(current), index);
+        attachRunner(err, runnerStamp(current), chainIndex);
         noteCooldown(hop, current, { err });
-        if (!next || !shouldHopQuotaError(err, opts, current, next)) {
+        await pruneRestingAfter();
+        next = runners[index + 1];
+        const restRefused = isQuotaRestWaitError(err) && !opts.abortSignal?.aborted;
+        if (!next || (!restRefused && !shouldHopQuotaError(err, opts, current, next))) {
           if (isPolicyOnlyHopError(err, opts, next !== undefined)) {
             if (await leaseAllowsHop(hop, opts.timeoutMs)) {
               await maybeExcludeCleanHop(index, runners, opts.workdir, logForHop);
               await beginHop(hop, opts, current, next!, "policy", null);
-              index++;
+              advance();
             } else {
               markPolicyRefusalError(err);
               attachNarrowedError(err, index, runners);
@@ -690,12 +730,16 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
         } else {
           await maybeExcludeCleanHop(index, runners, opts.workdir, logForHop);
           await beginHop(hop, opts, current, next, "quota", hopResetFromError(err));
-          index++;
+          advance();
         }
       }
       if (result) {
         if (result.status === "ok") clearCooldown(hop, current);
-        else noteCooldown(hop, current, { result });
+        else {
+          noteCooldown(hop, current, { result });
+          await pruneRestingAfter();
+          next = runners[index + 1];
+        }
         if (isPolicyOnlyHopResult(result, opts, next !== undefined)) {
           if (!(await leaseAllowsHop(hop, opts.timeoutMs))) {
             settleQuotaSigterm(opts, result, false, current.name);
@@ -709,7 +753,7 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
             throw err;
           }
           settleQuotaSigterm(opts, result, true, current.name);
-          index++;
+          advance();
         } else if (!next || !shouldHopQuotaResult(result, opts, current, next)) {
           const terminal = isPolicyRefusalResult(result) ? markPolicyRefusalResult(result) : result;
           settleQuotaSigterm(opts, terminal, false, current.name);
@@ -726,7 +770,7 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
             throw err;
           }
           settleQuotaSigterm(opts, result, true, current.name);
-          index++;
+          advance();
         }
       }
     }
@@ -739,19 +783,22 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
         runner,
         {
           deferQuotaExit: true,
-          ...(hopSpawn ? { continueSession: false, hop: true } : {}),
+          ...(hopSpawn ? { hop: true } : {}),
+          ...(hopSpawn || replacedCurrent ? { continueSession: false } : {}),
         },
         keyEnvNames
       );
 
       let result: EngineResult;
       try {
-        result = stampRunner(await recording(runOpts), runner, index);
+        result = stampRunner(await recording(runOpts), runner, chainIndex);
       } catch (err) {
-        attachRunner(err, runnerStamp(runner), index);
+        attachRunner(err, runnerStamp(runner), chainIndex);
         noteCooldown(hop, runner, { err });
+        await pruneRestingAfter();
         const next = runners[index + 1];
-        if (!next || !shouldHopFromError(err, opts, runner, next)) {
+        const restRefused = isQuotaRestWaitError(err) && !opts.abortSignal?.aborted;
+        if (!next || (!restRefused && !shouldHopFromError(err, opts, runner, next))) {
           if (isPolicyRefusalError(err)) markPolicyRefusalError(err);
           if (next) refuseQuotaHopError(err, runner, next);
           attachNarrowedError(err, index, runners);
@@ -765,12 +812,15 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
         }
         await maybeExcludeCleanHop(index, runners, opts.workdir, logForHop);
         await beginHop(hop, opts, runner, next, hopCauseFromError(err), hopResetFromError(err));
-        index++;
+        advance();
         continue;
       }
 
       if (result.status === "ok") clearCooldown(hop, runner);
-      else noteCooldown(hop, runner, { result });
+      else {
+        noteCooldown(hop, runner, { result });
+        await pruneRestingAfter();
+      }
       const next = runners[index + 1];
       if (!next || !shouldHopFromResult(result, opts, runner, next)) {
         const terminal = isPolicyRefusalResult(result) ? markPolicyRefusalResult(result) : result;
@@ -790,7 +840,7 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
         throw err;
       }
       settleQuotaSigterm(opts, result, true, runner.name);
-      index++;
+      advance();
     }
   };
 }

@@ -13,6 +13,7 @@ import {
   resolveRunnerSelection,
 } from "./runners.ts";
 import { searxngUrlFromEnv } from "./searxng.ts";
+import { parseQuotaPercentLimits } from "./subscription_quota.ts";
 import { csvEnv, intEnv, optionalEnv, parsePositiveIntValue } from "./util/env.ts";
 
 type JumiRole = "router" | "engine";
@@ -86,6 +87,10 @@ export interface ServiceConfig {
   maxIncompleteRetries: number;
   /** Optional rolling 24h model-run cap (`MAX_MODEL_RUNS_PER_24H`). Unset means no limit. */
   maxModelRunsPer24h?: number;
+  /** Optional subscription quota rest percentage for the 5h window (`MAX_QUOTA_PERCENT_5H`). Unset means no limit. */
+  maxQuotaPercent5h?: number;
+  /** Optional subscription quota rest percentage for the weekly window (`MAX_QUOTA_PERCENT_WEEKLY`). Unset means no limit. */
+  maxQuotaPercentWeekly?: number;
   /** Deployment-only harness selector. Unset is legacy; never inferred from forge or repo settings. */
   harnessMode?: HarnessMode;
   phoenixOtlpEndpoint?: string;
@@ -343,6 +348,10 @@ export function loadConfig(env: Env = process.env): ServiceConfig {
   const rawMaxModelRuns = optionalEnv(resolved, MAX_MODEL_RUNS_PER_24H_ENV);
   const maxModelRunsPer24h =
     rawMaxModelRuns === undefined ? undefined : parsePositiveIntValue(MAX_MODEL_RUNS_PER_24H_ENV, rawMaxModelRuns);
+  const quotaLimits = parseQuotaPercentLimits({
+    fiveHour: optionalEnv(resolved, "MAX_QUOTA_PERCENT_5H"),
+    weekly: optionalEnv(resolved, "MAX_QUOTA_PERCENT_WEEKLY"),
+  });
   const forgeBind = loadForgeBind(resolved, { requireWebhookSecret: role !== "engine" });
   const fromEnv = {
     model: optionalEnv(resolved, "OPENCODE_MODEL", "openai/gpt-5.5") ?? "openai/gpt-5.5",
@@ -400,6 +409,8 @@ export function loadConfig(env: Env = process.env): ServiceConfig {
     maxFollowupRounds: intEnv(resolved, MAX_FOLLOWUP_ROUNDS_ENV, 3),
     maxIncompleteRetries: intEnv(resolved, MAX_INCOMPLETE_RETRIES_ENV, 2),
     ...(maxModelRunsPer24h !== undefined ? { maxModelRunsPer24h } : {}),
+    ...(quotaLimits.fiveHour !== undefined ? { maxQuotaPercent5h: quotaLimits.fiveHour } : {}),
+    ...(quotaLimits.weekly !== undefined ? { maxQuotaPercentWeekly: quotaLimits.weekly } : {}),
     // Deployment-only harness selector: unset is legacy, invalid fails startup.
     // Never inferred from forge, never from repository settings. Pi startup was
     // validated above (`validatePiStartupEnv` fails pi start naming the cause).

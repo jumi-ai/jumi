@@ -14,6 +14,7 @@ import type { IssueApi } from "./ports.ts";
 import { isQuotaWaitError } from "./quota.ts";
 import type { RunnerCooldownConfig, RunnerCooldownStore } from "./runner_cooldown.ts";
 import {
+  cooldownOrderingFor,
   describeAttemptOrder,
   type NamedRunner,
   orderChainForJob,
@@ -94,6 +95,8 @@ export interface BeginClaimedWorktreeOpts {
   cooldownNowMs?: () => number;
   /** Current credential fingerprints by runner name; clears auth cooldowns on rotation. */
   authFingerprints?: Record<string, string | undefined>;
+  /** Shared subscription quota readings and limits for rest enforcement. */
+  quotaRuntime?: import("./subscription_quota.ts").QuotaRuntime;
 }
 
 export function isClaimedEarlyResult(value: object): value is ClaimedEarlyResult {
@@ -125,14 +128,13 @@ export async function beginClaimedWorktree(
   const pidAlive = opts.pidAlive ?? isPidAlive;
   const git = opts.gitRunner ?? runGit;
   const runnerSelection = resolveRunnerSelection({ selection: opts.runnerSelection ?? undefined });
-  const cooldownOrdering = opts.runnerCooldowns
-    ? {
-        cooldowns: opts.runnerCooldowns,
-        nowMs: opts.cooldownNowMs?.() ?? Date.now(),
-        logger: opts.logger,
-        ...(opts.authFingerprints ? { fingerprints: opts.authFingerprints } : {}),
-      }
-    : undefined;
+  const cooldownOrdering = cooldownOrderingFor({
+    ...(opts.runnerCooldowns ? { cooldowns: opts.runnerCooldowns } : {}),
+    ...(opts.quotaRuntime ? { quotaRuntime: opts.quotaRuntime } : {}),
+    ...(opts.cooldownNowMs ? { nowMs: opts.cooldownNowMs } : {}),
+    ...(opts.logger ? { logger: opts.logger } : {}),
+    ...(opts.authFingerprints ? { fingerprints: opts.authFingerprints } : {}),
+  });
   const effectiveChain =
     opts.chain && opts.chain.length > 1
       ? opts.failedRunner
@@ -168,6 +170,7 @@ export async function beginClaimedWorktree(
     ...(opts.runnerCooldownConfig ? { runnerCooldownConfig: opts.runnerCooldownConfig } : {}),
     ...(opts.cooldownNowMs ? { cooldownNowMs: opts.cooldownNowMs } : {}),
     ...(opts.authFingerprints ? { authFingerprints: opts.authFingerprints } : {}),
+    ...(opts.quotaRuntime ? { quotaRuntime: opts.quotaRuntime } : {}),
   });
   const owner = assertSafeSegment(opts.job.owner, "owner");
   const repo = assertSafeSegment(opts.job.repo, "repo");

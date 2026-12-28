@@ -20,6 +20,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { type Engine, EngineFailedError, type EngineResult, type EngineRunOptions } from "./engine.ts";
 import { fromBase64Url, toBase64Url } from "./pi_credit_marker.ts";
 import type { JobKind } from "./review_jobs.ts";
+import { resolveQuotaRuntime } from "./subscription_quota.ts";
 import { parsePositiveIntValue } from "./util/env.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -201,7 +202,13 @@ export async function beforeModelRun(): Promise<void> {
 /** Wrap a legacy base engine so every actual spawn passes the model-run gate. */
 export function withModelRunAdmission(engine: Engine): Engine {
   return async (opts: EngineRunOptions): Promise<EngineResult> => {
-    if (!opts.abortSignal?.aborted) await beforeModelRun();
+    if (!opts.abortSignal?.aborted) {
+      if ((opts.type === "claude" || opts.type === "codex") && opts.auth !== "api-key") {
+        const { assertQuotaAllowsSpawn } = await import("./quota_rest.ts");
+        await assertQuotaAllowsSpawn(opts.quotaRuntime ?? resolveQuotaRuntime(), opts);
+      }
+      await beforeModelRun();
+    }
     return engine(opts);
   };
 }
