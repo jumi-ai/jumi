@@ -631,7 +631,7 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
     let runners = runnersFor(opts);
     const originalRunners = [...runners];
     const logForHop = hop.logger ?? opts.logger;
-    const quotaNow = () => hop.quotaNowMs?.() ?? quotaRuntime.now();
+    const quotaNow = () => hop.quotaNowMs?.() ?? hop.cooldownNowMs?.() ?? quotaRuntime.now();
     const cooledUntil = (runner: QuotaRunnerLike): number | undefined => {
       const store = hop.runnerCooldowns;
       const name = runner.name ?? "";
