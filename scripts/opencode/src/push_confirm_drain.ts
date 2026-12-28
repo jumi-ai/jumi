@@ -1,12 +1,38 @@
 import type { ServiceConfig } from "./config.ts";
 import { logDiagnostic } from "./diagnostics.ts";
+import { githubRateLimitDelayMs } from "./github_rate_limit.ts";
 import type { ReviewApi } from "./ports.ts";
 import { pushConfirmExhaustedMessage } from "./push_confirm.ts";
+import { classifyPushPr } from "./push_confirm_pr.ts";
+import type { EnqueueResult } from "./queue.ts";
 import { enqueueReviewWithCiGate } from "./review_gate.ts";
-import { HEARTBEAT_MS, makeReclaimOwner, type ReviewJobStore } from "./review_jobs.ts";
+import { type EnqueueReviewOpts, HEARTBEAT_MS, makeReclaimOwner, type ReviewJobStore } from "./review_jobs.ts";
 import { upsertStickyComment } from "./sticky_comment.ts";
+import type { ReviewJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import { redactGitSecrets } from "./workspace.ts";
+
+/**
+ * Router drain for Jumi-pushed PR heads whose `synchronize` webhook may
+ * never settle the push-confirmation obligation (#895, recovery #1545).
+ *
+ * Each claimed row re-reads the PR and classifies it with the normalized
+ * defaults of `ci_wait_recovery.ts` (absent `draft` is false; missing
+ * decisive identity is inconclusive, never a mismatch):
+ * - confirmed close/merge or definitive ineligibility (allow/deny lists,
+ *   repository mode off, draft/WIP without opt-in): retire quietly;
+ * - head repository, branch and SHA all matching the recorded push, and
+ *   eligible: run the normal CI gate — but only after rechecking the lease
+ *   and generation immediately before queueing (\`PushConfirmFenceLostError\`
+ *   admits nothing when a newer push superseded this drain outcome);
+ * - a valid SHA mismatch on the recorded repository and branch: spend one
+ *   of four budget units, then warn once (sticky note + board sit);
+ * - anything inconclusive (failed reads including 404, malformed or
+ *   incomplete PR detail, unreadable eligibility evidence, gate/write
+ *   failures before durable admission): stay pending with backoff up to
+ *   30 minutes, honoring a stated GitHub rate-limit deadline beyond that,
+ *   and spend no mismatch budget.
+ */
 
 const PUSH_CONFIRM_NOTE_MARKER = "<!-- jumi-push-confirm -->";
 
@@ -24,10 +50,6 @@ function redactPushConfirmError(config: ServiceConfig, err: unknown): string {
     config.boardMcpKickToken,
   ];
   return redactGitSecrets(errorMessage(err), secrets).slice(0, 1000);
-}
-
-function isNotFoundError(err: unknown): boolean {
-  return /→ 404\b/.test(errorMessage(err));
 }
 
 function exhaustedNote(expectedSha: string, lastError: string | null): string {
@@ -50,6 +72,14 @@ interface ClaimedPushRow {
 }
 
 type RowOutcome = "completed" | "retried" | "blocked";
+
+/** The drain's lease/generation fence failed at admission time. */
+class PushConfirmFenceLostError extends Error {
+  constructor(coords: string, generation: number) {
+    super(`push confirm fence lost for ${coords} generation=${generation}`);
+    this.name = "PushConfirmFenceLostError";
+  }
+}
 
 export async function drainPushConfirm(
   store: ReviewJobStore,
@@ -102,155 +132,146 @@ async function processPushRow(
   const stopHeartbeat = (): void => {
     clearInterval(heartbeat);
   };
-  try {
-    let pr: Awaited<ReturnType<ReviewApi["getPR"]>>;
-    try {
-      pr = await api.getPR(row.owner, row.repo, row.prNumber);
-    } catch (err) {
-      stopHeartbeat();
-      if (isNotFoundError(err)) {
-        const settled = await pushConfirm.complete(row.owner, row.repo, row.prNumber, token, row.generation, now());
-        if (settled === "deleted") {
-          logger(`push confirm ${coords} PR not found, obligation dropped`);
-          return "completed";
-        }
-        logger(`push confirm ${settled} ${coords} generation=${row.generation}`);
-        return "retried";
-      }
-      await settlePushFail(store, api, config, logger, row, token, redactPushConfirmError(config, err), nowMsOverride);
-      return "retried";
-    }
-    stopHeartbeat();
-    if (pr.merged === true || pr.state === "closed") {
-      const settled = await pushConfirm.complete(row.owner, row.repo, row.prNumber, token, row.generation, now());
-      if (settled === "deleted") {
-        logger(`push confirm ${coords} PR closed, obligation dropped`);
-        return "completed";
-      }
-      logger(`push confirm ${settled} ${coords} generation=${row.generation}`);
-      return "retried";
-    }
-    const headSha = pr.head?.sha ?? "";
-    if (headSha === row.expectedSha) {
-      const receivedAt = new Date(now()).toISOString();
-      const job = {
-        delivery: `push-confirm:${row.generation}:${row.expectedSha}`,
-        owner: row.owner,
-        repo: row.repo,
-        prNumber: row.prNumber,
-        action: "synchronize",
-        headSha: row.expectedSha,
-        receivedAt,
-        ...(typeof pr.updated_at === "string" && pr.updated_at ? { prUpdatedAt: pr.updated_at } : {}),
-      };
-      try {
-        const result = await enqueueReviewWithCiGate(store, job, {
-          ciApi: api as never,
-          home: config.home,
-          logger,
-        });
-        logger(
-          `push confirm ${coords}@${row.expectedSha.slice(0, 12)} ${result.queued ? "queued" : "deduped"} ${result.key}`
-        );
-      } catch (err) {
-        await settlePushFail(
-          store,
-          api,
-          config,
-          logger,
-          row,
-          token,
-          redactPushConfirmError(config, err),
-          nowMsOverride
-        );
-        return "retried";
-      }
-      const settled = await pushConfirm.complete(row.owner, row.repo, row.prNumber, token, row.generation, now());
-      if (settled === "deleted") return "completed";
-      logger(`push confirm ${settled} ${coords} generation=${row.generation}`);
-      return "retried";
-    }
-    const message = pushConfirmExhaustedMessage(row.expectedSha);
-    const settled = await pushConfirm.fail(row.owner, row.repo, row.prNumber, token, row.generation, message, now());
-    if (settled === "exhausted") {
-      logDiagnostic(logger, "push_confirm_exhausted", {
-        owner: row.owner,
-        repo: row.repo,
-        pr: row.prNumber,
-        generation: row.generation,
-        expected: row.expectedSha,
-        actual: headSha,
-        reason: message,
-      });
-      await postExhaustedNote(api, config, logger, row, message);
-      try {
-        await store.sits.remember(row.owner, row.repo, row.prNumber, "push-unregistered");
-      } catch (err) {
-        logger(`push confirm sit failed ${coords}: ${errorMessage(err)}`);
-      }
-      return "blocked";
-    }
-    if (settled === "rearmed" || settled === "lost") {
-      logger(
-        `push confirm ${settled} ${coords} generation=${row.generation} expected=${row.expectedSha.slice(0, 12)} actual=${headSha.slice(0, 12)}`
-      );
-    } else {
-      logger(
-        `push confirm mismatch ${coords} expected=${row.expectedSha.slice(0, 12)} actual=${headSha.slice(0, 12)}, retrying`
-      );
-    }
-    return "retried";
-  } catch (err) {
-    stopHeartbeat();
-    logger(`push confirm failed ${coords}: ${errorMessage(err)}`);
-    try {
-      await settlePushFail(store, api, config, logger, row, token, redactPushConfirmError(config, err), nowMsOverride);
-    } catch {
-      // Best-effort: the row keeps its lease and is re-processed next tick.
-    }
-    return "retried";
-  } finally {
-    stopHeartbeat();
-  }
-}
 
-async function settlePushFail(
-  store: ReviewJobStore,
-  api: ReviewApi,
-  config: ServiceConfig,
-  logger: (message: string) => void,
-  row: ClaimedPushRow,
-  token: string,
-  message: string,
-  nowMsOverride?: number
-): Promise<void> {
-  const coords = `${row.owner}/${row.repo}#${row.prNumber}`;
-  const settled = await store.pushConfirm.fail(
-    row.owner,
-    row.repo,
-    row.prNumber,
-    token,
-    row.generation,
-    message,
-    nowMsOverride ?? Date.now()
-  );
-  if (settled === "exhausted") {
-    logDiagnostic(logger, "push_confirm_exhausted", {
+  const deferInconclusive = async (reason: string, err?: unknown): Promise<RowOutcome> => {
+    const message = err !== undefined ? redactPushConfirmError(config, err) : reason;
+    const settled = await pushConfirm.defer(
+      row.owner,
+      row.repo,
+      row.prNumber,
+      token,
+      row.generation,
+      message,
+      now(),
+      // GitHub only: `githubRateLimitDelayMs` returns undefined for
+      // non-rate-limit errors (e.g. a 404 merely carrying a reset header),
+      // so they keep the standard backoff instead of inheriting the reset.
+      err !== undefined && config.forge === "github" ? githubRateLimitDelayMs(err, now()) : undefined
+    );
+    if (settled === "rearmed" || settled === "lost") {
+      logger(`push confirm ${settled} ${coords} generation=${row.generation}`);
+    } else {
+      logger(`push confirm pending ${coords} generation=${row.generation}: ${reason}`);
+    }
+    return "retried";
+  };
+
+  const retireQuietly = async (reason: string): Promise<RowOutcome> => {
+    const settled = await pushConfirm.complete(row.owner, row.repo, row.prNumber, token, row.generation, now());
+    if (settled === "deleted") {
+      logger(`push confirm ${coords} ${reason}, obligation dropped`);
+      return "completed";
+    }
+    logger(`push confirm ${settled} ${coords} generation=${row.generation}`);
+    return "retried";
+  };
+
+  try {
+    let rawPr: unknown;
+    try {
+      rawPr = await api.getPR(row.owner, row.repo, row.prNumber);
+    } catch (err) {
+      return await deferInconclusive(`PR read failed: ${errorMessage(err)}`, err);
+    }
+    const outcome = await classifyPushPr(config, api, row, rawPr);
+    if (outcome.kind === "retire") return await retireQuietly(outcome.reason);
+    if (outcome.kind === "pending") return await deferInconclusive(outcome.reason, outcome.err);
+    if (outcome.kind === "mismatch") {
+      const message = pushConfirmExhaustedMessage(row.expectedSha);
+      const settled = await pushConfirm.fail(row.owner, row.repo, row.prNumber, token, row.generation, message, now());
+      if (settled === "exhausted") {
+        logDiagnostic(logger, "push_confirm_exhausted", {
+          owner: row.owner,
+          repo: row.repo,
+          pr: row.prNumber,
+          generation: row.generation,
+          expected: row.expectedSha,
+          actual: outcome.actualSha,
+          reason: message,
+        });
+        await postExhaustedNote(api, config, logger, row, message);
+        try {
+          await store.sits.remember(row.owner, row.repo, row.prNumber, "push-unregistered");
+        } catch (err) {
+          logger(`push confirm sit failed ${coords}: ${errorMessage(err)}`);
+        }
+        return "blocked";
+      }
+      if (settled === "rearmed" || settled === "lost") {
+        logger(
+          `push confirm ${settled} ${coords} generation=${row.generation} expected=${row.expectedSha.slice(0, 12)} actual=${outcome.actualSha.slice(0, 12)}`
+        );
+      } else {
+        logger(
+          `push confirm mismatch ${coords} expected=${row.expectedSha.slice(0, 12)} actual=${outcome.actualSha.slice(0, 12)}, retrying`
+        );
+      }
+      return "retried";
+    }
+
+    // Matched and eligible. Every forge read above (and inside the CI
+    // gate) is done by the time the fenced queue admits the review, so
+    // the lease/generation recheck in `enqueue` is the last word before
+    // queueing or parking: a newer push generation, a stolen lease, or an
+    // expired lease admits nothing for this SHA.
+    const job: ReviewJob = {
+      delivery: `push-confirm:${row.generation}:${row.expectedSha}`,
       owner: row.owner,
       repo: row.repo,
-      pr: row.prNumber,
-      generation: row.generation,
-      expected: row.expectedSha,
-      reason: message,
-    });
-    await postExhaustedNote(api, config, logger, row, message);
+      prNumber: row.prNumber,
+      action: "synchronize",
+      headSha: row.expectedSha,
+      receivedAt: new Date(now()).toISOString(),
+      ...(outcome.prUpdatedAt ? { prUpdatedAt: outcome.prUpdatedAt } : {}),
+    };
+    const fencedQueue = {
+      enqueue: async (queuedJob: ReviewJob, queuedOpts?: EnqueueReviewOpts): Promise<EnqueueResult> => {
+        const current = await pushConfirm.renew(
+          row.owner,
+          row.repo,
+          row.prNumber,
+          token,
+          row.generation,
+          config.leaseMs,
+          now()
+        );
+        if (!current) throw new PushConfirmFenceLostError(coords, row.generation);
+        return store.enqueue(queuedJob, queuedOpts);
+      },
+    };
+    let result: EnqueueResult;
     try {
-      await store.sits.remember(row.owner, row.repo, row.prNumber, "push-unregistered");
+      result = await enqueueReviewWithCiGate(fencedQueue, job, {
+        ciApi: api as never,
+        home: config.home,
+        logger,
+      });
     } catch (err) {
-      logger(`push confirm sit failed ${coords}: ${errorMessage(err)}`);
+      if (err instanceof PushConfirmFenceLostError) {
+        // Admit nothing and spend nothing: completing with the stale
+        // generation only rearms the newer generation's row.
+        const settled = await pushConfirm
+          .complete(row.owner, row.repo, row.prNumber, token, row.generation, now())
+          .catch(() => "lost" as const);
+        logger(`push confirm fence lost ${coords} generation=${row.generation} settled=${settled}`);
+        return "retried";
+      }
+      return await deferInconclusive(`CI gate failed before admission: ${errorMessage(err)}`, err);
     }
-  } else if (settled === "rearmed" || settled === "lost") {
-    logger(`push confirm ${settled} ${coords} generation=${row.generation}`);
+    logger(
+      `push confirm ${coords}@${row.expectedSha.slice(0, 12)} ${result.queued ? "queued" : "deduped"} ${result.key}`
+    );
+    return await retireQuietly("review admitted");
+  } catch (err) {
+    logger(`push confirm failed ${coords}: ${errorMessage(err)}`);
+    try {
+      return await deferInconclusive(redactPushConfirmError(config, err), err);
+    } catch {
+      // Best-effort: the row keeps its lease and is re-processed next tick.
+      return "retried";
+    }
+  } finally {
+    stopHeartbeat();
   }
 }
 

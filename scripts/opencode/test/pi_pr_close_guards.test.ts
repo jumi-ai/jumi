@@ -16,6 +16,7 @@ import {
 } from "../src/pi_pr_close.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import type { IssueApi } from "../src/ports.ts";
+import { MemoryPushConfirmStore } from "../src/push_confirm.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { processWorkerTick } from "../src/worker.ts";
 import { makeIssueJob, makeWorkerConfig } from "./fixtures.ts";
@@ -827,5 +828,116 @@ describe("pi publication close guards", () => {
         }
       );
     });
+  });
+});
+
+describe("guardAndPushPiWorkerBranch push-confirmation recording (#1545)", () => {
+  const OWNER = "kirmanak";
+  const REPO = "demo";
+  const PR = 19;
+  const BRANCH = "feature";
+  const REMOTE_SHA = "a".repeat(40);
+  const HEAD_SHA = "b".repeat(40);
+
+  function guardedOpts(run: (args: string[]) => Promise<string>, kind: string, extra: Record<string, unknown> = {}) {
+    return {
+      getPR: async () => openPr(REMOTE_SHA) as never,
+      owner: OWNER,
+      repo: REPO,
+      prNumber: PR,
+      kind,
+      jobHeadSha: REMOTE_SHA,
+      checkoutHeadSha: REMOTE_SHA,
+      log: () => undefined,
+      run: async (args: string[]) => run(args),
+      workdir: "/tmp",
+      branch: BRANCH,
+      skipPush: false,
+      ...extra,
+    };
+  }
+
+  function scriptedRun(hooks: { onPush?: () => Promise<void>; pushError?: Error; mergeBaseFails?: boolean } = {}) {
+    const pushes: string[][] = [];
+    const run = async (args: string[]): Promise<string> => {
+      if (args[0] === "rev-parse") return `${HEAD_SHA}\n`;
+      if (args[0] === "ls-remote") return `${REMOTE_SHA}\trefs/heads/${BRANCH}\n`;
+      if (args[0] === "merge-base") {
+        if (hooks.mergeBaseFails) throw new Error("not an ancestor");
+        return "";
+      }
+      if (args[0] === "push") {
+        pushes.push(args);
+        await hooks.onPush?.();
+        if (hooks.pushError) throw hooks.pushError;
+        return "";
+      }
+      return "";
+    };
+    return { run, pushes };
+  }
+
+  test.each(["follow-up", "conflict"])("%s records the outgoing SHA before the Git write", async (kind) => {
+    const store = new MemoryPushConfirmStore();
+    let confirmAtPush: string | undefined;
+    const { run, pushes } = scriptedRun({
+      onPush: async () => {
+        // Runs inside the push itself: the obligation must already exist.
+        confirmAtPush = await store.confirm(OWNER, REPO, PR, HEAD_SHA);
+      },
+    });
+    const result = await guardAndPushPiWorkerBranch(guardedOpts(run, kind, { pushConfirm: store }) as never);
+    expect(result).toEqual({ status: "pushed" });
+    expect(pushes).toHaveLength(1);
+    expect(confirmAtPush).toBe("confirmed");
+  });
+
+  test("a failed push propagates and discards only its own generation", async () => {
+    const store = new MemoryPushConfirmStore();
+    const pushError = new Error("push rejected");
+    const { run } = scriptedRun({ pushError });
+    let caught: unknown;
+    try {
+      await guardAndPushPiWorkerBranch(guardedOpts(run, "follow-up", { pushConfirm: store }) as never);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBe(pushError);
+    // The failed push's generation is gone; a same-SHA retry re-records.
+    expect(await store.confirm(OWNER, REPO, PR, HEAD_SHA)).toBe("unknown");
+    const retry = await store.request(OWNER, REPO, PR, HEAD_SHA, BRANCH, "retry-cause", Date.now());
+    expect(retry.generation).toBeGreaterThan(0);
+    expect(await store.confirm(OWNER, REPO, PR, HEAD_SHA)).toBe("confirmed");
+  });
+
+  test("skips and suppressed pushes create no obligation", async () => {
+    const store = new MemoryPushConfirmStore();
+    const skipped = scriptedRun({ mergeBaseFails: true });
+    const skipResult = await guardAndPushPiWorkerBranch(
+      guardedOpts(skipped.run, "conflict", { pushConfirm: store }) as never
+    );
+    expect(skipResult.status).toBe("skipped");
+    expect(await store.confirm(OWNER, REPO, PR, HEAD_SHA)).toBe("unknown");
+
+    const suppressed = scriptedRun();
+    const suppressedResult = await guardAndPushPiWorkerBranch(
+      guardedOpts(suppressed.run, "follow-up", { pushConfirm: store, skipPush: true }) as never
+    );
+    expect(suppressedResult).toEqual({ status: "pushed" });
+    expect(suppressed.pushes).toHaveLength(0);
+    expect(await store.confirm(OWNER, REPO, PR, HEAD_SHA)).toBe("unknown");
+  });
+
+  test("a failing confirmation store still permits the push", async () => {
+    const { run, pushes } = scriptedRun();
+    const badStore = {
+      request: async () => {
+        throw new Error("ledger down");
+      },
+      settle: async () => "deleted",
+    };
+    const result = await guardAndPushPiWorkerBranch(guardedOpts(run, "follow-up", { pushConfirm: badStore }) as never);
+    expect(result).toEqual({ status: "pushed" });
+    expect(pushes).toHaveLength(1);
   });
 });

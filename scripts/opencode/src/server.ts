@@ -80,6 +80,7 @@ import {
   releasePiShutdownLease,
 } from "./pi_shutdown_contract.ts";
 import { dueLeaseCurrent, handlePiVisibilityTickError } from "./pi_visibility_tick.ts";
+import { settlePushObligationForAdmittedJob } from "./push_confirm.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { isQuotaWaitError, type QuotaCooldown } from "./quota.ts";
 import { prepareQuotaRuntime } from "./quota_ledger.ts";
@@ -711,19 +712,10 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
           }
 
           const job = { ...validation, delivery };
-          try {
-            const { confirmPushFromPrRead } = await import("./push_confirm.ts");
-            await confirmPushFromPrRead(
-              deps.queue as unknown as { pushConfirm?: import("./push_confirm.ts").PushConfirmStore },
-              job.owner,
-              job.repo,
-              job.prNumber,
-              job.headSha,
-              logger
-            );
-          } catch {
-            // Best-effort: the drain re-reads the PR when the webhook is lost.
-          }
+          // A matching payload alone never settles a push-confirmation
+          // obligation (#1545): it settles only after a durable review row
+          // for this head is admitted below. A gate/enqueue failure before
+          // storage leaves the obligation pending for the drain.
           if (deps.getPR) {
             try {
               const pr = await deps.getPR(job.owner, job.repo, job.prNumber);
@@ -836,6 +828,7 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
                     logger(
                       `${parked.queued ? "queued" : "deduped"} ${parked.key} delivery=${delivery} strict-refresh-wait`
                     );
+                    await settlePushObligationForAdmittedJob(deps.queue as never, job, logger, parked.queued);
                     if (payload.action === "opened" && deps.worker) {
                       try {
                         const { enqueueTakeoverForOpenedPull } = await import("./takeover.ts");
@@ -893,6 +886,7 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
               : {}),
           });
           logger(`${result.queued ? "queued" : "deduped"} ${result.key} delivery=${delivery}`);
+          await settlePushObligationForAdmittedJob(deps.queue as never, job, logger, result.queued);
           if (payload.action === "opened" && deps.worker?.api) {
             // The review above already enqueued (or deduped on retry). A
             // transient takeover failure stays retryable without marking the
@@ -943,6 +937,12 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
         } catch (err) {
           if (isQueueUnavailable(err)) {
             logger(`queue unavailable: ${err.message}`);
+            return json(503, { error: "queue unavailable" });
+          }
+          if (isGithubRateLimitError(err) || isGithubRateLimitWaitError(err)) {
+            // The gate failed before durable admission: 503 invites a forge
+            // redelivery, and the push obligation stays pending for the drain.
+            logger(`forge rate limited: ${errorMessage(err)}`);
             return json(503, { error: "queue unavailable" });
           }
           if (isOwnerFileUnreadableError(err)) {

@@ -1,11 +1,19 @@
 import { describe, expect, test } from "bun:test";
 import {
+  attachGithubRateLimitInfo,
+  encodeGithubRateLimitMarker,
+  GITHUB_RATE_LIMIT_WAIT_BUDGET_MS,
+  GithubRateLimitWaitError,
+  githubRateLimitInfoFromParts,
+} from "../src/github_rate_limit.ts";
+import {
   abortRetryDeliveryFor,
   isAbortFailureText,
   isAbortRetryCandidateRow,
   isAbortRetryDelivery,
   recoverPiFollowupAbortsOnTick,
 } from "../src/pi_followup_abort_retry.ts";
+import { piFollowupAbortRateLimitDelayMs } from "../src/pi_followup_abort_schedule.ts";
 import { listDuePiFollowupAbortCandidates } from "../src/pi_followup_abort_store.ts";
 import { MemoryReviewJobStore, type ReviewJobRecord } from "../src/review_jobs.ts";
 
@@ -93,6 +101,56 @@ function greenForge(headSha: string) {
 function policy() {
   return { botUsername: BOT, home: "/tmp/jumi-home", forgeKind: "github", harnessMode: "pi" };
 }
+
+describe("pi followup abort rate-limit delay", () => {
+  const now = 1_700_000_000_000;
+  const limited = (headers: Record<string, string>, body = "rate limit exceeded"): Error =>
+    attachGithubRateLimitInfo(
+      new Error("GitHub API GET \u2192 403 : API rate limit exceeded"),
+      githubRateLimitInfoFromParts({ status: 403, headers, body, nowMs: now })
+    );
+
+  test("the latest stated deadline wins, with a one-minute fallback", () => {
+    // A later reset is not cut short by a short Retry-After, and vice versa.
+    expect(
+      piFollowupAbortRateLimitDelayMs(
+        limited({ remaining: "0", reset: String(Math.floor((now + 20 * 60_000) / 1000)), retryAfter: "60" }),
+        now
+      )
+    ).toBe(20 * 60_000);
+    expect(
+      piFollowupAbortRateLimitDelayMs(
+        limited({ remaining: "0", reset: String(Math.floor((now + 60_000) / 1000)), retryAfter: "1200" }),
+        now
+      )
+    ).toBe(1_200_000);
+    // A stated reset already in the past and a secondary limit without
+    // headers both fall back to the one-minute wait.
+    expect(
+      piFollowupAbortRateLimitDelayMs(
+        limited({ remaining: "0", reset: String(Math.floor((now - 60_000) / 1000)) }),
+        now
+      )
+    ).toBe(60_000);
+    expect(piFollowupAbortRateLimitDelayMs(limited({}, "secondary rate limit"), now)).toBe(60_000);
+    // Non-rate-limit errors stay distinct: no stated wait.
+    expect(piFollowupAbortRateLimitDelayMs(new Error("boom"), now)).toBeUndefined();
+  });
+
+  test("a pre-classified wait takes the later of its backoff and reset", () => {
+    const wait = new GithubRateLimitWaitError({
+      action: "requeue",
+      count: 1,
+      firstHitAt: now,
+      backoffMs: 120_000,
+      marker: encodeGithubRateLimitMarker(1, now, now + 600_000),
+      resetAtMs: now + 600_000,
+      budgetRemainingMs: GITHUB_RATE_LIMIT_WAIT_BUDGET_MS,
+    });
+    expect(piFollowupAbortRateLimitDelayMs(wait, now)).toBe(600_000);
+    expect(piFollowupAbortRateLimitDelayMs(wait, now + 500_000)).toBe(120_000);
+  });
+});
 
 describe("abort text helpers", () => {
   test("matches the saved abort and the retry delivery", () => {

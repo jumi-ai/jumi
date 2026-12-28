@@ -32,7 +32,7 @@ import { type OwnerGateInput, ownerGateFields } from "./owner_gate.ts";
 import { effectiveTrustedSenderLoginsWithOwner, loadOwnerTrustedSenders } from "./owner_trust.ts";
 import { senderCanSteer } from "./permissions.ts";
 import type { Forge } from "./ports.ts";
-import { discardPushObligationAfterFailedPush, recordPushObligationBeforePush } from "./push_confirm.ts";
+import { runRecordedPush } from "./push_confirm.ts";
 import { fallbackPolicyDeployment, resolveRepoPolicy } from "./repo_policy.ts";
 import {
   DEFAULT_AUTOMERGE_LABEL,
@@ -1795,32 +1795,12 @@ export async function pushClaimedBranchWithAutomergeRestore(
     input.prNumber,
     input.automergeRepos
   );
-  let pushGeneration: number | undefined;
-  try {
-    pushGeneration = await recordPushObligationBeforePush(
-      loop,
-      input.pushConfirm,
-      input.owner,
-      input.repo,
-      input.prNumber,
-      branch,
-      input.log
-    );
-  } catch {
-    pushGeneration = undefined;
-  }
-  try {
-    await pushClaimedBranch(loop, branch);
-  } catch (err) {
-    await discardPushObligationAfterFailedPush(
-      input.pushConfirm,
-      input.owner,
-      input.repo,
-      input.prNumber,
-      pushGeneration
-    );
-    throw err;
-  }
+  await runRecordedPush(
+    loop,
+    input.pushConfirm,
+    { owner: input.owner, repo: input.repo, prNumber: input.prNumber, branch, log: input.log },
+    () => pushClaimedBranch(loop, branch)
+  );
   await ensureAutomergeAfterPush({
     api: input.api,
     forgeKind: input.forgeKind,
