@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { buildBoardGroups } from "../src/board.ts";
 import { makeReviewApi } from "../src/forge_fake.ts";
+import { ModelRunLimitWaitError } from "../src/model_run_limit.ts";
 import { type PiCreditRuntime, piCreditHopCallbacks, piCreditRuntimeForJob } from "../src/pi_credit_flow.ts";
 import { runPiHop } from "../src/pi_hop.ts";
 import { PI_HOP_STALE_CREDIT_SETTLEMENT } from "../src/pi_hop_gate.ts";
@@ -437,6 +438,43 @@ describe("pi credit recovery runtime", () => {
       expect(thrown.untilMs).toBe(expiry + 60_000);
     }
     expect((await store.getPoolState("pool-a"))?.recoveryClaimUntilMs).toBe(expiry + 60_000);
+  });
+
+  test("a model-run admission refusal after the gate claimed releases the recovery claim", async () => {
+    const store = new MemoryPiPoolHoldStore();
+    const c = clock(1_000_000);
+    const expiry = await seedExpiredHold(store, "pool-a", c.now());
+    c.set(expiry);
+    const runtime = runtimeFor(store, "review", c.now);
+    let invoked = 0;
+    await expect(
+      runPiHop({
+        routes: ["route-a"],
+        catalog: catalog(),
+        deploymentAllowlist: ["route-a"],
+        scope: "public",
+        role: "review",
+        lease: { isLeaseHeld: () => true, isCancelled: () => false, isWorktreeSafe: () => true },
+        nowMs: c.now,
+        ...piCreditHopCallbacks(runtime),
+        admitAttempt: () => {
+          throw new ModelRunLimitWaitError({ limit: 1, dueAtMs: expiry + 60_000 });
+        },
+        invoke: () => {
+          invoked += 1;
+          return { kind: "ok", message: "done" };
+        },
+      })
+    ).rejects.toBeInstanceOf(ModelRunLimitWaitError);
+    expect(invoked).toBe(0);
+    // Released ambiguously (no streak advance): the pool is claimable again
+    // immediately instead of blocked by the stranded claim until its deadline.
+    const state = await store.getPoolState("pool-a");
+    expect(state?.recoveryClaimId).toBeUndefined();
+    expect(state?.recoveryClaimUntilMs).toBeUndefined();
+    expect(state?.heldUntilMs).toBe(expiry);
+    expect(state?.failedRecoveries).toBe(0);
+    expect(await runtimeFor(store, "implement", c.now).gateRoute(routeA)).toEqual({ kind: "proceed" });
   });
 
   test("success clears even when the job later fails locally", async () => {

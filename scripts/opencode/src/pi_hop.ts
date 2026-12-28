@@ -322,7 +322,17 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
       creditHeldUntil.set(route.fundingPool, gateAfterRetry.untilMs);
       continue;
     }
-    if (request.admitAttempt) await request.admitAttempt(route, { attemptIndex: index });
+    if (request.admitAttempt) {
+      try {
+        await request.admitAttempt(route, { attemptIndex: index });
+      } catch (err) {
+        // No model call runs on this route: release any recovery claim
+        // (the gate may have claimed it) instead of stranding it until its
+        // reservation deadline.
+        await settleOutcome(route, undefined, "provider-failure", false, { swallow: true });
+        throw err;
+      }
+    }
     // Fresh provider session per attempt: never replay opaque tool ids or
     // ambiguous side effects from a previous attempt.
     const sessionId = piHopSessionId(request.newSessionId);
