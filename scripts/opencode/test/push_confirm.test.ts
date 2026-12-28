@@ -1,14 +1,39 @@
 import { describe, expect, test } from "bun:test";
 import {
   discardPushObligationAfterFailedPush,
+  encodePushMarker,
   MemoryPushConfirmStore,
+  nextPushMarker,
   type PushConfirmStore,
+  parsePushMarker,
   recordPushObligationBeforePush,
 } from "../src/push_confirm.ts";
 
 function freshStore(): PushConfirmStore {
   return new MemoryPushConfirmStore();
 }
+
+describe("push-confirm retry marker", () => {
+  test("encodes one timestamp for both counters and round-trips", () => {
+    const marker = { mismatchCount: 2, retryCount: 5, firstAt: 123 };
+    expect(encodePushMarker(marker)).toBe("push-confirm:2:5:123");
+    expect(parsePushMarker("push-confirm:2:5:123")).toEqual(marker);
+    const first = nextPushMarker(undefined, "mismatch", 1_000);
+    expect(first).toEqual({ mismatchCount: 1, retryCount: 1, firstAt: 1_000 });
+    // The single firstAt anchor survives later failures of either kind.
+    expect(nextPushMarker(first, "inconclusive", 9_000)).toEqual({ mismatchCount: 1, retryCount: 2, firstAt: 1_000 });
+  });
+
+  test("legacy two-field and candidate four-field markers stay compatible", () => {
+    expect(parsePushMarker("push-confirm:3:1000")).toEqual({ mismatchCount: 0, retryCount: 3, firstAt: 1_000 });
+    expect(parsePushMarker("push-confirm:2:555:5:555")).toEqual({ mismatchCount: 2, retryCount: 5, firstAt: 555 });
+    expect(parsePushMarker("push-confirm:0:1000")).toBeUndefined();
+    expect(parsePushMarker("push-confirm:2:5")).toEqual({ mismatchCount: 0, retryCount: 2, firstAt: 5 });
+    expect(parsePushMarker("push-confirm:1:2:3:4:5")).toBeUndefined();
+    expect(parsePushMarker("other:1:2:3")).toBeUndefined();
+    expect(parsePushMarker(null)).toBeUndefined();
+  });
+});
 
 describe("MemoryPushConfirmStore contract", () => {
   test("superseded causes are pruned on bump so the cause table stays bounded", async () => {

@@ -40,17 +40,22 @@ import {
   type QueuedCiWaitPendingRow,
   type QueuedCiWaitScanOptions,
 } from "./ci_wait_row_store.ts";
-import { isDeniedRepoFullName } from "./gitea_admission.ts";
 import {
   githubRateLimitResetAtMs,
   githubRateLimitRetryAfterMs,
   isGithubRateLimitError,
   isGithubRateLimitWaitError,
 } from "./github_rate_limit.ts";
-import type { ActionJob, Check, Pull } from "./ports.ts";
-import { deriveRepoPolicy, fallbackPolicyDeployment, type RepoPolicy, resolveRepoPolicy } from "./repo_policy.ts";
-import { isRepoUnreadableMergedLoad, loadRepoSettings, REPO_MODE_OFF_REASON } from "./repo_settings.ts";
-import { skipReasonForDraft, skipReasonForPR } from "./review.ts";
+import type { ActionJob, Check } from "./ports.ts";
+import {
+  classifyPrLifecycle,
+  isRecord,
+  normalizedPrFields,
+  probeEligibilitySkipReason,
+  repositoryListsRejected,
+  resolveProbeRepoPolicy,
+  trimmedString,
+} from "./pr_probe.ts";
 import { CONFLICT_WAIT_PREFIX } from "./review_conflict.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import type { SkipLatchStore } from "./skip_latches.ts";
@@ -201,17 +206,6 @@ export interface CiWaitRecoveryResult {
   writeRetries: number;
 }
 
-type FreshPr = {
-  state?: unknown;
-  merged?: unknown;
-  merged_at?: unknown;
-  draft?: unknown;
-  title?: unknown;
-  mergeable?: unknown;
-  head?: { sha?: unknown; repo?: { full_name?: unknown } | null } | null;
-  base?: { ref?: unknown } | null;
-};
-
 type ProbeOutcome =
   | { action: "promote"; log: string }
   | { action: "absent"; log: string }
@@ -228,19 +222,6 @@ class InvalidCiEvidenceError extends Error {
     super(`invalid CI evidence: ${message}`);
     this.name = "InvalidCiEvidenceError";
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function trimmedString(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
-}
-
-function isMergedAt(value: unknown): boolean {
-  if (typeof value === "string") return value.trim() !== "";
-  return typeof value === "number" && Number.isFinite(value);
 }
 
 /** Delay a stated GitHub rate limit asks for (reset/Retry-After), if any. */
@@ -421,55 +402,6 @@ function deferOutcome(reason: string, err?: unknown, nowMs?: number, githubRateL
   return { action: "reschedule", log: reason, ...(delayMs !== undefined ? { delayMs } : {}) };
 }
 
-function rejectRepositoryPolicy(
-  policy: CiWaitRepositoryPolicy | undefined,
-  owner: string,
-  repo: string
-): string | undefined {
-  if (!policy) return undefined;
-  const full = `${owner}/${repo}`;
-  if (isDeniedRepoFullName(full, policy.deniedRepos)) return "repository not allowed";
-  const orgs = policy.allowedOrgs ?? [];
-  if (orgs.length > 0 && !orgs.includes("*") && !orgs.includes(owner)) return "repository not allowed";
-  const repos = policy.allowedRepos ?? [];
-  if (repos.length > 0 && !repos.includes(full)) return "repository not allowed";
-  return undefined;
-}
-
-function probePolicyApi(api: CiWaitRecoveryApi): {
-  getRepoFile?: (
-    owner: string,
-    repo: string,
-    path: string,
-    ref: string
-  ) => Promise<{ found: boolean; content?: string }>;
-  getRepo?: (owner: string, repo: string) => Promise<{ default_branch?: string }>;
-} {
-  const out: {
-    getRepoFile?: (
-      owner: string,
-      repo: string,
-      path: string,
-      ref: string
-    ) => Promise<{ found: boolean; content?: string }>;
-    getRepo?: (owner: string, repo: string) => Promise<{ default_branch?: string }>;
-  } = {};
-  if (typeof api.getRepoFile === "function") out.getRepoFile = api.getRepoFile.bind(api);
-  if (typeof api.getRepo === "function") {
-    const getRepo = api.getRepo.bind(api);
-    out.getRepo = async (owner: string, repo: string) => {
-      const info = await getRepo(owner, repo);
-      if (!isRecord(info)) return {};
-      return { ...(typeof info.default_branch === "string" ? { default_branch: info.default_branch } : {}) };
-    };
-  }
-  return out;
-}
-
-function fallbackProbePolicy(): Pick<RepoPolicy, "load" | "status" | "mode" | "reviewDrafts" | "ciGateWait"> {
-  return { load: { state: "missing" }, status: "missing", mode: "full", reviewDrafts: false, ciGateWait: "required" };
-}
-
 async function probeWaitingRow(
   row: QueuedCiWaitPendingRow,
   deps: CiWaitRecoveryDeps,
@@ -487,26 +419,22 @@ async function probeWaitingRow(
     return defer(`PR discovery failed: ${errorMessage(err)}`, err);
   }
   if (!isRecord(rawPr)) return defer("PR detail missing");
-  const pr = rawPr as FreshPr;
-  const state = trimmedString(pr.state).toLowerCase();
-  if (!state) return defer("PR state missing");
-  if (state === "closed") {
-    const merged = pr.merged === true || isMergedAt(pr.merged_at);
+  const fields = normalizedPrFields(rawPr);
+  const lifecycle = classifyPrLifecycle(fields);
+  if (lifecycle.kind === "incomplete") return defer(lifecycle.reason);
+  if (lifecycle.kind === "closed") {
     return {
       action: "settle",
       state: "cancelled",
-      reason: merged ? "PR is already merged" : "PR is closed",
-      log: merged ? "PR merged" : "PR closed",
+      reason: lifecycle.merged ? "PR is already merged" : "PR is closed",
+      log: lifecycle.merged ? "PR merged" : "PR closed",
     };
   }
-  if (state !== "open") return defer(`PR state uncertain: ${state}`);
-  if (pr.merged === true || isMergedAt(pr.merged_at)) {
+  if (lifecycle.kind === "merged") {
     return { action: "settle", state: "cancelled", reason: "PR is already merged", log: "PR merged" };
   }
-  if (pr.merged !== false) return defer("PR merged state missing");
 
-  const head = isRecord(pr.head) ? pr.head : undefined;
-  const liveSha = trimmedString(head?.sha);
+  const liveSha = fields.headSha;
   const storedSha = trimmedString(row.headSha);
   if (!liveSha || !storedSha) return defer("PR head identity missing");
   if (liveSha.toLowerCase() !== storedSha.toLowerCase()) {
@@ -517,90 +445,34 @@ async function probeWaitingRow(
       log: "PR head changed",
     };
   }
-  const headRepo = isRecord(head?.repo) ? head.repo : undefined;
-  const headRepoFullName = trimmedString(headRepo?.full_name);
-  if (!headRepoFullName) return defer("PR head repository identity missing");
-  const base = isRecord(pr.base) ? pr.base : undefined;
-  const baseRef = trimmedString(base?.ref);
+  if (!fields.headRepoFullName) return defer("PR head repository identity missing");
+  const baseRef = fields.baseRef;
   if (!baseRef) return defer("PR base ref missing");
-  if (typeof pr.title !== "string") return defer("PR title missing");
-  const title = pr.title;
+  if (typeof fields.title !== "string") return defer("PR title missing");
+  const title = fields.title;
   if (!title.trim()) return defer("PR title missing");
-  if (pr.draft !== undefined && pr.draft !== null && typeof pr.draft !== "boolean") {
+  if (fields.draft !== undefined && fields.draft !== null && typeof fields.draft !== "boolean") {
     return defer("PR draft field invalid");
   }
-  if (pr.mergeable !== undefined && pr.mergeable !== null && typeof pr.mergeable !== "boolean") {
+  if (fields.mergeable !== undefined && fields.mergeable !== null && typeof fields.mergeable !== "boolean") {
     return defer("PR mergeable field invalid");
   }
-  const draft = pr.draft === true;
+  const draft = fields.draft === true;
 
   const configPolicy = deps.repositoryPolicy ?? deps.policy;
-  const repoRejection = rejectRepositoryPolicy(configPolicy, row.owner, row.repo);
-  if (repoRejection) {
-    return { action: "settle", state: "skipped", reason: repoRejection, log: repoRejection };
+  if (repositoryListsRejected(configPolicy, row.owner, row.repo)) {
+    return { action: "settle", state: "skipped", reason: "repository not allowed", log: "repository not allowed" };
   }
 
-  let defaultBranch = "";
-  if (typeof api.getRepo === "function") {
-    let repoInfo: unknown;
-    try {
-      repoInfo = await api.getRepo(row.owner, row.repo);
-    } catch (err) {
-      return defer(`repository policy repo read failed: ${errorMessage(err)}`, err);
-    }
-    if (!isRecord(repoInfo)) return defer("repository policy repo detail missing");
-    defaultBranch = trimmedString(repoInfo.default_branch);
-  }
-  const policyRef = defaultBranch || baseRef;
-  let repoPolicy: Pick<RepoPolicy, "load" | "status" | "mode" | "reviewDrafts" | "ciGateWait">;
-  try {
-    if (typeof api.getRepo === "function") {
-      repoPolicy =
-        typeof api.getRepoFile === "function" || defaultBranch
-          ? await resolveRepoPolicy(
-              { api: probePolicyApi(api) as never, owner: row.owner, repo: row.repo, ref: policyRef },
-              fallbackPolicyDeployment(),
-              { onUnreadable: "throw", rethrowRateLimit: true }
-            )
-          : fallbackProbePolicy();
-    } else if (typeof api.getRepoFile === "function" && policyRef) {
-      // Minimal forges without getRepo cannot resolve owner baselines; read
-      // the repository file at the fresh PR's base ref directly. The stub
-      // getRepo returns no owner default branch so owner files stay `missing`.
-      const load = await loadRepoSettings(
-        { getRepoFile: api.getRepoFile.bind(api), getRepo: async () => ({}) },
-        row.owner,
-        row.repo,
-        policyRef,
-        { rethrowRateLimit: true }
-      );
-      repoPolicy = {
-        load,
-        status: load.state === "valid" ? "ok" : load.state,
-        ...deriveRepoPolicy(load, fallbackPolicyDeployment()),
-      };
-    } else {
-      repoPolicy = fallbackProbePolicy();
-    }
-  } catch (err) {
-    return defer(`repository policy unreadable: ${errorMessage(err)}`, err);
-  }
-  // Partial settings (an unreadable repository file falling back to owner or
-  // deployment defaults) must authorize neither promotion nor retirement.
-  if (repoPolicy.status === "unreadable" || isRepoUnreadableMergedLoad(repoPolicy.load)) {
-    return defer("repository policy unreadable; settings incomplete");
-  }
-  if (repoPolicy.mode === "off") {
-    return { action: "settle", state: "skipped", reason: REPO_MODE_OFF_REASON, log: REPO_MODE_OFF_REASON };
-  }
-  const draftSkip = skipReasonForDraft({ title, draft }, repoPolicy.reviewDrafts);
-  if (draftSkip) return { action: "settle", state: "skipped", reason: draftSkip, log: draftSkip };
-  const titleSkip = skipReasonForPR({ state: "open", merged: false, title } as Pull);
-  if (titleSkip) return { action: "settle", state: "skipped", reason: titleSkip, log: titleSkip };
-  if (pr.mergeable === false) {
+  const policyOutcome = await resolveProbeRepoPolicy(api, row.owner, row.repo, baseRef);
+  if (policyOutcome.kind === "pending") return defer(policyOutcome.reason, policyOutcome.err);
+  const repoPolicy = policyOutcome.policy;
+  const skip = probeEligibilitySkipReason(title, draft, repoPolicy);
+  if (skip) return { action: "settle", state: "skipped", reason: skip, log: skip };
+  if (fields.mergeable === false) {
     return { action: "conflict", log: "PR merge conflict deferral" };
   }
-  if (parseParkedWaitMarker(row.error)?.kind === "conflict" && pr.mergeable !== true) {
+  if (parseParkedWaitMarker(row.error)?.kind === "conflict" && fields.mergeable !== true) {
     return { action: "reschedule", log: "PR mergeability unknown" };
   }
 

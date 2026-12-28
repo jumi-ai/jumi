@@ -18,12 +18,16 @@ import { randomUUID } from "node:crypto";
  * they retry with backoff growing to a 30-minute cap, honoring a stated
  * GitHub rate-limit reset/Retry-After even beyond the cap.
  *
- * The retry marker carries both counters (`mismatch:retry`) so the two
- * budgets stay independent. Legacy two-field markers
+ * The retry marker carries both counters and one first-failure timestamp
+ * (`push-confirm:<mismatches>:<retries>:<firstAt>`) so the two budgets
+ * stay independent. Legacy two-field markers
  * (`push-confirm:<count>:<first>`, where the count conflated inconclusive
  * failures with mismatches) still parse: their count becomes the retry
  * count (preserving backoff timing) and the mismatch count restarts at
  * zero, so a legacy read-error history cannot spend the warning budget.
+ * The four-field candidate marker
+ * (`<mismatches>:<firstFailAt>:<retries>:<firstRetryAt>`, whose two
+ * timestamps were always equal) also still parses.
  *
  * Reuses the automerge-reconcile obligation pattern: one row per PR,
  * cause-idempotent requests, monotonic generations, lease + generation fence.
@@ -319,32 +323,48 @@ function causeKey(owner: string, repo: string, prNumber: number, causeId: string
 
 interface PushMarker {
   mismatchCount: number;
-  firstFailAt: number;
   retryCount: number;
-  firstRetryAt: number;
+  firstAt: number;
 }
 
 export function parsePushMarker(retryMarker: string | null): PushMarker | undefined {
   if (!retryMarker?.startsWith(PUSH_CONFIRM_MARKER_PREFIX)) return undefined;
   const parts = retryMarker.slice(PUSH_CONFIRM_MARKER_PREFIX.length).split(":");
-  const first = Number(parts[0]);
-  const firstAt = Number(parts[1]);
-  if (!Number.isFinite(first) || first < 0 || !Number.isFinite(firstAt)) return undefined;
-  if (parts.length >= 4) {
+  if (parts.length === 3) {
+    const mismatchCount = Number(parts[0]);
+    const retryCount = Number(parts[1]);
+    const firstAt = Number(parts[2]);
+    if (!Number.isFinite(mismatchCount) || mismatchCount < 0 || !Number.isFinite(retryCount) || retryCount < 0) {
+      return undefined;
+    }
+    if (!Number.isFinite(firstAt)) return undefined;
+    return { mismatchCount, retryCount, firstAt };
+  }
+  if (parts.length === 4) {
+    // Candidate four-field marker (`mismatches:firstFailAt:retries:firstRetryAt`):
+    // the two timestamps were always identical, so `firstAt` is the first.
+    const mismatchCount = Number(parts[0]);
+    const firstAt = Number(parts[1]);
     const retryCount = Number(parts[2]);
     const firstRetryAt = Number(parts[3]);
-    if (!Number.isFinite(retryCount) || retryCount < 0 || !Number.isFinite(firstRetryAt)) return undefined;
-    return { mismatchCount: first, firstFailAt: firstAt, retryCount, firstRetryAt };
+    if (!Number.isFinite(mismatchCount) || mismatchCount < 0 || !Number.isFinite(retryCount) || retryCount < 0) {
+      return undefined;
+    }
+    if (!Number.isFinite(firstAt) || !Number.isFinite(firstRetryAt)) return undefined;
+    return { mismatchCount, retryCount, firstAt };
   }
+  if (parts.length !== 2) return undefined;
   // Legacy `count:firstFailAt`: the single count conflated inconclusive
   // failures with mismatches. Keep it as the retry count (timing) and start
   // the mismatch budget at zero so read errors cannot spend it after deploy.
-  if (first < 1) return undefined;
-  return { mismatchCount: 0, firstFailAt: firstAt, retryCount: first, firstRetryAt: firstAt };
+  const count = Number(parts[0]);
+  const firstAt = Number(parts[1]);
+  if (!Number.isFinite(count) || count < 1 || !Number.isFinite(firstAt)) return undefined;
+  return { mismatchCount: 0, retryCount: count, firstAt };
 }
 
 export function encodePushMarker(marker: PushMarker): string {
-  return `${PUSH_CONFIRM_MARKER_PREFIX}${marker.mismatchCount}:${marker.firstFailAt}:${marker.retryCount}:${marker.firstRetryAt}`;
+  return `${PUSH_CONFIRM_MARKER_PREFIX}${marker.mismatchCount}:${marker.retryCount}:${marker.firstAt}`;
 }
 
 /** Backoff after the Nth retry (any kind): 1m doubling to the 30m cap. */
@@ -360,9 +380,8 @@ export function nextPushMarker(
 ): PushMarker {
   return {
     mismatchCount: (prev?.mismatchCount ?? 0) + (kind === "mismatch" ? 1 : 0),
-    firstFailAt: prev?.firstFailAt ?? nowMs,
     retryCount: (prev?.retryCount ?? 0) + 1,
-    firstRetryAt: prev?.firstRetryAt ?? nowMs,
+    firstAt: prev?.firstAt ?? nowMs,
   };
 }
 

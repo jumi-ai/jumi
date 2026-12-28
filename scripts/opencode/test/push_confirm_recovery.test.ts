@@ -16,15 +16,18 @@ import { reviewerRequest } from "./harness/webhook.ts";
 const BASE = 1_700_000_000_000;
 const DUE = BASE + PUSH_CONFIRM_DELAY_MS;
 const HEAD_SHA = "headsha";
+const HEAD_SHA_2 = "headsha2";
 const BRANCH = "feature";
+const H2_AT = BASE + 1_000;
+const H2_DUE = H2_AT + PUSH_CONFIRM_DELAY_MS;
 
-function synchronizePayload(branch: string, repository = makeRepo()) {
+function synchronizePayload(branch: string, repository = makeRepo(), sha: string = HEAD_SHA) {
   return makePayload({
     action: "synchronize",
     repository,
     pull_request: makePR({
       number: 7,
-      head: makeBranch({ ref: branch, sha: HEAD_SHA, repo: repository }),
+      head: makeBranch({ ref: branch, sha, repo: repository }),
       updated_at: "2026-05-23T00:00:01Z",
     }),
   });
@@ -47,7 +50,7 @@ function githubRateLimitError(resetAtMs: number, nowMs: number): Error {
   );
 }
 
-function greenDrainApi(branch: string) {
+function greenDrainApi(branch: string, sha: string = HEAD_SHA) {
   let prReads = 0;
   const api = {
     getPR: async () => {
@@ -55,7 +58,7 @@ function greenDrainApi(branch: string) {
       return makePR({
         number: 7,
         title: "Add feature",
-        head: makeBranch({ ref: branch, sha: HEAD_SHA, repo: makeRepo() }),
+        head: makeBranch({ ref: branch, sha, repo: makeRepo() }),
       });
     },
     listCommitStatuses: async () => [{ context: "build", state: "success" }],
@@ -80,8 +83,12 @@ function drainConfig(overrides: Partial<ServiceConfig> = {}): ServiceConfig {
 }
 
 /** Non-consuming peek: a 1ms lease on the claimed row proves it is pending. */
-async function expectObligationPending(store: MemoryReviewJobStore, expectedSha: string): Promise<void> {
-  const claimed = await store.pushConfirm.claimDue("peek", 1, 1, DUE);
+async function expectObligationPending(
+  store: MemoryReviewJobStore,
+  expectedSha: string,
+  atMs: number = DUE
+): Promise<void> {
+  const claimed = await store.pushConfirm.claimDue("peek", 1, 1, atMs);
   expect(claimed).toHaveLength(1);
   expect(claimed[0]?.expectedSha).toBe(expectedSha);
 }
@@ -251,5 +258,100 @@ describe("push-confirmation receiver recovery (#1545)", () => {
     });
     expect(drained.claimed).toBe(0);
     expect(prReads()).toBe(0);
+  });
+
+  // Counterexample (#1545): H is pushed and recorded, then the same caller
+  // pushes H2 before H's webhook is (re)delivered. The stale H event must
+  // not enqueue an H review, settle H2's obligation, or warn — and H2 must
+  // still be recoverable by the drain with no further event.
+  test("Gitea: replaying H's synchronize while H2 is live enqueues no H review and H2 stays recoverable", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.pushConfirm.request("kirmanak", "demo", 7, HEAD_SHA, BRANCH, "cause-h", BASE);
+    const h2 = await store.pushConfirm.request("kirmanak", "demo", 7, HEAD_SHA_2, BRANCH, "cause-h2", H2_AT);
+    expect(h2.status).toBe("bumped");
+    const handler = createFetchHandler(makeConfig(), {
+      queue: store as never,
+      logger: () => undefined,
+      getPR: async () => makePR({ number: 7, head: makeBranch({ ref: BRANCH, sha: HEAD_SHA_2, repo: makeRepo() }) }),
+    });
+    const replay = await handler(
+      await reviewerRequest(synchronizePayload(BRANCH), { delivery: "delivery-stale-h-gitea" })
+    );
+    expect(replay.status).toBe(202);
+    expect(await responseJson(replay)).toMatchObject({ queued: false });
+    expect(await store.listRowsForNumber("kirmanak", "demo", 7, 10)).toEqual([]);
+    expect(await store.pushConfirm.listExhausted(10)).toEqual([]);
+    expect(await store.sits.get("kirmanak", "demo", 7)).toBeUndefined();
+    await expectObligationPending(store, HEAD_SHA_2, H2_DUE);
+
+    const { api } = greenDrainApi(BRANCH, HEAD_SHA_2);
+    const drained = await drainPushConfirm(store, api as never, drainConfig(), () => undefined, 50, {
+      nowMs: H2_DUE + 60_000,
+    });
+    expect(drained.completed).toBe(1);
+    const rows = await store.listRowsForNumber("kirmanak", "demo", 7, 10);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.headSha).toBe(HEAD_SHA_2);
+    expect(await store.pushConfirm.confirm("kirmanak", "demo", 7, HEAD_SHA_2)).toBe("unknown");
+    expect(await store.pushConfirm.listExhausted(10)).toEqual([]);
+    expect(await store.sits.get("kirmanak", "demo", 7)).toBeUndefined();
+  });
+
+  test("GitHub: replaying H's synchronize while H2 is live enqueues no H review and H2 stays recoverable", async () => {
+    const store = new MemoryReviewJobStore();
+    const branch = "jumi/issue-12-fix";
+    await store.pushConfirm.request("kirmanak", "demo", 7, HEAD_SHA, branch, "cause-h", BASE);
+    const h2 = await store.pushConfirm.request("kirmanak", "demo", 7, HEAD_SHA_2, branch, "cause-h2", H2_AT);
+    expect(h2.status).toBe("bumped");
+    const githubRepo = makeRepo({
+      html_url: "https://github.com/kirmanak/demo",
+      clone_url: "https://github.com/kirmanak/demo.git",
+    });
+    const policy = githubWebhookPolicy({
+      webhookSecret: "webhook-secret",
+      maxWebhookBytes: 1_048_576,
+      allowedOrgs: ["kirmanak"],
+      allowedRepos: [],
+      botUsername: "kirmanak-jumi[bot]",
+    });
+    const ciApi = {
+      getBranch: async () => ({ enableStatusCheck: false, requiredContexts: [] }),
+      listCommitStatuses: async () => [{ context: "build", state: "success" }],
+      listCheckRuns: async () => [],
+      listActionJobs: async () => [],
+      getActionJobLogs: async () => "",
+    };
+    const deps = {
+      review: store,
+      ciApi,
+      logger: () => undefined,
+      getPR: async () => ({ head: { sha: HEAD_SHA_2 } }),
+    };
+    const raw = encodeJson(synchronizePayload(branch, githubRepo));
+    const replay = await handleGithubWebhookEvent(
+      raw,
+      "pull_request",
+      "delivery-stale-h-github",
+      policy,
+      deps as never
+    );
+    expect(replay.status).toBe(202);
+    expect(await responseJson(replay)).toMatchObject({ queued: false });
+    expect(await store.listRowsForNumber("kirmanak", "demo", 7, 10)).toEqual([]);
+    expect(await store.pushConfirm.listExhausted(10)).toEqual([]);
+    expect(await store.sits.get("kirmanak", "demo", 7)).toBeUndefined();
+    await expectObligationPending(store, HEAD_SHA_2, H2_DUE);
+
+    const { api } = greenDrainApi(branch, HEAD_SHA_2);
+    const drained = await drainPushConfirm(store, api as never, drainConfig({ forge: "github" }), () => undefined, 50, {
+      nowMs: H2_DUE + 60_000,
+    });
+    expect(drained.completed).toBe(1);
+    const rows = await store.listRowsForNumber("kirmanak", "demo", 7, 10);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.headSha).toBe(HEAD_SHA_2);
+    expect(await store.pushConfirm.confirm("kirmanak", "demo", 7, HEAD_SHA_2)).toBe("unknown");
+    expect(await store.pushConfirm.listExhausted(10)).toEqual([]);
+    expect(await store.sits.get("kirmanak", "demo", 7)).toBeUndefined();
   });
 });

@@ -3,6 +3,30 @@ import { PgReviewJobStore } from "../src/review_jobs.ts";
 import type { SqlClient } from "../src/sql_client.ts";
 import { describePg, openTestSqlClient, pgDatabaseUrl } from "./pg.ts";
 
+function epochMs(value: unknown): number | null {
+  if (value == null) return null;
+  if (value instanceof Date) return value.getTime();
+  const parsed = typeof value === "string" ? Date.parse(value) : Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+async function pushRowState(sql: SqlClient, prNumber: number) {
+  const rows = (await sql.unsafe(
+    `SELECT generation, expected_sha, retry_marker, lease_token, leased_until, next_attempt_at
+     FROM push_confirm WHERE owner = 'o' AND repo = 'r' AND pr_number = $1`,
+    [prNumber]
+  )) as Array<Record<string, unknown>>;
+  const row = rows[0]!;
+  return {
+    generation: Number(row.generation),
+    expectedSha: String(row.expected_sha),
+    retryMarker: row.retry_marker == null ? null : String(row.retry_marker),
+    leaseToken: row.lease_token == null ? null : String(row.lease_token),
+    leasedUntilMs: epochMs(row.leased_until),
+    nextAttemptAtMs: epochMs(row.next_attempt_at),
+  };
+}
+
 describePg("PgPushConfirmStore against real postgres", () => {
   let sql!: SqlClient;
   let store!: PgReviewJobStore;
@@ -94,6 +118,58 @@ describePg("PgPushConfirmStore against real postgres", () => {
     expect((await sub.claimDue("tok-late", 60_000, 10, cappedAt + 40 * 60_000)).length).toBe(1);
   });
 
+  test("new push bumps generation and resets budget; stale fail/defer/complete rearm the new row", async () => {
+    const sub = store.pushConfirm;
+    // One PR per stale operation: a rearmed holder's lease is cleared, so
+    // the same stale token cannot rearm twice in one scenario.
+    let pr = 17;
+    for (const op of ["fail", "defer", "complete"] as const) {
+      const a = await sub.request("o", "r", pr, "sha-a", "branch", `cause-a-${pr}`, 1_000);
+      expect(a.status).toBe("created");
+      const dueA = 1_000 + 180_000;
+      const first = (await sub.claimDue(`tok-first-${pr}`, 60_000, 10, dueA)).find((row) => row.prNumber === pr)!;
+      // Spend one mismatch so the bump below must prove the marker reset.
+      expect(await sub.fail("o", "r", pr, `tok-first-${pr}`, first.generation, "mismatch", dueA)).toBe("retry");
+      const heldAt = dueA + 60_000;
+      const held = (await sub.claimDue(`tok-old-${pr}`, 120_000, 10, heldAt)).find((row) => row.prNumber === pr)!;
+      expect(held.generation).toBe(a.generation);
+      expect(held.retryMarker).not.toBeNull();
+      const bumpedAt = heldAt + 10_000;
+      const b = await sub.request("o", "r", pr, "sha-b", "branch", `cause-b-${pr}`, bumpedAt);
+      expect(b.status).toBe("bumped");
+      expect(b.generation).toBeGreaterThan(a.generation);
+      const afterBump = await pushRowState(sql, pr);
+      expect(afterBump.generation).toBe(b.generation);
+      expect(afterBump.expectedSha).toBe("sha-b");
+      expect(afterBump.retryMarker).toBeNull();
+      expect(afterBump.nextAttemptAtMs).toBe(bumpedAt + 180_000);
+      // The pre-bump holder is now stale: its terminal/reschedule calls
+      // must rearm (clear lease, make sha-b due now), never settle,
+      // exhaust, or reschedule the newer generation.
+      const staleAt = bumpedAt + 10_000;
+      const stale =
+        op === "fail"
+          ? await sub.fail("o", "r", pr, `tok-old-${pr}`, a.generation, "stale mismatch", staleAt)
+          : op === "defer"
+            ? await sub.defer("o", "r", pr, `tok-old-${pr}`, a.generation, "stale read failed", staleAt)
+            : await sub.complete("o", "r", pr, `tok-old-${pr}`, a.generation, staleAt);
+      expect(stale).toBe("rearmed");
+      const rearmed = await pushRowState(sql, pr);
+      expect(rearmed.generation).toBe(b.generation);
+      expect(rearmed.expectedSha).toBe("sha-b");
+      expect(rearmed.retryMarker).toBeNull();
+      expect(rearmed.leaseToken).toBeNull();
+      expect(rearmed.leasedUntilMs).toBeNull();
+      expect(rearmed.nextAttemptAtMs).toBe(staleAt);
+      expect(await sub.listExhausted(10)).toEqual([]);
+      const reclaimed = (await sub.claimDue(`tok-new-${pr}`, 60_000, 10, staleAt)).find((row) => row.prNumber === pr)!;
+      expect(reclaimed.generation).toBe(b.generation);
+      expect(reclaimed.expectedSha).toBe("sha-b");
+      expect(reclaimed.retryMarker).toBeNull();
+      pr++;
+    }
+  });
+
   test("legacy two-field retry markers stay compatible and spend no mismatch budget", async () => {
     const sub = store.pushConfirm;
     await sub.request("o", "r", 7, "sha-a", "branch", "sha-a", 1_000);
@@ -108,6 +184,6 @@ describePg("PgPushConfirmStore against real postgres", () => {
     expect(await sub.listExhausted(10)).toEqual([]);
     expect(await sub.claimDue("peek", 60_000, 10, due + 60_000)).toEqual([]);
     const later = (await sub.claimDue("tok-later", 60_000, 10, due + 500_000))[0]!;
-    expect(later.retryMarker).toContain(":4:");
+    expect(later.retryMarker).toBe("push-confirm:1:4:1000");
   });
 });
