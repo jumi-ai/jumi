@@ -243,7 +243,8 @@ function isMergedAt(value: unknown): boolean {
   return typeof value === "number" && Number.isFinite(value);
 }
 
-function githubLimitDelayMs(err: unknown, nowMs: number): number | undefined {
+/** Delay a stated GitHub rate limit asks for (reset/Retry-After), if any. */
+export function githubLimitDelayMs(err: unknown, nowMs: number): number | undefined {
   if (isGithubRateLimitWaitError(err)) {
     const resetDelay = err.resetAtMs != null ? Math.max(0, err.resetAtMs - nowMs) : 0;
     const wait = Math.max(Number.isFinite(err.backoffMs) ? err.backoffMs : 0, resetDelay);

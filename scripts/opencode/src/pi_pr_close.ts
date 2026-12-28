@@ -1,6 +1,11 @@
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
 import type { PiResolvedRoute } from "./pi_profiles.ts";
 import type { Pull } from "./ports.ts";
+import {
+  discardPushObligationAfterFailedPush,
+  type PushConfirmStore,
+  recordPushObligationBeforePush,
+} from "./push_confirm.ts";
 import { errorMessage } from "./util/error.ts";
 import { PR_CLOSED_OBSOLETE_REASON, PR_MERGED_OBSOLETE_REASON } from "./worker_pr_close.ts";
 
@@ -138,6 +143,15 @@ export async function guardAndPushPiWorkerBranch(
     workdir: string;
     branch: string;
     skipPush: boolean;
+    /**
+     * Durable push-confirmation obligation for existing-PR pushes (#1545):
+     * recorded after every skip-producing guard check and immediately
+     * before the Git write, like the legacy follow-up/conflict push.
+     * Skips and suppressed pushes create nothing; a failed push discards
+     * only its own generation and propagates. A missing or failing store
+     * still permits the push.
+     */
+    pushConfirm?: PushConfirmStore | undefined;
   }
 ): Promise<{ status: "pushed" } | { status: "skipped"; reason: string }> {
   if (opts.kind !== "implement" && opts.prNumber !== undefined) {
@@ -164,7 +178,37 @@ export async function guardAndPushPiWorkerBranch(
   } catch {
     return { status: "skipped", reason: "PR head changed from " + opts.branch + " tip to " + remoteHead };
   }
-  await opts.run(["push", "--force-with-lease=" + opts.branch + ":" + remoteHead, "origin", opts.branch], opts.workdir);
+  const pushGeneration =
+    opts.kind !== "implement" && opts.prNumber !== undefined
+      ? await recordPushObligationBeforePush(
+          {
+            runConfiguredGit: (args, gitOpts) => opts.run(args, gitOpts.cwd),
+            worktree: opts.workdir,
+            env: {},
+          },
+          opts.pushConfirm,
+          opts.owner,
+          opts.repo,
+          opts.prNumber,
+          opts.branch,
+          opts.log
+        )
+      : undefined;
+  try {
+    await opts.run(
+      ["push", "--force-with-lease=" + opts.branch + ":" + remoteHead, "origin", opts.branch],
+      opts.workdir
+    );
+  } catch (err) {
+    await discardPushObligationAfterFailedPush(
+      opts.pushConfirm,
+      opts.owner,
+      opts.repo,
+      opts.prNumber ?? 0,
+      pushGeneration
+    );
+    throw err;
+  }
   return { status: "pushed" };
 }
 

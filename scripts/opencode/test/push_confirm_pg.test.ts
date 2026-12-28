@@ -56,10 +56,46 @@ describePg("PgPushConfirmStore against real postgres", () => {
       const status = await sub.fail("o", "r", 7, `tok-${attempt}`, claimed[0]!.generation, "mismatch", now);
       if (attempt < 4) expect(status).toBe("retry");
       else expect(status).toBe("exhausted");
-      now += 200_000;
+      now += 2_000_000;
     }
     const exhausted = await sub.listExhausted(10);
     expect(exhausted.length).toBe(1);
     expect(exhausted[0]?.expectedSha).toBe("sha-a");
+  });
+
+  test("defer retries without spending the mismatch budget and honours a stated delay", async () => {
+    const sub = store.pushConfirm;
+    await sub.request("o", "r", 7, "sha-a", "branch", "sha-a", 1_000);
+    let now = 1_000 + 180_000;
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      const claimed = await sub.claimDue(`defer-${attempt}`, 60_000, 10, now);
+      expect(claimed.length).toBe(1);
+      expect(await sub.defer("o", "r", 7, `defer-${attempt}`, claimed[0]!.generation, "read failed", now)).toBe(
+        "retry"
+      );
+      now += 2_000_000;
+    }
+    expect(await sub.listExhausted(10)).toEqual([]);
+    const claimed = (await sub.claimDue("tok-delay", 60_000, 10, now))[0]!;
+    expect(await sub.defer("o", "r", 7, "tok-delay", claimed.generation, "limited", now, 20 * 60_000)).toBe("retry");
+    expect(await sub.claimDue("peek", 60_000, 10, now + 19 * 60_000)).toEqual([]);
+    expect((await sub.claimDue("tok-late", 60_000, 10, now + 20 * 60_000)).length).toBe(1);
+  });
+
+  test("legacy two-field retry markers stay compatible and spend no mismatch budget", async () => {
+    const sub = store.pushConfirm;
+    await sub.request("o", "r", 7, "sha-a", "branch", "sha-a", 1_000);
+    // A pre-#1545 row: one conflated counter at 3 (legacy read failures).
+    await sql.unsafe(`UPDATE push_confirm SET retry_marker = 'push-confirm:3:1000'`);
+    const due = 1_000 + 180_000;
+    const claimed = (await sub.claimDue("tok-legacy", 60_000, 10, due))[0]!;
+    expect(claimed.retryMarker).toBe("push-confirm:3:1000");
+    // One real mismatch must not exhaust: the legacy count is retry timing
+    // only, so the mismatch budget starts fresh.
+    expect(await sub.fail("o", "r", 7, "tok-legacy", claimed.generation, "mismatch", due)).toBe("retry");
+    expect(await sub.listExhausted(10)).toEqual([]);
+    expect(await sub.claimDue("peek", 60_000, 10, due + 60_000)).toEqual([]);
+    const later = (await sub.claimDue("tok-later", 60_000, 10, due + 500_000))[0]!;
+    expect(later.retryMarker).toContain(":4:");
   });
 });

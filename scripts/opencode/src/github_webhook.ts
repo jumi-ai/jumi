@@ -22,6 +22,7 @@ import type { ForgeKind } from "./forge.ts";
 import { forgeCapabilities } from "./forge_capabilities.ts";
 import { isWipOrDraft } from "./gitea_issues.ts";
 import { githubInstallationFromPayload } from "./github_auth.ts";
+import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import {
   blockedIssueJobsToEnqueue,
   enqueueEligibleBlockedIssue,
@@ -34,6 +35,7 @@ import {
 } from "./issue_webhook.ts";
 import { isReleaseCandidateSkipReason, tryReleaseMaintainerHold } from "./maintainer_hold_release.ts";
 import { normalizeBlankTrustedSenders, withIssueAuthorPermission } from "./permissions.ts";
+import { settlePushObligationAfterReviewAdmission } from "./push_confirm.ts";
 import { isPiCleanSkipEnabled } from "./push_conflict_clean_skip.ts";
 import { parsePushPayload, shouldEnqueuePushConflicts } from "./push_webhook.ts";
 import type { EnqueueResult } from "./queue.ts";
@@ -796,15 +798,10 @@ export async function handleGithubWebhookEvent(
           return skipped(validation.skip, logger);
         }
         const job = { ...validation, delivery };
-        try {
-          const { confirmPushFromPrRead } = await import("./push_confirm.ts");
-          const store = (deps.review ?? deps.worker?.queue) as unknown as {
-            pushConfirm?: import("./push_confirm.ts").PushConfirmStore;
-          };
-          await confirmPushFromPrRead(store, job.owner, job.repo, job.prNumber, job.headSha, logger);
-        } catch {
-          // Best-effort: the drain re-reads the PR when the webhook is lost.
-        }
+        // A matching payload alone never settles a push-confirmation
+        // obligation (#1545): it settles only after a durable review row
+        // for this head is admitted below. A gate/enqueue failure before
+        // storage leaves the obligation pending for the drain.
         if (deps.getPR) {
           try {
             const pr = await deps.getPR(job.owner, job.repo, job.prNumber);
@@ -948,6 +945,17 @@ export async function handleGithubWebhookEvent(
                     logger(
                       `${parked.queued ? "queued" : "deduped"} ${parked.key} delivery=${delivery} strict-refresh-wait`
                     );
+                    await settlePushObligationAfterReviewAdmission(
+                      deps.review as never,
+                      job.owner,
+                      job.repo,
+                      job.prNumber,
+                      job.headSha,
+                      logger,
+                      {
+                        admitted: parked.queued,
+                      }
+                    );
                     if (parked.queued) {
                       const cleared = await clearGithubSit(
                         reviewSitsFor(deps),
@@ -995,6 +1003,17 @@ export async function handleGithubWebhookEvent(
             : {}),
         });
         logger(`${result.queued ? "queued" : "deduped"} ${result.key} delivery=${delivery}`);
+        await settlePushObligationAfterReviewAdmission(
+          deps.review as never,
+          job.owner,
+          job.repo,
+          job.prNumber,
+          job.headSha,
+          logger,
+          {
+            admitted: result.queued,
+          }
+        );
         if (result.queued) {
           const cleared = await clearGithubSit(reviewSitsFor(deps), job.owner, job.repo, job.prNumber, logger);
           if (cleared) return cleared;
@@ -1025,6 +1044,12 @@ export async function handleGithubWebhookEvent(
       } catch (err) {
         if (isQueueUnavailable(err)) {
           logger(`queue unavailable: ${err.message}`);
+          return json(503, { error: "queue unavailable" });
+        }
+        if (isGithubRateLimitError(err) || isGithubRateLimitWaitError(err)) {
+          // The gate failed before durable admission: 503 invites a forge
+          // redelivery, and the push obligation stays pending for the drain.
+          logger(`forge rate limited: ${errorMessage(err)}`);
           return json(503, { error: "queue unavailable" });
         }
         if (isOwnerFileUnreadableError(err)) {

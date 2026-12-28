@@ -1208,6 +1208,97 @@ describe("pi worker ticks", () => {
     );
   });
 
+  test("pi follow-up records the landed SHA in the push-confirmation obligation", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const beforeSha = gitOut(bare!, ["rev-parse", "feature"]);
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(makeIssueJob({ mode: "follow-up", prNumber: 19, headSha: "abc123" }));
+        const api = makeIssueApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+          }),
+          getPR: async () => ({
+            number: 19,
+            title: "t",
+            body: "b",
+            state: "open",
+            html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+            user: { login: "alice" },
+            head: { ref: "feature", sha: "abc123", repo: { full_name: "kirmanak/demo", clone_url: "x" } },
+            base: { ref: "main", sha: "basesha" },
+            merged: false,
+            created_at: "",
+            updated_at: "",
+          }),
+          // A red check on the live head is the follow-up's work signal:
+          // without it the gate settles the job as a no-op before the session.
+          listCommitStatuses: async (_owner: string, _repo: string, sha: string) =>
+            String(sha) === "abc123"
+              ? [{ id: 1, context: "checks", status: "failure" }]
+              : [{ id: 2, context: "checks", status: "success" }],
+          listCheckRuns: async () => [],
+          listActionJobs: async (_owner: string, _repo: string, filter?: unknown) =>
+            (filter as { headSha?: string } | undefined)?.headSha === "abc123"
+              ? [{ id: 9, name: "checks", head_sha: "abc123", status: "completed", conclusion: "failure" }]
+              : [],
+          getActionJobLogs: async () => "boom",
+          listIssueComments: async () => [],
+          listPullReviews: async () => [],
+          listPullReviewComments: async () => [],
+        });
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const steps: Array<{ tool: string; args: Record<string, unknown> }> = [
+          { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
+          { tool: "jumi_set_pr_body", args: { markdown: "follow-up notes" } },
+          { tool: "jumi_set_handoff", args: { notes: "done" } },
+        ];
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: piDeployment(),
+            piSeams: {
+              ...loopbackSeams(steps),
+              prepareCheckout: async (workdir) => {
+                await rm(workdir, { recursive: true, force: true });
+                git(process.cwd(), ["clone", "-q", bare!, workdir]);
+                git(workdir, ["checkout", "-qB", "feature", "origin/feature"]);
+                return {
+                  branch: "feature",
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  cleanup: async () => undefined,
+                };
+              },
+            },
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        const row = await store.get(1);
+        expect(row?.piOutcome).toBe("ok");
+        const landedSha = gitOut(bare!, ["rev-parse", "feature"]);
+        expect(landedSha).not.toBe(beforeSha);
+        expect(gitOut(bare!, ["show", "feature:app.txt"])).toContain("fixed");
+        // The obligation recorded for this push names the SHA that landed,
+        // not the head the job started from.
+        expect(await store.pushConfirm.confirm("kirmanak", "demo", 19, beforeSha)).toBe("mismatch");
+        expect(await store.pushConfirm.confirm("kirmanak", "demo", 19, landedSha)).toBe("confirmed");
+      }
+    );
+  });
+
   test("pi conflict resolves a real divergent merge and pushes a merge commit", async () => {
     restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
@@ -1285,6 +1376,9 @@ describe("pi worker ticks", () => {
         const content = gitOut(bare!, ["show", "feature:app.txt"], gitEnv);
         expect(content).not.toContain("<<<<<<<");
         expect(content).toContain("resolved");
+        // The guarded conflict push recorded its landed merge SHA (#1545).
+        const landedSha = gitOut(bare!, ["rev-parse", "feature"], gitEnv);
+        expect(await store.pushConfirm.confirm("kirmanak", "demo", 19, landedSha)).toBe("confirmed");
       }
     );
   });

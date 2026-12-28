@@ -100,6 +100,7 @@ import {
   prepareFollowUpPrVisibility,
   prepareReviewPrVisibility,
 } from "./pi_visibility_admission.ts";
+import { pushConfirmForJobOpts } from "./push_confirm.ts";
 
 export { piChainAdmitsPrivateScope, piScopeRefusalReason };
 
@@ -2756,6 +2757,7 @@ async function publishPiWorkerRelease(
       workdir,
       branch: release.branch,
       skipPush: opts.seams?.skipPush === true,
+      pushConfirm: pushConfirmForJobOpts(opts as never),
     });
     if (published.status === "skipped") {
       await opts.savePi({ kind: "skip", reason: published.reason, piAttempt: opts.stamp });

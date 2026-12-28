@@ -1,18 +1,42 @@
 import { describe, expect, test } from "bun:test";
 import type { ServiceConfig } from "../src/config.ts";
+import {
+  attachGithubRateLimitInfo,
+  githubRateLimitInfoFromParts,
+  normalizeGithubRateLimitHeaders,
+} from "../src/github_rate_limit.ts";
 import { PUSH_CONFIRM_DELAY_MS } from "../src/push_confirm.ts";
 import { drainPushConfirm } from "../src/push_confirm_drain.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
-import { makeBranch, makeComment, makeConfig, makePR, makeUser } from "./fixtures.ts";
+import { makeBranch, makeComment, makeConfig, makePR, makeRepo, makeUser } from "./fixtures.ts";
+
+const recordedRepo = () => makeRepo({ name: "r", owner: makeUser({ login: "o" }) });
 
 function prWithHead(sha: string, overrides: Record<string, unknown> = {}) {
   return makePR({
     user: makeUser({ login: "jumi" }),
-    head: makeBranch({ ref: "jumi/issue-12-foo", sha }),
+    head: makeBranch({ ref: "branch", sha, repo: recordedRepo() }),
     title: "Jumi: fix the thing",
     body: "Fixes #12",
     ...overrides,
   });
+}
+
+function githubRateLimitError(resetAtMs: number, nowMs: number = resetAtMs - 20 * 60_000): Error {
+  return attachGithubRateLimitInfo(
+    new Error("GitHub API GET \u2192 403 : API rate limit exceeded"),
+    githubRateLimitInfoFromParts({
+      status: 403,
+      headers: normalizeGithubRateLimitHeaders(
+        new Headers({
+          "x-ratelimit-remaining": "0",
+          "x-ratelimit-reset": String(Math.floor(resetAtMs / 1000)),
+        })
+      ),
+      body: "API rate limit exceeded",
+      nowMs,
+    })
+  );
 }
 
 function drainApi(prSha: string, overrides: Record<string, unknown> = {}) {
@@ -69,7 +93,7 @@ function drainApi(prSha: string, overrides: Record<string, unknown> = {}) {
 }
 
 function config(overrides: Partial<ServiceConfig> = {}): ServiceConfig {
-  return makeConfig({ leaseMs: 60_000, ...overrides });
+  return makeConfig({ leaseMs: 60_000, allowedOrgs: ["o"], ...overrides });
 }
 
 describe("drainPushConfirm", () => {
@@ -97,7 +121,7 @@ describe("drainPushConfirm", () => {
     for (let i = 0; i < 4; i++) {
       const summary = await drainPushConfirm(store, api as never, config(), () => undefined, 50, { nowMs });
       blocked = summary.blocked;
-      nowMs += 200_000;
+      nowMs += 2_000_000;
     }
     expect(blocked).toBe(1);
     const exhausted = await store.pushConfirm.listExhausted(10);
@@ -116,9 +140,8 @@ describe("drainPushConfirm", () => {
       nowMs: 1_000 + PUSH_CONFIRM_DELAY_MS,
     });
     expect(first.completed).toBe(1);
-    // The late synchronize confirms (no-op, already deleted) and enqueues the same head.
-    const { confirmPushFromPrRead } = await import("../src/push_confirm.ts");
-    await confirmPushFromPrRead(store, "o", "r", 7, "sha-a");
+    // The late synchronize enqueues the same head and dedupes against the
+    // row the drain admitted.
     const second = await store.enqueue(
       {
         delivery: "late-synchronize",
@@ -156,5 +179,179 @@ describe("drainPushConfirm", () => {
     });
     expect(second.completed).toBe(1);
     expect(calls).toBeGreaterThanOrEqual(2);
+  });
+
+  test("four failed PR reads stay pending without warning, then recover", async () => {
+    const store = new MemoryReviewJobStore();
+    const base = 1_700_000_000_000;
+    await store.pushConfirm.request("o", "r", 7, "sha-a", "branch", "cause-a", base);
+    let failReads = true;
+    let reads = 0;
+    const { api } = drainApi("sha-a", {
+      getPR: async () => {
+        reads += 1;
+        if (failReads) throw new Error("forge exploded \u2192 503: Service Unavailable");
+        return prWithHead("sha-a");
+      },
+    });
+    let nowMs = base + PUSH_CONFIRM_DELAY_MS;
+    for (let i = 0; i < 5; i++) {
+      const summary = await drainPushConfirm(store, api as never, config(), () => undefined, 50, { nowMs });
+      expect(summary.retried).toBe(1);
+      nowMs += 2_000_000;
+    }
+    expect(reads).toBe(5);
+    expect(await store.pushConfirm.listExhausted(10)).toEqual([]);
+    expect(await store.sits.get("o", "r", 7)).toBeUndefined();
+    failReads = false;
+    const recovered = await drainPushConfirm(store, api as never, config(), () => undefined, 50, { nowMs });
+    expect(recovered.completed).toBe(1);
+    const inflight = await store.listInflight(10);
+    expect(inflight).toHaveLength(1);
+    expect(inflight[0]?.headSha).toBe("sha-a");
+  });
+
+  test("GitHub rate-limit reset floors the retry: no reads before reset and no warning", async () => {
+    const store = new MemoryReviewJobStore();
+    const base = 1_700_000_000_000;
+    const due = base + PUSH_CONFIRM_DELAY_MS;
+    const reset = due + 20 * 60_000;
+    await store.pushConfirm.request("o", "r", 7, "sha-a", "branch", "cause-a", base);
+    let limited = true;
+    let reads = 0;
+    const { api } = drainApi("sha-a", {
+      getPR: async () => {
+        reads += 1;
+        if (limited) throw githubRateLimitError(reset);
+        return prWithHead("sha-a");
+      },
+    });
+    const cfg = config({ forge: "github" });
+    const first = await drainPushConfirm(store, api as never, cfg, () => undefined, 50, { nowMs: due });
+    expect(first.retried).toBe(1);
+    expect(reads).toBe(1);
+    const early = await drainPushConfirm(store, api as never, cfg, () => undefined, 50, {
+      nowMs: due + 10 * 60_000,
+    });
+    expect(early.claimed).toBe(0);
+    expect(reads).toBe(1);
+    expect(await store.sits.get("o", "r", 7)).toBeUndefined();
+    limited = false;
+    const recovered = await drainPushConfirm(store, api as never, cfg, () => undefined, 50, { nowMs: reset });
+    expect(recovered.completed).toBe(1);
+    expect(await store.pushConfirm.listExhausted(10)).toEqual([]);
+    expect((await store.listInflight(10))[0]?.headSha).toBe("sha-a");
+  });
+
+  test("a newer push during CI reads fences the stale outcome; the new head stays recoverable", async () => {
+    const store = new MemoryReviewJobStore();
+    const base = 1_700_000_000_000;
+    const due = base + PUSH_CONFIRM_DELAY_MS;
+    await store.pushConfirm.request("o", "r", 7, "sha-a", "branch", "cause-a", base);
+    let currentSha = "sha-a";
+    let bumped = false;
+    const { api } = drainApi("sha-a", {
+      getPR: async () => prWithHead(currentSha),
+      listCommitStatuses: async () => {
+        if (!bumped) {
+          bumped = true;
+          // The same caller pushes H2 while this drain is reading CI for H.
+          await store.pushConfirm.request("o", "r", 7, "sha-b", "branch", "cause-b", due);
+          currentSha = "sha-b";
+        }
+        return [];
+      },
+    });
+    const first = await drainPushConfirm(store, api as never, config(), () => undefined, 50, { nowMs: due });
+    // The stale H outcome admitted nothing (retried, fenced); the same
+    // drain then claims the rearmed H2 obligation and admits only sha-b.
+    expect(first).toEqual({ claimed: 2, completed: 1, retried: 1, blocked: 0 });
+    expect(await store.pushConfirm.listExhausted(10)).toEqual([]);
+    expect(await store.sits.get("o", "r", 7)).toBeUndefined();
+    const inflight = await store.listInflight(10);
+    expect(inflight).toHaveLength(1);
+    expect(inflight[0]?.headSha).toBe("sha-b");
+  });
+
+  test("newly excluded repository retires quietly with no review or warning", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.pushConfirm.request("o", "r", 7, "sha-a", "branch", "cause-a", 1_000);
+    const { api, notes } = drainApi("sha-a");
+    const summary = await drainPushConfirm(store, api as never, config({ deniedRepos: ["o/r"] }), () => undefined, 50, {
+      nowMs: 1_000 + PUSH_CONFIRM_DELAY_MS,
+    });
+    expect(summary.completed).toBe(1);
+    expect(await store.listInflight(10)).toEqual([]);
+    expect(await store.pushConfirm.listExhausted(10)).toEqual([]);
+    expect(await store.sits.get("o", "r", 7)).toBeUndefined();
+    expect(notes).toEqual([]);
+  });
+
+  test("draft PR without opt-in retires quietly", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.pushConfirm.request("o", "r", 7, "sha-a", "branch", "cause-a", 1_000);
+    const { api } = drainApi("sha-a", { getPR: async () => prWithHead("sha-a", { draft: true }) });
+    const summary = await drainPushConfirm(store, api as never, config(), () => undefined, 50, {
+      nowMs: 1_000 + PUSH_CONFIRM_DELAY_MS,
+    });
+    expect(summary.completed).toBe(1);
+    expect(await store.listInflight(10)).toEqual([]);
+    expect(await store.sits.get("o", "r", 7)).toBeUndefined();
+  });
+
+  test("head on another branch spends no mismatch budget", async () => {
+    const store = new MemoryReviewJobStore();
+    const base = 1_700_000_000_000;
+    await store.pushConfirm.request("o", "r", 7, "sha-a", "branch", "cause-a", base);
+    let wrongBranch = true;
+    const { api } = drainApi("sha-a", {
+      getPR: async () =>
+        wrongBranch
+          ? prWithHead("sha-a", { head: makeBranch({ ref: "other-branch", sha: "sha-a", repo: recordedRepo() }) })
+          : prWithHead("sha-a"),
+    });
+    let nowMs = base + PUSH_CONFIRM_DELAY_MS;
+    for (let i = 0; i < 4; i++) {
+      const summary = await drainPushConfirm(store, api as never, config(), () => undefined, 50, { nowMs });
+      expect(summary.retried).toBe(1);
+      nowMs += 2_000_000;
+    }
+    expect(await store.pushConfirm.listExhausted(10)).toEqual([]);
+    expect(await store.sits.get("o", "r", 7)).toBeUndefined();
+    wrongBranch = false;
+    const recovered = await drainPushConfirm(store, api as never, config(), () => undefined, 50, { nowMs });
+    expect(recovered.completed).toBe(1);
+    expect((await store.listInflight(10))[0]?.headSha).toBe("sha-a");
+  });
+
+  test("rate-limited CI gate resolution stays pending and recovers at the reset", async () => {
+    const store = new MemoryReviewJobStore();
+    const base = 1_700_000_000_000;
+    const due = base + PUSH_CONFIRM_DELAY_MS;
+    const reset = due + 5 * 60_000;
+    await store.pushConfirm.request("o", "r", 7, "sha-a", "branch", "cause-a", base);
+    let limited = true;
+    let branchReads = 0;
+    const { api } = drainApi("sha-a", {
+      getBranch: async () => {
+        branchReads += 1;
+        if (limited) throw githubRateLimitError(reset, due);
+        return { enableStatusCheck: false, requiredContexts: [] };
+      },
+    });
+    const cfg = config({ forge: "github" });
+    const first = await drainPushConfirm(store, api as never, cfg, () => undefined, 50, { nowMs: due });
+    expect(first.retried).toBe(1);
+    expect(branchReads).toBe(1);
+    expect(await store.pushConfirm.listExhausted(10)).toEqual([]);
+    const early = await drainPushConfirm(store, api as never, cfg, () => undefined, 50, {
+      nowMs: due + 60_000,
+    });
+    expect(early.claimed).toBe(0);
+    expect(branchReads).toBe(1);
+    limited = false;
+    const recovered = await drainPushConfirm(store, api as never, cfg, () => undefined, 50, { nowMs: reset });
+    expect(recovered.completed).toBe(1);
+    expect((await store.listInflight(10))[0]?.headSha).toBe("sha-a");
   });
 });
