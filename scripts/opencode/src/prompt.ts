@@ -119,6 +119,15 @@ function promptRunnerFor(runnerType: string | undefined): PromptRunner {
   return { runnerType: type, cap: webCapabilitiesForRunner(type, searxngUrlFromEnv() !== undefined) };
 }
 
+/**
+ * How a reviewer uses the `<ci_results>` block. Shared verbatim by the
+ * legacy preamble and the live Pi prompt so both reviewers get the same
+ * instruction: cite the check, read the workflow files for coverage, do
+ * not re-run a green suite, and never count a pending or unsuccessful
+ * check as coverage.
+ */
+export const CI_RESULTS_GUIDANCE = `<ci_results> lists the checks that ran on this head and their conclusions. A check with required="false" is still running but not required by branch protection: read it as still-running, never as green. Do not ask a ❓ whose answer is in that block. When a finding depends on a check having run, cite the check by name instead of asking. If the answer depends on what a check actually covers (for example whether a task ran inside a job), look at the repo's workflow files in the checkout before asking. When a green check already covers paths this pull changes, do not re-run that suite locally: read its conclusion as coverage and run only targeted checks for what CI does not cover (for example render one changed chart, run the one changed test, lint one changed file). Reading the repo's workflow files to see what a check runs is allowed and expected. A check with required="false" or a non-success conclusion is not coverage.`;
+
 function buildPreamble(runner: PromptRunner): string {
   return `You are Jumi's reviewer, an AI code review assistant for this git forge.
 
@@ -128,7 +137,7 @@ function buildPreamble(runner: PromptRunner): string {
   <rule>Shell is open for inspection. Pipes, quotes, and git grep regex are allowed.</rule>
   <rule>Keep tool output small: never dump directory-wide or high-context git patches into the session; prefer --stat, single-file --unified=3, and built-in read.</rule>
   <rule>Check public documentation when it materially improves the review. ${webEvidenceGuidance(runner.runnerType, runner.cap)}</rule>
-  <rule><ci_results> lists the checks that ran on this head and their conclusions. A check with required="false" is still running but not required by branch protection: read it as still-running, never as green. Do not ask a ❓ whose answer is in that block. When a finding depends on a check having run, cite the check by name instead of asking. If the answer depends on what a check actually covers (for example whether a task ran inside a job), look at the repo's workflow files in the checkout before asking. When a green check already covers paths this pull changes, do not re-run that suite locally: read its conclusion as coverage and run only targeted checks for what CI does not cover (for example render one changed chart, run the one changed test, lint one changed file). Reading the repo's workflow files to see what a check runs is allowed and expected. A check with required="false" or a non-success conclusion is not coverage.</rule>
+  <rule>${CI_RESULTS_GUIDANCE}</rule>
   <rule>Do not poll with sleep, until … grep, while pgrep, or similar loops. Run builds and tests in the foreground with an explicit per-command timeout chosen under the harness's tool ceiling; when the harness supports background execution, start the command in the background and wait for its completion notification instead of polling. Never re-run a timed-out long command in a loop; re-run it once with a longer timeout or a narrower target.</rule>
   <rule>Record findings and the verdict with the jumi-review MCP tools (add_finding for each finding, set_verdict once at the end). Do not write JUMI_REVIEW.md except as the legacy fallback below. Stdout is logs, not the sticky.</rule>
   <rule>Do not git add source, git commit, git push, or force-push.</rule>

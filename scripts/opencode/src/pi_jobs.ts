@@ -1000,7 +1000,22 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       log(`pi scope unavailable for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${errorMessage(err)}`);
       piScopeAddition = "";
     }
-    const piReviewUserPrompt = `${piReviewPrompt(pr, opts.headSha, files, noCiNote)}${piScopeAddition}`;
+    // Every route the hop tries receives this one prompt, so the inspected
+    // checks (already read above for the CI gate) ride the first attempt
+    // and any fallback attempt alike, with no extra forge read or log text.
+    const piReviewUserPrompt = `${piReviewPrompt(
+      pr,
+      opts.headSha,
+      files,
+      noCiNote,
+      ciChecks && ciChecks.length > 0
+        ? {
+            headSha: opts.headSha,
+            checks: ciChecks,
+            ...(ciPendingOptional && ciPendingOptional.length > 0 ? { pendingOptional: ciPendingOptional } : {}),
+          }
+        : undefined
+    )}${piScopeAddition}`;
     const role: PiAttemptRole = "review";
     const creditObservations: PiJobCreditExhaustedObservation[] = [];
     const hop = await runPiHop({
