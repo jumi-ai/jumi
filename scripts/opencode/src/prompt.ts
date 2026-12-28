@@ -236,6 +236,27 @@ function formatCiCheckLine(check: CiCheckSummary, pendingOptional?: ReadonlySet<
 }
 
 /**
+ * The one builder for the `<ci_results>` prompt option, shared by the
+ * legacy review, the live Pi review, and replay prompts: no checks yield
+ * `undefined` (no block; the no-CI note covers that case), and
+ * `pendingOptional` rides along only when non-empty so `formatCiResults`
+ * marks just the still-running optional checks `required="false"`.
+ * Adding a field to the block starts here instead of at every caller.
+ */
+export function ciResultsForPrompt(
+  headSha: string,
+  checks: readonly CiCheckSummary[] | undefined,
+  pendingOptional?: readonly string[]
+): PROpenedPromptOptions["ciResults"] {
+  if (!checks || checks.length === 0) return undefined;
+  return {
+    headSha,
+    checks: [...checks],
+    ...(pendingOptional?.length ? { pendingOptional } : {}),
+  };
+}
+
+/**
  * Render the `<ci_results>` block for checks inspected on this head. Empty
  * when there are no checks (the no-CI note covers that case). Past the cap,
  * non-success entries are kept first and a `<truncated count="N"/>` line

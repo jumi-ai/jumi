@@ -189,6 +189,7 @@ import { buildPiWorkerPromptWithVerify, invokePiWorkerWithVerify, loadPiVerifyFo
 import type { PiWorkerIntent } from "./pi_worker.ts";
 import { loadPiWorkerReviewRulesForJob } from "./pi_worker_review_rules.ts";
 import type { IssueApi, Pull, ReviewApi } from "./ports.ts";
+import { ciResultsForPrompt } from "./prompt.ts";
 import type { ProvenanceCollector, ProvenanceStore } from "./provenance.ts";
 import { decideQuotaRetry, type QuotaWaitDecision, QuotaWaitError } from "./quota.ts";
 import type { CiGateWait } from "./repo_settings.ts";
@@ -1008,13 +1009,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       opts.headSha,
       files,
       noCiNote,
-      ciChecks && ciChecks.length > 0
-        ? {
-            headSha: opts.headSha,
-            checks: ciChecks,
-            ...(ciPendingOptional && ciPendingOptional.length > 0 ? { pendingOptional: ciPendingOptional } : {}),
-          }
-        : undefined
+      ciResultsForPrompt(opts.headSha, ciChecks, ciPendingOptional)
     )}${piScopeAddition}`;
     const role: PiAttemptRole = "review";
     const creditObservations: PiJobCreditExhaustedObservation[] = [];

@@ -1,10 +1,9 @@
 // Split from `pi_jobs.ts` to keep the file-size ratchet green: Pi prompt
 // builders for reviews and workers live here.
 
-import type { CiCheckSummary } from "./ci.ts";
 import { buildPiWorkerTaskBlock } from "./pi_task_brief.ts";
 import type { Pull } from "./ports.ts";
-import { CI_RESULTS_GUIDANCE, formatCiResults, REVIEW_RUBRIC } from "./prompt.ts";
+import { CI_RESULTS_GUIDANCE, formatCiResults, type PROpenedPromptOptions, REVIEW_RUBRIC } from "./prompt.ts";
 
 /**
  * Pi-only grounding addition (jumi#1470): a live Pi reviewer explains the
@@ -24,7 +23,7 @@ export function piReviewPrompt(
   headSha: string,
   files: readonly { filename: string }[],
   noCiNote?: string,
-  ciResults?: { headSha: string; checks: CiCheckSummary[]; pendingOptional?: readonly string[] }
+  ciResults?: PROpenedPromptOptions["ciResults"]
 ): string {
   const names = files.map((file) => file.filename).slice(0, 200);
   // The checks the job already inspected on this head, in the same
