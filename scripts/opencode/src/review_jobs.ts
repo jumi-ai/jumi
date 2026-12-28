@@ -4937,7 +4937,7 @@ async function withLedgerMigrationLock(sql: SqlClient, fn: (tx: SqlClient) => Pr
   });
 }
 
-const REQUIRED_LEDGER_TABLES = [
+export const REQUIRED_LEDGER_TABLES = [
   "review_jobs",
   "issue_skip_latches",
   "router_sits",
