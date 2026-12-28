@@ -16,6 +16,7 @@ import {
   buildNoFindingsWritePrompt,
   buildNoTrailerWritePrompt,
   buildPROpenedPrompt,
+  ciResultsForPrompt,
 } from "./prompt.ts";
 import { isQuotaError, isQuotaText, quotaStuckReasonForText } from "./quota.ts";
 import {
@@ -847,12 +848,13 @@ export async function runReplayCase(opts: RunReplayCaseOptions): Promise<ReplayR
       files: prFiles,
       maxBytes: maxReviewMdBytes,
     });
+    const ciResults = ciResultsForPrompt(headSha, ciChecks);
     const prompt = buildPROpenedPrompt({
       repo,
       pr: effectivePr,
       prFiles: files,
       reviewNotes: notes,
-      ...(ciChecks ? { ciResults: { headSha, checks: ciChecks } } : {}),
+      ...(ciResults ? { ciResults } : {}),
       thread: fitted.thread,
       ...(delta ? { delta } : {}),
       ...(reviewMd ? { reviewMd } : {}),

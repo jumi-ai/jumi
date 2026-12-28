@@ -10,6 +10,7 @@ import {
   buildPROpenedPrompt,
   CI_RESULTS_MAX_BYTES,
   CLOSING_ISSUES_GUIDANCE,
+  ciResultsForPrompt,
   formatCiResults,
   formatClosingIssues,
   TOOL_INSTALL_RULE,
@@ -655,6 +656,30 @@ describe("formatCiResults", () => {
     );
     expect(block).toContain('<check name="optional" conclusion="pending" required="false"/>');
     expect(block).toContain('<check name="build" conclusion="success"/>');
+  });
+});
+
+describe("ciResultsForPrompt", () => {
+  const checks = [{ name: "build", conclusion: "success" }];
+
+  test("returns undefined without checks, so no block renders", () => {
+    expect(ciResultsForPrompt("abc123", undefined)).toBeUndefined();
+    expect(ciResultsForPrompt("abc123", [])).toBeUndefined();
+    expect(ciResultsForPrompt("abc123", [], ["optional"])).toBeUndefined();
+  });
+
+  test("omits pendingOptional unless it is non-empty", () => {
+    expect(ciResultsForPrompt("abc123", checks)).toEqual({ headSha: "abc123", checks });
+    expect(ciResultsForPrompt("abc123", checks, [])).toEqual({ headSha: "abc123", checks });
+    expect(Object.keys(ciResultsForPrompt("abc123", checks, [])!)).toEqual(["headSha", "checks"]);
+  });
+
+  test("carries a non-empty pendingOptional untouched", () => {
+    expect(ciResultsForPrompt("abc123", checks, ["docs"])).toEqual({
+      headSha: "abc123",
+      checks,
+      pendingOptional: ["docs"],
+    });
   });
 });
 
