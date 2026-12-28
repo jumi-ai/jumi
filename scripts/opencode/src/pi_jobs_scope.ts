@@ -1,3 +1,4 @@
+import { isPullRequestIssue } from "./assignee.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import { resolveEffectiveTrustedSenderLogins } from "./owner_trust.ts";
 import { hasWriteAccessFromPermission, isListedLogin } from "./permissions.ts";
@@ -104,8 +105,22 @@ function incompleteNoteFor(sections: readonly string[]): string {
   return `\n[Incomplete working-issue sections cut to fit budget: ${sections.map((s) => escapeXmlText(s)).join(", ")} — leave this text unassessed.]\n`;
 }
 
+function isWorkingIssueCandidate(issue: Task | null | undefined, forgeKind: string): boolean {
+  if (!issue) return false;
+  if (forgeKind === "github") {
+    return (
+      (issue as { pull_request?: unknown }).pull_request === undefined &&
+      (issue as { is_pull?: unknown }).is_pull !== true
+    );
+  }
+  // Gitea returns `pull_request: null` on ordinary issues just like an
+  // omitted marker, matching the shared issue classification.
+  return !isPullRequestIssue(issue);
+}
+
 export async function loadPiReviewScope(input: PiScopeInput): Promise<PiScopeResult> {
   const log = input.log ?? (() => undefined);
+  const forgeKind = input.forgeKind ?? "gitea";
   const headRepo = (input.pr.head as { repo?: { full_name?: string } | null } | undefined)?.repo?.full_name;
   if (!sameRepo(headRepo ?? undefined, input.owner, input.repo)) {
     return { addition: "" };
@@ -146,7 +161,7 @@ export async function loadPiReviewScope(input: PiScopeInput): Promise<PiScopeRes
     if (!loginEquals(input.pr.user?.login, input.botUsername)) {
       return { addition: "" };
     }
-    if ((input.forgeKind ?? "gitea") !== "github") {
+    if (forgeKind !== "github") {
       return { addition: "" };
     }
     const listClosing = (input.api as { listClosingIssues?: unknown }).listClosingIssues;
@@ -187,11 +202,7 @@ export async function loadPiReviewScope(input: PiScopeInput): Promise<PiScopeRes
   } catch {
     return { addition: unavailableNote("working issue unreadable"), workingIssue: candidate };
   }
-  if (
-    !issue ||
-    (issue as { pull_request?: unknown }).pull_request !== undefined ||
-    (issue as { is_pull?: unknown }).is_pull === true
-  ) {
+  if (!isWorkingIssueCandidate(issue, forgeKind)) {
     return { addition: unavailableNote("working-issue candidate is not an issue"), workingIssue: candidate };
   }
   let effectiveTrusted: readonly string[] | undefined;

@@ -59,6 +59,13 @@ import type { HandoverPath } from "./handover_round_cap_report.ts";
 import { harnessModeMatches, normalizeHarnessMode, throwIfPiHarness } from "./harness_mode.ts";
 import { type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
 import { piSeamsWithClock, type SettleInfraFailureOpts, settleInfraFailure } from "./infra_reconcile.ts";
+import {
+  bindActiveModelRunLease,
+  isModelRunLimitWaitError,
+  resolveModelRunLimit,
+  runWithModelRunRecorder,
+} from "./model_run_limit.ts";
+import { settleModelRunLimitWait } from "./model_run_wait.ts";
 import { ensureOpenCodeWellKnownAuth } from "./opencode_auth.ts";
 import { adoptOpenCodeDbCredentials } from "./opencode_credentials.ts";
 import { ownerPolicyField } from "./owner_required_gate.ts";
@@ -1480,7 +1487,21 @@ async function settleCiAbsent(
   return runReviewJob(config, job, api, logger, { ...extras, assumeNoCi: true });
 }
 
-export async function processEngineTick(
+export function processEngineTick(
+  store: ReviewJobStore,
+  config: ServiceConfig,
+  api: ReviewApi,
+  leasedBy: string,
+  extras: RunReviewJobExtras = {},
+  logger: (message: string) => void = log
+): Promise<"idle" | "processed"> {
+  return runWithModelRunRecorder(
+    { limit: resolveModelRunLimit(config), now: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now() },
+    () => processEngineTickLeased(store, config, api, leasedBy, extras, logger)
+  );
+}
+
+async function processEngineTickLeased(
   store: ReviewJobStore,
   config: ServiceConfig,
   api: ReviewApi,
@@ -1550,6 +1571,7 @@ export async function processEngineTick(
   await resumePendingHandoffs(store, api, config, logger).catch(() => undefined);
   const row = await store.lease(leasedBy, config.leaseMs, new Date(nowMs), [REVIEW_KIND]);
   if (!row) return "idle";
+  bindActiveModelRunLease({ jobId: row.id, jobKey: row.jobKey, kind: row.kind, store });
   // Fenced attempt: a session recorded under one harness mode is never
   // resumed under the other. Old rows (no stamp) read as legacy for
   // compatibility and run fresh in either mode. On a mismatch the row runs a
@@ -1908,6 +1930,19 @@ export async function processEngineTick(
     return "processed";
   } catch (err) {
     const shutdown = Boolean(extras.abortSignal?.aborted) || isPiShutdownInterrupted(err);
+    if (!shutdown && !abort.signal.aborted && isModelRunLimitWaitError(err)) {
+      stopHeartbeat();
+      await settleModelRunLimitWait({
+        store,
+        row,
+        leasedBy,
+        err,
+        previousError: row.error,
+        nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+        logger,
+      });
+      return "processed";
+    }
     const triedSuffix = describeTriedRunnersSuffix(err);
     const baseMessage = errorMessage(err);
     logger(
@@ -2396,7 +2431,7 @@ export async function startReviewer(config: ServiceConfig, deps: StartReviewerDe
         queue: store,
         logger,
         renderMetrics: async () =>
-          `${await renderQueueMetrics(store)}${renderWebhookMetrics()}${renderGithubMetrics()}${await renderLedgerMetrics(store)}`,
+          `${await renderQueueMetrics(store, new Date(), config.maxModelRunsPer24h !== undefined ? { limit: config.maxModelRunsPer24h } : undefined)}${renderWebhookMetrics()}${renderGithubMetrics()}${await renderLedgerMetrics(store)}`,
         getPR: (owner, repo, index) => api.getPR(owner, repo, index),
         ciApi: api,
         ciHome: config.home,

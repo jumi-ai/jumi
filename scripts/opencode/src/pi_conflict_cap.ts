@@ -540,8 +540,10 @@ async function maybeRecordPiConflictMergeThrow(
   const { isQuotaWaitError } = await import("./quota.ts");
   const { isPiConflictBaseMovedError } = await import("./pi_conflict_retry.ts");
   const { isGithubRateLimitError, isGithubRateLimitWaitError } = await import("./github_rate_limit.ts");
+  const { isModelRunLimitError } = await import("./model_run_limit.ts");
   const { isInfraFailure } = await import("./infra.ts");
   const { isAbortError } = await import("./util/error.ts");
+  if (isModelRunLimitError(err)) return;
   if (isQuotaWaitError(err) || isPiConflictBaseMovedError(err)) return;
   if (isGithubRateLimitError(err) || isGithubRateLimitWaitError(err)) return;
   if (isInfraFailure(err)) return;

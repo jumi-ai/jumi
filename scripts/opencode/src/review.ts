@@ -37,6 +37,7 @@ import {
   resolveIndependentReviewers,
 } from "./independent_review.ts";
 import { isInfraFailure } from "./infra.ts";
+import { isModelRunLimitError } from "./model_run_limit.ts";
 import { resolveOwnerReviewDenial } from "./owner_denial.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import type { OwnerPolicy } from "./owner_settings.ts";
@@ -3565,6 +3566,7 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
   } catch (err) {
     if (isAbortError(err) || opts.abortSignal?.aborted) throw err;
     if (isInfraFailure(err)) throw err;
+    if (isModelRunLimitError(err)) throw err;
     if (isQuotaWaitError(err)) throw err;
     if (isGithubRateLimitWaitError(err)) throw err;
     if (isGithubRateLimitError(err)) {

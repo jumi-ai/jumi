@@ -14,7 +14,7 @@ import {
   resolveRunnerSelection,
 } from "./runners.ts";
 import { searxngUrlFromEnv } from "./searxng.ts";
-import { csvEnv, intEnv, optionalEnv } from "./util/env.ts";
+import { csvEnv, intEnv, optionalEnv, parsePositiveIntValue } from "./util/env.ts";
 
 export interface WorkerConfig {
   host: string;
@@ -89,6 +89,8 @@ export interface WorkerConfig {
   databaseUrl?: string;
   leaseMs: number;
   maxJobAttempts: number;
+  /** Optional rolling 24h model-run cap (`MAX_MODEL_RUNS_PER_24H`). Unset means no limit. */
+  maxModelRunsPer24h?: number;
   /** Deployment-only harness selector. Unset is legacy; never inferred from forge or repo settings. */
   harnessMode?: HarnessMode;
   phoenixOtlpEndpoint?: string;
@@ -213,6 +215,9 @@ export function loadWorkerConfig(env: Env = process.env, opts: { requireWebhookS
   const followupTimeoutMs = intEnv(resolved, "FOLLOWUP_TIMEOUT_MS", 60 * 60 * 1000);
   const conflictTimeoutMs = intEnv(resolved, "CONFLICT_TIMEOUT_MS", 60 * 60 * 1000);
   const setupTimeoutMaxMs = intEnv(resolved, "SETUP_TIMEOUT_MAX_MS", 10 * 60 * 1000);
+  const rawMaxModelRuns = optionalEnv(resolved, "MAX_MODEL_RUNS_PER_24H");
+  const maxModelRunsPer24h =
+    rawMaxModelRuns === undefined ? undefined : parsePositiveIntValue("MAX_MODEL_RUNS_PER_24H", rawMaxModelRuns);
   const fromEnv = {
     model: optionalEnv(resolved, "OPENCODE_MODEL", "openai/gpt-5.5") ?? "openai/gpt-5.5",
     variant: optionalEnv(resolved, "OPENCODE_VARIANT"),
@@ -276,6 +281,7 @@ export function loadWorkerConfig(env: Env = process.env, opts: { requireWebhookS
     databaseUrl: optionalEnv(resolved, "DATABASE_URL"),
     leaseMs: intEnv(resolved, "LEASE_MS", opencodeTimeoutMs + 10 * 60 * 1000),
     maxJobAttempts: intEnv(resolved, "MAX_JOB_ATTEMPTS", 2),
+    ...(maxModelRunsPer24h !== undefined ? { maxModelRunsPer24h } : {}),
     // Deployment-only harness selector: unset is legacy, invalid fails startup.
     // Never inferred from forge, never from repository settings. Pi startup was
     // validated above (`validatePiStartupEnv` fails pi start naming the cause).
