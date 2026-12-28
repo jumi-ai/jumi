@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { mkdir } from "node:fs/promises";
 import { buildBoardGroups } from "../src/board.ts";
 import { loadConfig } from "../src/config.ts";
 import { withEngineChain } from "../src/fallback.ts";
+import { maybeRunCiRefreshBeforeWorker } from "../src/followup_ci_refresh.ts";
 import {
   beforeModelRun,
   bindActiveModelRunLease,
@@ -9,7 +11,7 @@ import {
   isModelRunLimitRecordError,
   MAX_MODEL_RUNS_PER_24H_ENV,
   MODEL_RUN_WINDOW_MS,
-  type ModelRunLimitWaitError,
+  ModelRunLimitWaitError,
   parseLimitWaitMarker,
   renderModelRunMetrics,
   resolveModelRunLimit,
@@ -23,11 +25,13 @@ import { runPiHop } from "../src/pi_hop.ts";
 import { type PiProfileCatalog, piAdapterQuota } from "../src/pi_profiles.ts";
 import { decideQuotaRetry, encodeQuotaWaitMarker, QUOTA_WAIT_BUDGET_MS } from "../src/quota.ts";
 import { isBackoffMarker, MemoryReviewJobStore } from "../src/review_jobs.ts";
+import { standingPodRuntime } from "../src/runtime.ts";
+import { memorySkipLatchesFor } from "../src/skip_latches.ts";
 import { processWorkerTick } from "../src/worker.ts";
 import { loadWorkerConfig } from "../src/worker_config.ts";
 import { makeIssueApi } from "./fakes/forge.ts";
-import { makeIssueJob, makeJob, makeWorkerConfig } from "./fixtures.ts";
-import { withWorkspace } from "./harness/temp.ts";
+import { makeIssue, makeIssueJob, makeJob, makePR, makeRepo, makeUser, makeWorkerConfig } from "./fixtures.ts";
+import { withDirs, withWorkspace } from "./harness/temp.ts";
 
 const REQUIRED_CONFIG = {
   GITEA_URL: "https://gitea.kirmanak.stream/",
@@ -593,5 +597,166 @@ describe("Pi route attempt admission", () => {
     });
     expect(result.status).toBe("ok");
     expect(attempts).toEqual([0, 1]);
+  });
+});
+
+describe("merge-only conflict path admission", () => {
+  function stripGitConfigArgs(args: string[]): string[] {
+    const result = [...args];
+    while (result[0] === "-c") result.splice(0, 2);
+    return result;
+  }
+
+  test("a conflicted merge-only job at the limit parks queued instead of running or skipping", async () => {
+    await withDirs(async (home, workdir) => {
+      const t0 = 50_000_000_000;
+      const store = new MemoryReviewJobStore();
+      await store.admitModelRun({ jobId: 9, jobKey: "review:o/r#9:sha", kind: "review", limit: 1, now: new Date(t0) });
+      const pr = makePR({
+        number: 50,
+        title: "chore(deps)",
+        body: "",
+        user: makeUser({ login: "renovate" }),
+        html_url: "https://gitea.kirmanak.stream/kirmanak/demo/pulls/50",
+        head: {
+          label: "kirmanak:feature",
+          ref: "feature",
+          sha: "headsha",
+          repo: makeRepo(),
+          repo_id: 10,
+        },
+        base: { label: "kirmanak:main", ref: "main", sha: "basesha", repo: makeRepo(), repo_id: 10 },
+      });
+      const api = makeIssueApi({
+        getIssue: async () => makeIssue({ number: 12, title: "Fix the thing", body: "Please implement this." }),
+        listOpenPulls: async () => [pr],
+        getPR: async () => pr,
+        listPullCommits: async () => [],
+        listIssueComments: async () => [],
+        listCommitStatuses: async () => [],
+        listCheckRuns: async () => [],
+      });
+      let engineCalls = 0;
+      let engineResolved = false;
+      const git = async (args: string[]) => {
+        const gitArgs = stripGitConfigArgs(args);
+        if (gitArgs[0] === "fetch") return "";
+        if (gitArgs[0] === "rev-list") return "1";
+        if (gitArgs[0] === "rev-parse" && gitArgs.includes("origin/main")) return "basesha";
+        if (gitArgs[0] === "rev-parse") return "headsha";
+        if (gitArgs[0] === "merge-base") throw new Error("not ancestor");
+        if (gitArgs[0] === "merge" && gitArgs.includes("--abort")) return "";
+        if (gitArgs[0] === "merge") throw new Error("git merge failed with exit code 1");
+        if (gitArgs[0] === "diff") return engineResolved ? "" : "src/a.ts";
+        if (gitArgs[0] === "grep") return engineResolved ? "" : "src/a.ts";
+        if (gitArgs[0] === "push") return "";
+        if (gitArgs[0] === "ls-tree") return "";
+        return "";
+      };
+      const runtime = {
+        ...standingPodRuntime,
+        ensureBareCache: async () => undefined,
+        attachPrWorktree: async (loop: { worktree: string }) => {
+          await mkdir(loop.worktree, { recursive: true });
+          return {};
+        },
+        destroyRuntimeWorkspace: async () => undefined,
+      };
+      const { implementFollowUp } = await import("../src/followup.ts");
+      await store.enqueueIssue(
+        makeIssueJob({
+          mode: "follow-up",
+          issueNumber: 12,
+          prNumber: 50,
+          title: "chore(deps)",
+          body: "",
+          htmlUrl: pr.html_url,
+          headSha: "headsha",
+          mergeOnly: true,
+        })
+      );
+      const run = async (nowMs: number, leasedBy: string) =>
+        processWorkerTick(
+          store,
+          makeWorkerConfig({ home, workdir, maxModelRunsPer24h: 1 }),
+          api,
+          leasedBy,
+          {
+            now: () => nowMs,
+            runtime: runtime as never,
+            followUp: (async (opts: Record<string, unknown>) =>
+              implementFollowUp({
+                ...(opts as Record<string, unknown>),
+                gitRunner: git as never,
+                openCodeRunner: (async () => {
+                  engineCalls++;
+                  engineResolved = true;
+                  return { status: "ok" as const };
+                }) as never,
+              } as never)) as never,
+          },
+          () => {}
+        );
+
+      await run(t0 + 1_000, "worker-1");
+      const held = (await store.get(1))!;
+      expect(engineCalls).toBe(0);
+      expect(held.state).toBe("queued");
+      expect(held.attempt).toBe(0);
+      expect(parseLimitWaitMarker(held.error)?.limitName).toBe("MAX_MODEL_RUNS_PER_24H");
+      expect(held.leasedUntil).toBe(t0 + MODEL_RUN_WINDOW_MS);
+
+      // At the due time the oldest run left the window: the conflict resolves and the run is counted.
+      await run(t0 + MODEL_RUN_WINDOW_MS, "worker-2");
+      expect(engineCalls).toBe(1);
+      expect((await store.get(1))?.state).toBe("succeeded");
+      expect(await store.countModelRunsInWindow(new Date(t0 + MODEL_RUN_WINDOW_MS))).toBe(1);
+    });
+  });
+});
+
+describe("CI-refresh merge-only conflict admission", () => {
+  test("a limit wait from the CI-refresh merge-only run propagates instead of falling back", async () => {
+    await withDirs(async (home) => {
+      const t0 = 60_000_000_000;
+      const logs: string[] = [];
+      let mergeOnlyCalls = 0;
+      const deps = {
+        opts: {},
+        pr: makePR({
+          number: 50,
+          base: { label: "kirmanak:main", ref: "main", sha: "basesha", repo: makeRepo(), repo_id: 10 },
+        }),
+        ci: { unhandled: [{ name: "build" }] },
+        ciWake: true,
+        snapshotMergeable: null,
+        leftToAuthor: false,
+        latches: memorySkipLatchesFor(home),
+        latchKey: { owner: "kirmanak", repo: "demo", prNumber: 50, kind: "followup" },
+        owner: "kirmanak",
+        repo: "demo",
+        issueNumber: 50,
+        home,
+        log: (message: string) => logs.push(message),
+        now: () => new Date(t0),
+        forgetClaim: async () => undefined,
+        effectiveTrustedUpFront: undefined,
+        claimed: {},
+        sticky: async () => undefined,
+        preRunIsRun: true,
+        preRunHasFeedback: false,
+        isMergeOnlyJob: false,
+        isStrictRefreshJob: false,
+        runMergeOnly: async () => {
+          mergeOnlyCalls++;
+          throw new ModelRunLimitWaitError({ limit: 1, dueAtMs: t0 + 5_000 });
+        },
+      };
+      await expect(maybeRunCiRefreshBeforeWorker(deps as never)).rejects.toMatchObject({
+        name: "ModelRunLimitWaitError",
+      });
+      expect(mergeOnlyCalls).toBe(1);
+      expect(logs.some((line) => line.includes("ci refresh failed"))).toBe(false);
+    });
   });
 });

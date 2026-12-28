@@ -273,7 +273,7 @@ export async function pgRestoreLimitWaitOnLease(
   rawRow.error = restored;
   await sql.unsafe(
     `UPDATE review_jobs SET error = $3 WHERE id = $1 AND state = 'leased' AND ($2::text IS NULL OR leased_by = $2)`,
-    [rawRow.id, rawRow.leased_by ?? null, restored]
+    [Number(rawRow.id), rawRow.leased_by ?? null, restored]
   );
 }
 

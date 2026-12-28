@@ -2,6 +2,7 @@ import { readCiLatch } from "./ci.ts";
 import { recordCiRefreshes, splitCiRefreshBudget } from "./ci_refresh.ts";
 import type { FollowUpResult } from "./followup.ts";
 import { isIgnoreConflictsSkipReason } from "./ignore_conflicts.ts";
+import { isModelRunLimitError } from "./model_run_limit.ts";
 import type { Pull } from "./ports.ts";
 import type { SkipLatchKey, SkipLatchStore } from "./skip_latches.ts";
 import { errorMessage } from "./util/error.ts";
@@ -129,6 +130,10 @@ export async function maybeRunCiRefreshBeforeWorker(deps: {
     );
     return undefined;
   } catch (err) {
+    // A model-run limit wait/record refusal is the admission gate, not a failed
+    // refresh: let it reach the worker so the job parks instead of starting the
+    // full follow-up on a worktree the merge just left conflicted.
+    if (isModelRunLimitError(err)) throw err;
     deps.log(`ci refresh failed, running normal CI follow-up: ${errorMessage(err)}`);
     return undefined;
   }

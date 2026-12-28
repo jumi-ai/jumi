@@ -18,7 +18,9 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { type Engine, EngineFailedError, type EngineResult, type EngineRunOptions } from "./engine.ts";
+import { fromBase64Url, toBase64Url } from "./pi_credit_marker.ts";
 import type { JobKind } from "./review_jobs.ts";
+import { parsePositiveIntValue } from "./util/env.ts";
 import { errorMessage } from "./util/error.ts";
 
 export const MAX_MODEL_RUNS_PER_24H_ENV = "MAX_MODEL_RUNS_PER_24H";
@@ -27,20 +29,6 @@ export const MODEL_RUN_WINDOW_MS = 24 * 60 * 60 * 1000;
 const LIMIT_WAIT_KIND = "waiting on a limit";
 export const LIMIT_WAIT_PREFIX = "limit-wait:";
 const MODEL_RUN_LIMIT_NAME = MAX_MODEL_RUNS_PER_24H_ENV;
-
-function parseModelRunLimitEnv(env: Record<string, string | undefined> = process.env): number | undefined {
-  const raw = env[MAX_MODEL_RUNS_PER_24H_ENV];
-  if (raw === undefined || raw.trim() === "") return undefined;
-  const trimmed = raw.trim();
-  if (!/^[1-9][0-9]*$/.test(trimmed)) {
-    throw new Error(`Invalid positive integer for ${MAX_MODEL_RUNS_PER_24H_ENV}: ${raw}`);
-  }
-  const value = Number(trimmed);
-  if (!Number.isSafeInteger(value) || value <= 0) {
-    throw new Error(`Invalid positive integer for ${MAX_MODEL_RUNS_PER_24H_ENV}: ${raw}`);
-  }
-  return value;
-}
 
 export function resolveModelRunLimit(
   config: { maxModelRunsPer24h?: number | null },
@@ -51,7 +39,8 @@ export function resolveModelRunLimit(
     return Math.trunc(configured);
   }
   try {
-    return parseModelRunLimitEnv(env) ?? null;
+    const raw = env[MAX_MODEL_RUNS_PER_24H_ENV];
+    return raw !== undefined && raw.trim() !== "" ? parsePositiveIntValue(MAX_MODEL_RUNS_PER_24H_ENV, raw) : null;
   } catch {
     return null;
   }
@@ -217,27 +206,6 @@ export function withModelRunAdmission(engine: Engine): Engine {
   };
 }
 
-function toBase64Url(text: string): string {
-  try {
-    return Buffer.from(text, "utf8").toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-  } catch {
-    return "";
-  }
-}
-
-function fromBase64Url(value: string): string | undefined {
-  try {
-    let b64 = value.replace(/-/g, "+").replace(/_/g, "/");
-    const pad = b64.length % 4;
-    if (pad === 2) b64 += "==";
-    else if (pad === 3) b64 += "=";
-    const decoded = Buffer.from(b64, "base64").toString("utf8");
-    return decoded.trim() !== "" ? decoded : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 export interface LimitWaitMarker {
   limitName: string;
   dueAtMs: number;
@@ -388,7 +356,8 @@ export async function renderModelRunMetrics(
     limit = opts.limit != null && opts.limit > 0 ? Math.trunc(opts.limit) : 0;
   } else {
     try {
-      limit = parseModelRunLimitEnv(process.env) ?? 0;
+      const raw = process.env[MAX_MODEL_RUNS_PER_24H_ENV];
+      limit = raw !== undefined && raw.trim() !== "" ? parsePositiveIntValue(MAX_MODEL_RUNS_PER_24H_ENV, raw) : 0;
     } catch {
       limit = 0;
     }
