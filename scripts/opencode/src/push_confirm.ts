@@ -203,7 +203,7 @@ export interface PushObligationReviewStore {
  * deletes when the obligation's expected SHA still matches, so a newer
  * push generation is never settled by an older head's admission.
  */
-export async function settlePushObligationAfterReviewAdmission(
+async function settlePushObligationAfterReviewAdmission(
   store: PushObligationReviewStore | undefined,
   owner: string,
   repo: string,
@@ -248,6 +248,18 @@ export async function settlePushObligationAfterReviewAdmission(
   );
   if (!admitted) return false;
   return confirm();
+}
+
+/** One-line settle at a receiver admission point: forwards the admitted job's identity. */
+export async function settlePushObligationForAdmittedJob(
+  store: PushObligationReviewStore | undefined,
+  job: { owner: string; repo: string; prNumber: number; headSha: string },
+  logger?: (message: string) => void,
+  admitted?: boolean
+): Promise<boolean> {
+  return settlePushObligationAfterReviewAdmission(store, job.owner, job.repo, job.prNumber, job.headSha, logger, {
+    admitted,
+  });
 }
 
 /** Extract the push-confirmation store from worker job opts (ledger tick). Local/dev has none. */

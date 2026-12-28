@@ -35,7 +35,7 @@ import {
 } from "./issue_webhook.ts";
 import { isReleaseCandidateSkipReason, tryReleaseMaintainerHold } from "./maintainer_hold_release.ts";
 import { normalizeBlankTrustedSenders, withIssueAuthorPermission } from "./permissions.ts";
-import { settlePushObligationAfterReviewAdmission } from "./push_confirm.ts";
+import { settlePushObligationForAdmittedJob } from "./push_confirm.ts";
 import { isPiCleanSkipEnabled } from "./push_conflict_clean_skip.ts";
 import { parsePushPayload, shouldEnqueuePushConflicts } from "./push_webhook.ts";
 import type { EnqueueResult } from "./queue.ts";
@@ -945,17 +945,7 @@ export async function handleGithubWebhookEvent(
                     logger(
                       `${parked.queued ? "queued" : "deduped"} ${parked.key} delivery=${delivery} strict-refresh-wait`
                     );
-                    await settlePushObligationAfterReviewAdmission(
-                      deps.review as never,
-                      job.owner,
-                      job.repo,
-                      job.prNumber,
-                      job.headSha,
-                      logger,
-                      {
-                        admitted: parked.queued,
-                      }
-                    );
+                    await settlePushObligationForAdmittedJob(deps.review as never, job, logger, parked.queued);
                     if (parked.queued) {
                       const cleared = await clearGithubSit(
                         reviewSitsFor(deps),
@@ -1003,17 +993,7 @@ export async function handleGithubWebhookEvent(
             : {}),
         });
         logger(`${result.queued ? "queued" : "deduped"} ${result.key} delivery=${delivery}`);
-        await settlePushObligationAfterReviewAdmission(
-          deps.review as never,
-          job.owner,
-          job.repo,
-          job.prNumber,
-          job.headSha,
-          logger,
-          {
-            admitted: result.queued,
-          }
-        );
+        await settlePushObligationForAdmittedJob(deps.review as never, job, logger, result.queued);
         if (result.queued) {
           const cleared = await clearGithubSit(reviewSitsFor(deps), job.owner, job.repo, job.prNumber, logger);
           if (cleared) return cleared;

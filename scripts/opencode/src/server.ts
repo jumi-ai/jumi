@@ -80,7 +80,7 @@ import {
   releasePiShutdownLease,
 } from "./pi_shutdown_contract.ts";
 import { dueLeaseCurrent, handlePiVisibilityTickError } from "./pi_visibility_tick.ts";
-import { settlePushObligationAfterReviewAdmission } from "./push_confirm.ts";
+import { settlePushObligationForAdmittedJob } from "./push_confirm.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { isQuotaWaitError, type QuotaCooldown } from "./quota.ts";
 import { handleReclaimPublishFailure } from "./reclaim_publish.ts";
@@ -823,17 +823,7 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
                     logger(
                       `${parked.queued ? "queued" : "deduped"} ${parked.key} delivery=${delivery} strict-refresh-wait`
                     );
-                    await settlePushObligationAfterReviewAdmission(
-                      deps.queue as never,
-                      job.owner,
-                      job.repo,
-                      job.prNumber,
-                      job.headSha,
-                      logger,
-                      {
-                        admitted: parked.queued,
-                      }
-                    );
+                    await settlePushObligationForAdmittedJob(deps.queue as never, job, logger, parked.queued);
                     if (payload.action === "opened" && deps.worker) {
                       try {
                         const { enqueueTakeoverForOpenedPull } = await import("./takeover.ts");
@@ -891,17 +881,7 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
               : {}),
           });
           logger(`${result.queued ? "queued" : "deduped"} ${result.key} delivery=${delivery}`);
-          await settlePushObligationAfterReviewAdmission(
-            deps.queue as never,
-            job.owner,
-            job.repo,
-            job.prNumber,
-            job.headSha,
-            logger,
-            {
-              admitted: result.queued,
-            }
-          );
+          await settlePushObligationForAdmittedJob(deps.queue as never, job, logger, result.queued);
           if (payload.action === "opened" && deps.worker?.api) {
             // The review above already enqueued (or deduped on retry). A
             // transient takeover failure stays retryable without marking the
