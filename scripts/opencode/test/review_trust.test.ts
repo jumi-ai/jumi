@@ -762,7 +762,7 @@ describe("review facts switch: carry open-blocker check", () => {
       }
       if (args[0] === "rev-parse") return TREE;
       if (args[0] === "merge-tree") return TREE;
-      if (args[0] === "diff" && args.includes("--name-only")) return "src/target.ts";
+      if (args[0] === "diff" && args.includes("--name-only")) return "src/target.ts\0";
       if (args[0] === "log") return "";
       if (args[0] === "diff") return "";
       throw new Error(`unexpected git ${args.join(" ")}`);

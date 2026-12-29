@@ -141,9 +141,18 @@ async function evaluatePiCarry(opts: {
     LC_ALL: process.env.LC_ALL,
     GIT_TERMINAL_PROMPT: "0",
   };
-  const pullRenamed = opts.pullFiles.some(
-    (file) => (file.status ?? "").toLowerCase() === "renamed" || (file.previous_filename ?? "").trim() !== ""
-  );
+  const pullFiles: readonly PullFile[] = Array.isArray(opts.pullFiles) ? opts.pullFiles : [];
+  const pullRenamed = pullFiles.some((file) => {
+    if (!file || typeof file !== "object") return false;
+    const status = typeof file.status === "string" ? file.status.toLowerCase() : "";
+    const previous = typeof file.previous_filename === "string" ? file.previous_filename : "";
+    return status === "renamed" || previous.trim() !== "";
+  });
+  const pullFilenames = Array.isArray(opts.pullFiles)
+    ? opts.pullFiles.map((file) =>
+        file && typeof file === "object" ? (file as { filename?: unknown }).filename : undefined
+      )
+    : undefined;
   const evaluated = await evaluateCarry({
     comments,
     reviews,
@@ -152,7 +161,7 @@ async function evaluatePiCarry(opts: {
     marker,
     headSha: opts.headSha,
     targetBranch: opts.targetBranch,
-    pullFilenames: opts.pullFiles.map((file) => file.filename),
+    pullFilenames: pullFilenames as readonly string[],
     git,
     cwd: opts.workspace,
     env: gitEnv,
@@ -214,6 +223,7 @@ export async function tryPublishPiCarry(opts: {
   home: string;
   persistMarkdown: (markdown: string) => Promise<void>;
   log?: (message: string) => void;
+  git?: GitRunner;
 }): Promise<ReviewResult | undefined> {
   const log = opts.log ?? (() => undefined);
   const carry = await evaluatePiCarry({
@@ -231,6 +241,7 @@ export async function tryPublishPiCarry(opts: {
     giteaUrl: opts.giteaUrl,
     ...(opts.webhookSecret ? { webhookSecret: opts.webhookSecret } : {}),
     ...(opts.forgeIdentity ? { forgeIdentity: opts.forgeIdentity } : {}),
+    ...(opts.git ? { git: opts.git } : {}),
     log,
   }).catch((err) => {
     log(`pi carry unavailable: ${errorMessage(err)}`);

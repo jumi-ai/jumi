@@ -42,7 +42,8 @@ function carryGit(opts: {
       return merge;
     }
     if (args[0] === "merge-tree") return autoTree;
-    if (args[0] === "diff" && args.includes("--name-only")) return mergeFiles.join("\n");
+    if (args[0] === "diff" && args.includes("--name-only"))
+      return mergeFiles.length > 0 ? `${mergeFiles.join("\0")}\0` : "";
     if (args[0] === "merge-base") return "";
     if (args[0] === "log") return "";
     if (args[0] === "diff") return "";

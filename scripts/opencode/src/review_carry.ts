@@ -22,8 +22,9 @@ type CarryEvaluation =
  *
  * Pi-only options extend the legacy gate without changing its defaults:
  * `targetTipSha` constrains the merge's second parent to the recorded target
- * tip, `pullRenamed`/`strictRenames`/`requirePullFiles`/`useNoRenames` add the
- * rename and proof guards, `label` prefixes the git-half log lines, and
+ * tip, `pullRenamed`/`strictRenames`/`useNoRenames` add the rename guards
+ * (`requirePullFiles` is retained for compatibility; PR files are required on
+ * both paths), `label` prefixes the git-half log lines, and
  * `redeliverCarried` republishes an already-carried head instead of refusing
  * it as already reviewed.
  */
@@ -48,7 +49,7 @@ export async function evaluateCarry(opts: {
   pullRenamed?: boolean;
   /** When true, a rename score in the merge diff declines as ambiguous (Pi path). */
   strictRenames?: boolean;
-  /** When true, an empty PR file list declines as incomplete proof (Pi path). */
+  /** Retained for callers of the earlier Pi-only guard; PR files are now required on both paths. */
   requirePullFiles?: boolean;
   /** When true, the merge diff passes `--no-renames` (Pi path). */
   useNoRenames?: boolean;
@@ -178,7 +179,7 @@ export async function tryCarryReview<T>(opts: {
   pullRenamed?: boolean;
   /** When true, a rename score in the merge diff declines as ambiguous (Pi path). */
   strictRenames?: boolean;
-  /** When true, an empty PR file list declines as incomplete proof (Pi path). */
+  /** Retained for callers of the earlier Pi-only guard; PR files are now required on both paths. */
   requirePullFiles?: boolean;
   /** When true, the merge diff passes `--no-renames` (Pi path). */
   useNoRenames?: boolean;

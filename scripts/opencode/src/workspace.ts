@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { childScratchDir, ensureEngineScratchIgnored } from "./engine_scratch.ts";
 import { forgeCommitterEmail, forgeCommitterName } from "./forge.ts";
 import { runGitInOwnedGroup } from "./git_abort.ts";
+import { decodeGitExactPaths, decodeGitText, readStreamBytes, wantsExactPathOutput } from "./git_output.ts";
 import type { Pull, Repo } from "./ports.ts";
 import type { ReviewJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
@@ -34,7 +35,12 @@ type GitCredentials = {
 
 export type GitRunner = (
   args: string[],
-  opts: { cwd: string; env: Record<string, string | undefined>; signal?: AbortSignal }
+  opts: {
+    cwd: string;
+    env: Record<string, string | undefined>;
+    signal?: AbortSignal;
+    exactPaths?: boolean;
+  }
 ) => Promise<string>;
 
 export { GIT_ABORT_GRACE_MS } from "./git_abort.ts";
@@ -52,31 +58,6 @@ export interface CheckoutPullRequestWorkspaceOptions {
   gitRunner?: GitRunner;
   logger?: (message: string) => void;
   abortSignal?: AbortSignal;
-}
-
-async function readStream(stream: ReadableStream<Uint8Array>): Promise<string> {
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-  const reader = stream.getReader();
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      chunks.push(value);
-      totalBytes += value.byteLength;
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  const output = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    output.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder().decode(output).trim();
 }
 
 function normalizeGiteaUrl(value: string): string {
@@ -603,9 +584,21 @@ export function gitEnv(auth: GitAuth): Record<string, string | undefined> {
 
 export async function runGit(
   args: string[],
-  opts: { cwd: string; env: Record<string, string | undefined>; signal?: AbortSignal }
+  opts: {
+    cwd: string;
+    env: Record<string, string | undefined>;
+    signal?: AbortSignal;
+    exactPaths?: boolean;
+  }
 ): Promise<string> {
   const signal = opts.signal;
+  const exactPaths = opts.exactPaths === true || wantsExactPathOutput(args);
+  const throwFailure = (stdout: string, stderr: string, exitCode: number): never => {
+    const secrets = [opts.env.GIT_AUTH_TOKEN];
+    const details = redactGitSecrets([stdout, stderr].filter(Boolean).join("\n"), secrets);
+    const command = redactGitSecrets(args.join(" "), secrets);
+    throw new Error(`git ${command} failed with exit code ${exitCode}${details ? `:\n${details}` : ""}`);
+  };
   if (!signal) {
     const proc = Bun.spawn(["git", ...args], {
       cwd: opts.cwd,
@@ -614,30 +607,25 @@ export async function runGit(
       env: opts.env,
     });
 
-    const [stdout, stderr, exitCode] = await Promise.all([
-      readStream(proc.stdout),
-      readStream(proc.stderr),
+    const [stdoutBytes, stderrBytes, exitCode] = await Promise.all([
+      readStreamBytes(proc.stdout),
+      readStreamBytes(proc.stderr),
       proc.exited,
     ]);
     if (exitCode !== 0) {
-      const secrets = [opts.env.GIT_AUTH_TOKEN];
-      const details = redactGitSecrets([stdout, stderr].filter(Boolean).join("\n"), secrets);
-      const command = redactGitSecrets(args.join(" "), secrets);
-      throw new Error(`git ${command} failed with exit code ${exitCode}${details ? `:\n${details}` : ""}`);
+      throwFailure(decodeGitText(stdoutBytes), decodeGitText(stderrBytes), exitCode);
     }
-    return stdout;
+    return exactPaths ? decodeGitExactPaths(stdoutBytes) : decodeGitText(stdoutBytes);
   }
 
   const { stdout, stderr, exitCode } = await runGitInOwnedGroup(args, {
     cwd: opts.cwd,
     env: opts.env,
     signal,
+    exactPaths,
   });
   if (exitCode !== 0) {
-    const secrets = [opts.env.GIT_AUTH_TOKEN];
-    const details = redactGitSecrets([stdout, stderr].filter(Boolean).join("\n"), secrets);
-    const command = redactGitSecrets(args.join(" "), secrets);
-    throw new Error(`git ${command} failed with exit code ${exitCode}${details ? `:\n${details}` : ""}`);
+    throwFailure(stdout, stderr, exitCode);
   }
   return stdout;
 }
