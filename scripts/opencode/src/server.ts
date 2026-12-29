@@ -1,4 +1,5 @@
 import { hostname } from "node:os";
+import { resolveApiKeyUsdCap } from "./api_key_spend.ts";
 import { drainAutomergeReconcile } from "./automerge_reconcile_drain.ts";
 import { BOARD_PORT, type BoardPullForge, createBoardFetchHandler } from "./board.ts";
 import { boardSignInAnchors } from "./board_runner_state.ts";
@@ -1484,7 +1485,12 @@ export function processEngineTick(
   logger: (message: string) => void = log
 ): Promise<"idle" | "processed"> {
   return runWithModelRunRecorder(
-    { limit: resolveModelRunLimit(config), now: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now() },
+    {
+      limit: resolveModelRunLimit(config),
+      usdCap: resolveApiKeyUsdCap(config),
+      now: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+      log: logger,
+    },
     async () => {
       const quotaRuntime = await prepareQuotaRuntime({
         store,
@@ -2434,7 +2440,7 @@ export async function startReviewer(config: ServiceConfig, deps: StartReviewerDe
         queue: store,
         logger,
         renderMetrics: async () =>
-          `${await renderQueueMetrics(store, new Date(), { ...(config.maxModelRunsPer24h !== undefined ? { limit: config.maxModelRunsPer24h } : {}), quotaLimits: resolveQuotaLimits(config) })}${renderWebhookMetrics()}${renderGithubMetrics()}${await renderLedgerMetrics(store)}`,
+          `${await renderQueueMetrics(store, new Date(), { ...(config.maxModelRunsPer24h !== undefined ? { limit: config.maxModelRunsPer24h } : {}), quotaLimits: resolveQuotaLimits(config), apiKeyUsdCap: resolveApiKeyUsdCap(config) })}${renderWebhookMetrics()}${renderGithubMetrics()}${await renderLedgerMetrics(store)}`,
         getPR: (owner, repo, index) => api.getPR(owner, repo, index),
         ciApi: api,
         ciHome: config.home,
@@ -2510,6 +2516,7 @@ export async function startReviewer(config: ServiceConfig, deps: StartReviewerDe
             maxFollowupRounds: config.maxFollowupRounds,
             blockingQuestionAuthors: config.blockingQuestionAuthors,
             quotaLimits: resolveQuotaLimits(config),
+            apiKeyUsdCap: resolveApiKeyUsdCap(config),
             home: config.home,
             githubAppWarnings,
             signInAnchors: boardSignInAnchors({

@@ -16,20 +16,25 @@
  * elapsed retry budgets paused by the wait duration.
  */
 
-import { AsyncLocalStorage } from "node:async_hooks";
-import { type Engine, EngineFailedError, type EngineResult, type EngineRunOptions } from "./engine.ts";
+import { MAX_API_KEY_USD_PER_MONTH_ENV } from "./api_key_spend.ts";
+import {
+  LIMIT_WAIT_KIND,
+  LIMIT_WAIT_PREFIX,
+  MAX_MODEL_RUNS_PER_24H_ENV,
+  MODEL_RUN_LIMIT_NAME,
+  type ModelRunCapacityStore,
+} from "./model_run_types.ts";
 import { fromBase64Url, toBase64Url } from "./pi_credit_marker.ts";
-import type { JobKind } from "./review_jobs.ts";
-import { resolveQuotaRuntime } from "./subscription_quota.ts";
 import { parsePositiveIntValue } from "./util/env.ts";
-import { errorMessage } from "./util/error.ts";
 
-export const MAX_MODEL_RUNS_PER_24H_ENV = "MAX_MODEL_RUNS_PER_24H";
-export const MODEL_RUN_WINDOW_MS = 24 * 60 * 60 * 1000;
-/** The shared wait kind and the name of this limit, used by markers and the board. */
-const LIMIT_WAIT_KIND = "waiting on a limit";
-export const LIMIT_WAIT_PREFIX = "limit-wait:";
-const MODEL_RUN_LIMIT_NAME = MAX_MODEL_RUNS_PER_24H_ENV;
+export {
+  beforeModelRun,
+  bindActiveModelRunLease,
+  runWithModelRunRecorder,
+  withModelRunAdmission,
+} from "./model_run_recorder.ts";
+export * from "./model_run_types.ts";
+export { MAX_API_KEY_USD_PER_MONTH_ENV };
 
 export function resolveModelRunLimit(
   config: { maxModelRunsPer24h?: number | null },
@@ -45,172 +50,6 @@ export function resolveModelRunLimit(
   } catch {
     return null;
   }
-}
-
-export class ModelRunLimitWaitError extends Error {
-  readonly limitName: string;
-  readonly limit: number;
-  readonly dueAtMs: number;
-
-  constructor(input: { limitName?: string; limit: number; dueAtMs: number }) {
-    super(`${LIMIT_WAIT_KIND} (${input.limitName ?? MODEL_RUN_LIMIT_NAME})`);
-    this.name = "ModelRunLimitWaitError";
-    this.limitName = input.limitName ?? MODEL_RUN_LIMIT_NAME;
-    this.limit = input.limit;
-    this.dueAtMs = input.dueAtMs;
-  }
-}
-
-export function isModelRunLimitWaitError(err: unknown): err is ModelRunLimitWaitError {
-  return err instanceof ModelRunLimitWaitError || (err as { name?: unknown } | null)?.name === "ModelRunLimitWaitError";
-}
-
-export class ModelRunLimitRecordError extends EngineFailedError {
-  constructor(detail: string) {
-    super(`model run record failed: ${detail}`, true);
-    this.name = "ModelRunLimitRecordError";
-  }
-}
-
-export function isModelRunLimitRecordError(err: unknown): err is ModelRunLimitRecordError {
-  return (
-    err instanceof ModelRunLimitRecordError || (err as { name?: unknown } | null)?.name === "ModelRunLimitRecordError"
-  );
-}
-
-export function isModelRunLimitError(err: unknown): boolean {
-  return isModelRunLimitWaitError(err) || isModelRunLimitRecordError(err);
-}
-
-export interface ModelRunAdmissionInput {
-  jobId: number | null;
-  jobKey: string;
-  kind: JobKind;
-  limit: number | null;
-  now?: Date;
-}
-
-export interface ModelRunAdmissionResult {
-  admitted: boolean;
-  limit?: number;
-  windowCount?: number;
-  dueAtMs?: number;
-}
-
-export interface ModelRunRecordInput {
-  jobId: number | null;
-  jobKey: string;
-  kind: JobKind;
-  now?: Date;
-}
-
-/** Store surface the model-run cap relies on. Both stores implement the same contract. */
-export interface ModelRunCapacityStore {
-  admitModelRun(input: ModelRunAdmissionInput): Promise<ModelRunAdmissionResult>;
-  recordModelRun(input: ModelRunRecordInput): Promise<void>;
-  parkModelRunWait(id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date): Promise<boolean>;
-  countModelRunsInWindow(now?: Date): Promise<number>;
-  countModelRunWaiters(limitName?: string): Promise<number>;
-}
-
-export interface ModelRunRow {
-  id: number;
-  jobId: number | null;
-  jobKey: string;
-  kind: JobKind;
-  startedAt: number;
-}
-
-export interface ModelRunLeaseBinding {
-  jobId: number | null;
-  jobKey: string;
-  kind: JobKind;
-  store: ModelRunCapacityStore;
-}
-
-interface ModelRunRecorderState {
-  limit: number | null;
-  now: () => number;
-  lease?: ModelRunLeaseBinding & { admitted: boolean };
-}
-
-const recorderStorage = new AsyncLocalStorage<ModelRunRecorderState>();
-
-/**
- * Run one lease-owning tick with its own model-run recorder. Async-local
- * state keeps two ticks racing in one process isolated on their own lease
- * and limit decision.
- */
-export function runWithModelRunRecorder<T>(opts: { limit?: number | null; now?: () => number }, fn: () => T): T {
-  return recorderStorage.run({ limit: opts.limit ?? null, now: opts.now ?? Date.now }, fn);
-}
-
-export function bindActiveModelRunLease(binding: ModelRunLeaseBinding): void {
-  const state = recorderStorage.getStore();
-  if (state) state.lease = { ...binding, admitted: false };
-}
-
-/**
- * Account for one model runner start right before it begins. The first call
- * of a lease atomically checks and records; later calls of the same lease
- * only record. With a limit configured a failed record blocks the run (the
- * caller's existing infra retry handles it); with no limit set it never
- * blocks a run.
- */
-export async function beforeModelRun(): Promise<void> {
-  const state = recorderStorage.getStore();
-  const lease = state?.lease;
-  if (!state || !lease) return;
-  // Without a limit the record only timestamps the run; skip the injected
-  // seam clock so existing flows keep their exact clock-call budget.
-  const nowMs = state.limit != null ? state.now() : Date.now();
-  if (!lease.admitted) {
-    try {
-      const result = await lease.store.admitModelRun({
-        jobId: lease.jobId,
-        jobKey: lease.jobKey,
-        kind: lease.kind,
-        limit: state.limit,
-        now: new Date(nowMs),
-      });
-      if (!result.admitted) {
-        throw new ModelRunLimitWaitError({
-          limit: state.limit ?? result.limit ?? 0,
-          dueAtMs: result.dueAtMs ?? nowMs,
-        });
-      }
-      lease.admitted = true;
-    } catch (err) {
-      if (isModelRunLimitWaitError(err)) throw err;
-      if (state.limit != null) throw new ModelRunLimitRecordError(errorMessage(err));
-      lease.admitted = true;
-    }
-    return;
-  }
-  try {
-    await lease.store.recordModelRun({
-      jobId: lease.jobId,
-      jobKey: lease.jobKey,
-      kind: lease.kind,
-      now: new Date(nowMs),
-    });
-  } catch (err) {
-    if (state.limit != null) throw new ModelRunLimitRecordError(errorMessage(err));
-  }
-}
-
-/** Wrap a legacy base engine so every actual spawn passes the model-run gate. */
-export function withModelRunAdmission(engine: Engine): Engine {
-  return async (opts: EngineRunOptions): Promise<EngineResult> => {
-    if (!opts.abortSignal?.aborted) {
-      if ((opts.type === "claude" || opts.type === "codex") && opts.auth !== "api-key") {
-        const { assertQuotaAllowsSpawn } = await import("./quota_rest.ts");
-        await assertQuotaAllowsSpawn(opts.quotaRuntime ?? resolveQuotaRuntime(), opts);
-      }
-      await beforeModelRun();
-    }
-    return engine(opts);
-  };
 }
 
 export interface LimitWaitMarker {

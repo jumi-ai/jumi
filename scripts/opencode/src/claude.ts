@@ -682,6 +682,7 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
     })();
 
     const childPid = proc.pid;
+    opts.modelRunObserver?.childStarted();
     await opts.onPid?.(childPid);
     const onAbort = () => {
       try {
@@ -723,6 +724,12 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
       if (timeout) clearTimeout(timeout);
     }
 
+    const reportedFields: Pick<EngineResult, "costUsd" | "sessionId"> = {};
+    const reportedCostUsd = parser.costUsd();
+    if (reportedCostUsd !== undefined) reportedFields.costUsd = reportedCostUsd;
+    const reportedSessionId = parser.sessionId();
+    if (reportedSessionId !== undefined) reportedFields.sessionId = reportedSessionId;
+    opts.modelRunObserver?.childReported(reportedFields);
     if (!isClaudeApiKeyRunner(opts)) {
       logClaudeQuotaSampleOnce(log, { runner: claudeRunnerDisplayName(opts), ...parser.quotaSampleState() });
     }
@@ -730,6 +737,7 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
     // timeout, 143, cancel). Fail-open: no usage records nothing.
     const parsedUsage = parser.usage();
     recordClaudeUsage(parsedUsage);
+    const finishRun = (result: EngineResult): EngineResult => observeEngineRun(opts, { ...reportedFields, ...result });
     // The API key gets the same redaction as the setup token wherever the
     // parent publishes child text: logs, traces, diary, board, issue and PR
     // text. The value is resolved from the parent env, never from the child.
@@ -766,7 +774,7 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
             `claude runner ${claudeRunnerDisplayName(opts)} hit credit exhaustion on a subscription runner: billed through an API key`
           );
         }
-        return observeEngineRun(opts, {
+        return finishRun({
           status: "stuck",
           exitCode,
           stdout,
@@ -779,16 +787,16 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
       if (auth || looksLikeProviderAuthDeath(message)) {
         if (stderr) log(`[claude stderr] ${stderr}`);
         const authMessage = providerAuthDeathForRun({ ...opts, type: "claude" });
-        observeEngineRun(opts, { status: "exit", infra: false, auth: true, durationMs, message: authMessage });
+        finishRun({ status: "exit", infra: false, auth: true, durationMs, message: authMessage });
         throw new EngineFailedError(authMessage, false, { auth: true });
       }
       const isInfra = looksLikeInfraStderr(message);
-      observeEngineRun(opts, { status: "exit", infra: isInfra, durationMs, message });
+      finishRun({ status: "exit", infra: isInfra, durationMs, message });
       throw new EngineFailedError(message, isInfra);
     }
 
     if (timedOut) {
-      return observeEngineRun(opts, {
+      return finishRun({
         status: "timeout",
         exitCode,
         stdout,
@@ -803,7 +811,7 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
     // may publish as a sandboxed review. The infra ladder requeues it.
     if (sandboxHookFailure) {
       if (stderr) log(`[claude stderr] ${stderr}`);
-      return observeEngineRun(opts, {
+      return finishRun({
         status: "exit",
         exitCode,
         stdout,
@@ -826,7 +834,7 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
     if (refusalCheck.refusal) {
       const refusal = refusalCheck.refusal;
       log(redact(formatClaudeRefusalLog(refusal, claudeRunnerDisplayName(opts))));
-      return observeEngineRun(opts, {
+      return finishRun({
         status: "exit",
         exitCode,
         stdout,
@@ -837,7 +845,7 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
       });
     }
     if (exitCode === 0 && parser.inspection().errorResult) {
-      return observeEngineRun(opts, {
+      return finishRun({
         status: "exit",
         exitCode,
         stdout,
@@ -849,7 +857,7 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
 
     if (exitCode === 0) {
       if (stderr) log(`[claude stderr] ${stderr}`);
-      return observeEngineRun(opts, { status: "ok", exitCode: 0, stdout, durationMs });
+      return finishRun({ status: "ok", exitCode: 0, stdout, durationMs });
     }
 
     if (credit) {
@@ -859,7 +867,7 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
           `claude runner ${claudeRunnerDisplayName(opts)} hit credit exhaustion on a subscription runner: billed through an API key`
         );
       }
-      return observeEngineRun(opts, {
+      return finishRun({
         status: "stuck",
         exitCode,
         stdout,
@@ -872,7 +880,7 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
 
     if (quota) {
       if (stderr) log(`[claude stderr] ${stderr}`);
-      return observeEngineRun(opts, {
+      return finishRun({
         status: "stuck",
         exitCode,
         stdout,
@@ -885,7 +893,7 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
 
     if (auth) {
       if (stderr) log(`[claude stderr] ${stderr}`);
-      return observeEngineRun(opts, {
+      return finishRun({
         status: "exit",
         exitCode,
         stdout,
@@ -897,7 +905,7 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
     }
 
     if (stderr) log(`[claude stderr] ${stderr}`);
-    return observeEngineRun(opts, {
+    return finishRun({
       status: "exit",
       exitCode,
       stdout,

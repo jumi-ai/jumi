@@ -15,7 +15,7 @@ import {
 } from "./runners.ts";
 import { searxngUrlFromEnv } from "./searxng.ts";
 import { parseQuotaPercentLimits } from "./subscription_quota.ts";
-import { csvEnv, intEnv, optionalEnv, parsePositiveIntValue } from "./util/env.ts";
+import { csvEnv, intEnv, optionalEnv, parsePositiveIntValue, parsePositiveNumberValue } from "./util/env.ts";
 
 export interface WorkerConfig {
   host: string;
@@ -92,6 +92,8 @@ export interface WorkerConfig {
   maxJobAttempts: number;
   /** Optional rolling 24h model-run cap (`MAX_MODEL_RUNS_PER_24H`). Unset means no limit. */
   maxModelRunsPer24h?: number;
+  /** Optional monthly USD cap for legacy Claude API-key runners (`MAX_API_KEY_USD_PER_MONTH`). Unset means no cap. */
+  maxApiKeyUsdPerMonth?: number;
   /** Optional subscription quota rest percentage for the 5h window (`MAX_QUOTA_PERCENT_5H`). Unset means no limit. */
   maxQuotaPercent5h?: number;
   /** Optional subscription quota rest percentage for the weekly window (`MAX_QUOTA_PERCENT_WEEKLY`). Unset means no limit. */
@@ -223,6 +225,9 @@ export function loadWorkerConfig(env: Env = process.env, opts: { requireWebhookS
   const rawMaxModelRuns = optionalEnv(resolved, "MAX_MODEL_RUNS_PER_24H");
   const maxModelRunsPer24h =
     rawMaxModelRuns === undefined ? undefined : parsePositiveIntValue("MAX_MODEL_RUNS_PER_24H", rawMaxModelRuns);
+  const rawMaxApiKeyUsd = optionalEnv(resolved, "MAX_API_KEY_USD_PER_MONTH");
+  const maxApiKeyUsdPerMonth =
+    rawMaxApiKeyUsd === undefined ? undefined : parsePositiveNumberValue("MAX_API_KEY_USD_PER_MONTH", rawMaxApiKeyUsd);
   const quotaLimits = parseQuotaPercentLimits({
     fiveHour: optionalEnv(resolved, "MAX_QUOTA_PERCENT_5H"),
     weekly: optionalEnv(resolved, "MAX_QUOTA_PERCENT_WEEKLY"),
@@ -291,6 +296,7 @@ export function loadWorkerConfig(env: Env = process.env, opts: { requireWebhookS
     leaseMs: intEnv(resolved, "LEASE_MS", opencodeTimeoutMs + 10 * 60 * 1000),
     maxJobAttempts: intEnv(resolved, "MAX_JOB_ATTEMPTS", 2),
     ...(maxModelRunsPer24h !== undefined ? { maxModelRunsPer24h } : {}),
+    ...(maxApiKeyUsdPerMonth !== undefined ? { maxApiKeyUsdPerMonth } : {}),
     ...(quotaLimits.fiveHour !== undefined ? { maxQuotaPercent5h: quotaLimits.fiveHour } : {}),
     ...(quotaLimits.weekly !== undefined ? { maxQuotaPercentWeekly: quotaLimits.weekly } : {}),
     // Deployment-only harness selector: unset is legacy, invalid fails startup.

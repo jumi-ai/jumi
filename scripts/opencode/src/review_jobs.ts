@@ -1,3 +1,5 @@
+import { buildApiKeySpendView, renderApiKeySpendMetrics, resolveApiKeyUsdCap } from "./api_key_spend.ts";
+import * as apiKeySpendStore from "./api_key_spend_store.ts";
 import {
   AUTOMERGE_RECONCILE_SCHEMA_SQL,
   type AutomergeReconcileStore,
@@ -209,6 +211,10 @@ const JOB_KINDS = ["review", "implement", "follow-up", "conflict"] as const;
 export type JobKind = (typeof JOB_KINDS)[number];
 export const REVIEW_KIND: JobKind = "review";
 export const WORKER_JOB_KINDS: readonly JobKind[] = ["implement", "follow-up", "conflict"];
+
+/** An `implement` due this long stops deferring to follow-up/conflict work (#1543);
+ * due time counts from `leased_until` (timer/limit expiry) or creation. */
+const WORKER_PRIORITY_IMPLEMENT_AGE_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Fence refusal from `markCancelled`: the `leased_by`/`state = 'leased'`
@@ -540,8 +546,10 @@ export interface ReviewJobStore extends modelRunLimit.ModelRunCapacityStore {
   /**
    * Dispatch peek with the same runnable conditions as `lease()` (not the
    * `queued` count, which includes backoff rows and same-issue-held rows):
-   * `queued`, not-before passed, and no same-issue worker lease held. Oldest
-   * first. No state change: the one-shot Job leases the row itself.
+   * `queued`, not-before passed, and no same-issue worker lease held.
+   * Reviews oldest-first; worker kinds use the `lease()` tier order
+   * (follow-up/conflict and 24h-due implements first). No state change:
+   * the one-shot Job leases the row itself.
    * `exclude` holds current Job identities from a valid inventory; matching
    * rows are skipped before the limit so free slots fill past AlreadyExists
    * rows. Only a valid inventory may supply exclusions: an unreadable list
@@ -1719,6 +1727,38 @@ function leasesWorkerKinds(kinds: readonly JobKind[]): boolean {
   return kinds.some((kind) => isWorkerKind(kind));
 }
 
+/**
+ * Worker tiers (issue #1543): follow-up/conflict first, plus implements due
+ * at least `WORKER_PRIORITY_IMPLEMENT_AGE_MS`; oldest first within a tier.
+ * Postgres twin: `workerPriorityOrderBy`, built from the same constant.
+ */
+function workerPriorityTier(row: Pick<ReviewJobRecord, "kind" | "createdAt" | "leasedUntil">, nowMs: number): number {
+  const kind = rowKind(row);
+  if (kind === "follow-up" || kind === "conflict") return 0;
+  if (kind === "implement") {
+    const dueSinceMs = row.leasedUntil ?? row.createdAt;
+    return dueSinceMs <= nowMs - WORKER_PRIORITY_IMPLEMENT_AGE_MS ? 0 : 1;
+  }
+  return 1;
+}
+
+/** Postgres worker-tier `ORDER BY` (#1543) shared by `lease` (`$3` = now) and `peekRunnable` (`$2` = now).
+ * Threshold interpolates `WORKER_PRIORITY_IMPLEMENT_AGE_MS`, matching `workerPriorityTier`. */
+function workerPriorityOrderBy(nowParam: "$2" | "$3"): string {
+  return `ORDER BY CASE WHEN kind IN ('follow-up', 'conflict') OR (kind = 'implement' AND COALESCE(leased_until, created_at) <= ${nowParam}::timestamptz - (${WORKER_PRIORITY_IMPLEMENT_AGE_MS} * interval '1 millisecond')) THEN 0 ELSE 1 END ASC, created_at ASC, id ASC`;
+}
+
+/** Queue comparison shared by the in-memory `lease`/`peekRunnable`. */
+function compareQueuedRows(workerPriority: boolean, nowMs: number): (a: ReviewJobRecord, b: ReviewJobRecord) => number {
+  return (a, b) => {
+    if (workerPriority) {
+      const tier = workerPriorityTier(a, nowMs) - workerPriorityTier(b, nowMs);
+      if (tier !== 0) return tier;
+    }
+    return a.createdAt - b.createdAt || a.id - b.id;
+  };
+}
+
 export function isImplementTerminal(
   row: Pick<ReviewJobRecord, "kind" | "state" | "resultReason" | "payload">,
   job: IssueJob
@@ -2343,13 +2383,17 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     return this.locked(() => {
       const allowed = kindsOrReview(kinds);
       const serializeWorkers = leasesWorkerKinds(allowed);
+      // Worker priority only for a worker-only queue (Postgres twin below).
+      const workerPriority = allowed.every((kind) => isWorkerKind(kind));
       const ts = now.getTime();
-      const row = this.rows.find((item) => {
-        if (item.state !== "queued" || !allowed.includes(rowKind(item))) return false;
-        if (item.leasedUntil != null && item.leasedUntil > ts) return false;
-        if (serializeWorkers && isWorkerKind(rowKind(item)) && workerIssueIsLeased(this.rows, item)) return false;
-        return true;
-      });
+      const row = this.rows
+        .filter((item) => {
+          if (item.state !== "queued" || !allowed.includes(rowKind(item))) return false;
+          if (item.leasedUntil != null && item.leasedUntil > ts) return false;
+          if (serializeWorkers && isWorkerKind(rowKind(item)) && workerIssueIsLeased(this.rows, item)) return false;
+          return true;
+        })
+        .sort(compareQueuedRows(workerPriority, ts))[0];
       if (!row) return undefined;
       row.state = "leased";
       row.leasedBy = leasedBy;
@@ -2452,6 +2496,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     return this.locked(() => {
       const allowed = kindsOrReview(kinds);
       const serializeWorkers = leasesWorkerKinds(allowed);
+      const workerPriority = allowed.every((kind) => isWorkerKind(kind));
       const ts = now.getTime();
       const cap = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), 500) : 0;
       if (cap <= 0) return [];
@@ -2481,7 +2526,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
             return false;
           return true;
         })
-        .sort((a, b) => a.createdAt - b.createdAt || a.id - b.id)
+        .sort(compareQueuedRows(workerPriority, ts))
         .slice(0, cap)
         .map((row) => ({ ...row }));
     });
@@ -2865,6 +2910,10 @@ export class MemoryReviewJobStore implements ReviewJobStore {
 
   admitModelRun = (input: modelRunLimit.ModelRunAdmissionInput) => mrs.memoryAdmitModelRun(this, input);
   recordModelRun = (input: modelRunLimit.ModelRunRecordInput) => mrs.memoryRecordModelRun(this, input);
+  recordModelRunCost = (input: modelRunLimit.ModelRunCostInput) =>
+    apiKeySpendStore.memoryRecordModelRunCost(this, input);
+  releaseModelRun = (input: modelRunLimit.ModelRunReleaseInput) => apiKeySpendStore.memoryReleaseModelRun(this, input);
+  getApiKeyMonthlySpend = (now?: Date) => apiKeySpendStore.memoryGetApiKeyMonthlySpend(this, now);
   parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date) =>
     mrs.memoryParkModelRunWait(this, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}) });
   countModelRunsInWindow = (now?: Date) => mrs.memoryCountModelRunsInWindow(this, now);
@@ -5059,6 +5108,21 @@ export async function assertLedgerSchema(sql: SqlClient): Promise<void> {
       `ledger schema is outdated (pi_pool_holds missing columns: ${missingPoolColumns.join(", ")}); router must migrate first`
     );
   }
+  const modelRunColumns = asRows<{ name: unknown }>(
+    await sql.unsafe(
+      `SELECT column_name AS name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'jumi_model_runs' AND column_name = ANY($1::text[])`,
+      [pgTextArrayLiteral([...apiKeySpendStore.API_KEY_SPEND_COLUMNS])]
+    )
+  );
+  const presentModelRunColumns = new Set(modelRunColumns.map((row) => str(row.name)));
+  const missingModelRunColumns = apiKeySpendStore.API_KEY_SPEND_COLUMNS.filter(
+    (col) => !presentModelRunColumns.has(col)
+  );
+  if (missingModelRunColumns.length > 0) {
+    throw new Error(
+      `ledger schema is outdated (jumi_model_runs missing columns: ${missingModelRunColumns.join(", ")}); router must migrate first`
+    );
+  }
 }
 
 /**
@@ -5185,6 +5249,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(AUTOMERGE_RECONCILE_SCHEMA_SQL);
         await tx.unsafe(PUSH_CONFIRM_SCHEMA_SQL);
         await tx.unsafe(mrs.MODEL_RUNS_SCHEMA_SQL);
+        await tx.unsafe(apiKeySpendStore.API_KEY_SPEND_SCHEMA_SQL);
         await tx.unsafe(quotaLedger.RUNNER_QUOTA_READINGS_SCHEMA_SQL);
         await tx.unsafe(PI_POOL_HOLDS_SCHEMA_SQL);
         // Recovery-board repair suppressions share this ledger: create them
@@ -5734,6 +5799,8 @@ export class PgReviewJobStore implements ReviewJobStore {
     const allowed = kindsOrReview(kinds);
     const until = new Date(now.getTime() + leaseMs).toISOString();
     const serializeWorkers = leasesWorkerKinds(allowed);
+    const workerPriority = allowed.every((kind) => isWorkerKind(kind));
+    const orderBy = workerPriority ? workerPriorityOrderBy("$3") : `ORDER BY created_at ASC, id ASC`;
     const runnable = `(leased_until IS NULL OR leased_until <= $3::timestamptz)`;
     const query = serializeWorkers
       ? `UPDATE review_jobs
@@ -5749,7 +5816,7 @@ export class PgReviewJobStore implements ReviewJobStore {
                  AND held.repo = review_jobs.repo
                  AND held.issue_number IS NOT DISTINCT FROM review_jobs.issue_number
              )
-           ORDER BY created_at ASC, id ASC
+           ${orderBy}
            FOR UPDATE SKIP LOCKED
            LIMIT 1
          )
@@ -5929,6 +5996,8 @@ export class PgReviewJobStore implements ReviewJobStore {
     if (cap <= 0) return [];
     const nowIso = now.toISOString();
     const serializeWorkers = leasesWorkerKinds(allowed);
+    const workerPriority = allowed.every((kind) => isWorkerKind(kind));
+    const orderBy = workerPriority ? workerPriorityOrderBy("$2") : `ORDER BY created_at ASC, id ASC`;
     const valid = (exclude ?? []).filter(
       (entry) =>
         Number.isInteger(entry.id) &&
@@ -5966,7 +6035,7 @@ export class PgReviewJobStore implements ReviewJobStore {
                 AND held.issue_number IS NOT DISTINCT FROM review_jobs.issue_number
             )
             ${clause}
-          ORDER BY created_at ASC, id ASC
+          ${orderBy}
           LIMIT $4`,
           [pgTextArrayLiteral(allowed), nowIso, pgTextArrayLiteral([...WORKER_JOB_KINDS]), cap, ...params]
         )
@@ -6873,6 +6942,10 @@ export class PgReviewJobStore implements ReviewJobStore {
 
   admitModelRun = (input: modelRunLimit.ModelRunAdmissionInput) => mrs.pgAdmitModelRun(this.sql, input);
   recordModelRun = (input: modelRunLimit.ModelRunRecordInput) => mrs.pgRecordModelRun(this.sql, input);
+  recordModelRunCost = (input: modelRunLimit.ModelRunCostInput) =>
+    apiKeySpendStore.pgRecordModelRunCost(this.sql, input);
+  releaseModelRun = (input: modelRunLimit.ModelRunReleaseInput) => apiKeySpendStore.pgReleaseModelRun(this.sql, input);
+  getApiKeyMonthlySpend = (now?: Date) => apiKeySpendStore.pgGetApiKeyMonthlySpend(this.sql, now);
   parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date) =>
     mrs.pgParkModelRunWait(this.sql, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}) });
   countModelRunsInWindow = (now?: Date) => mrs.pgCountModelRunsInWindow(this.sql, now);
@@ -8846,7 +8919,11 @@ export function isJobMode(env: Record<string, string | undefined> = process.env)
 export async function renderQueueMetrics(
   store: ReviewJobStore,
   now = new Date(),
-  opts?: { limit?: number | null; quotaLimits?: import("./subscription_quota.ts").QuotaPercentLimits }
+  opts?: {
+    limit?: number | null;
+    quotaLimits?: import("./subscription_quota.ts").QuotaPercentLimits;
+    apiKeyUsdCap?: number | null;
+  }
 ): Promise<string> {
   const counts = await store.countByKindState();
   const ages = await store.oldestQueuedAgeSeconds(now);
@@ -8888,5 +8965,17 @@ export async function renderQueueMetrics(
     now,
     opts?.quotaLimits ? { limits: opts.quotaLimits } : {}
   );
-  return `${lines.join("\n")}\n${await modelRunLimit.renderModelRunMetrics(store, now, opts)}${quotaMetrics}`;
+  const apiKeySpend = await store.getApiKeyMonthlySpend(now);
+  const apiKeyCap = opts?.apiKeyUsdCap !== undefined ? opts.apiKeyUsdCap : resolveApiKeyUsdCap({}, process.env);
+  const apiKeyView = buildApiKeySpendView({
+    monthStartMs: apiKeySpend.monthStartMs,
+    spentUsd: apiKeySpend.spentUsd,
+    capUsd: apiKeyCap,
+  });
+  const apiKeyMetrics = renderApiKeySpendMetrics({
+    monthSpendUsd: apiKeyView.monthSpendUsd,
+    capUsd: apiKeyView.capUsd,
+    resting: apiKeyView.resting,
+  });
+  return `${lines.join("\n")}\n${await modelRunLimit.renderModelRunMetrics(store, now, opts)}${apiKeyMetrics}${quotaMetrics}`;
 }

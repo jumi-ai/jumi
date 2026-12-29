@@ -13,6 +13,8 @@ import {
 import { EngineFailedError } from "../src/engine.ts";
 import { encodeInfraMarker } from "../src/infra.ts";
 import {
+  encodeLimitWaitMarker,
+  MAX_API_KEY_USD_PER_MONTH_ENV,
   MODEL_RUN_WINDOW_MS,
   ModelRunLimitWaitError,
   parseLimitWaitMarker,
@@ -31,6 +33,7 @@ import {
   MAX_ATTEMPTS_REASON,
   MarkCancelledRefusedError,
   MarkPublishedRefusedError,
+  MemoryReviewJobStore,
   openPgReviewJobStoreForJob,
   PgReviewJobStore,
   QueueUnavailableError,
@@ -204,7 +207,9 @@ describePg("PgReviewJobStore against real postgres", () => {
     await store.enqueueIssue(makeIssueJob());
     await store.enqueueIssue(makeIssueJob({ mode: "follow-up", prNumber: 7, headSha: "sha1", delivery: "d2" }));
     const first = await store.lease("worker-a", 60_000, new Date(), WORKER_JOB_KINDS);
-    expect(first?.kind).toBe("implement");
+    // Worker priority (#1543): the follow-up leases before the older implement
+    // for the same issue; the queued implement is the row the index must reject.
+    expect(first?.kind).toBe("follow-up");
 
     const queued = asRows<{ id: unknown }>(await sql.unsafe(`SELECT id FROM review_jobs WHERE state = 'queued'`));
     expect(queued).toHaveLength(1);
@@ -284,18 +289,19 @@ describePg("PgReviewJobStore against real postgres", () => {
 
     const first = await store.lease("worker-a", 60_000, new Date(), WORKER_JOB_KINDS);
     expect(first?.issueNumber).toBe(12);
-    expect(first?.kind).toBe("implement");
+    // Worker priority (#1543): the follow-up leases before the older implement.
+    expect(first?.kind).toBe("follow-up");
 
-    // Without the NOT EXISTS guard the oldest runnable row is issue 12's follow-up, whose
-    // UPDATE trips the unique index; the lease would come back empty and issue 13 would
-    // wait behind a job it has nothing to do with.
+    // Without the NOT EXISTS guard the next runnable row for issue 12 is its queued
+    // implement sibling, whose UPDATE trips the unique index; the lease would come
+    // back empty and issue 13 would wait behind a job it has nothing to do with.
     const second = await store.lease("worker-b", 60_000, new Date(), WORKER_JOB_KINDS);
     expect(second?.issueNumber).toBe(13);
 
     await store.markPublished(first!.id, "worker-a", { state: "succeeded" });
     const third = await store.lease("worker-c", 60_000, new Date(), WORKER_JOB_KINDS);
     expect(third?.issueNumber).toBe(12);
-    expect(third?.kind).toBe("follow-up");
+    expect(third?.kind).toBe("implement");
   });
 
   test("reclaim requeues an expired lease and publishes failure at the attempt cap", async () => {
@@ -1980,6 +1986,167 @@ describePg("PgReviewJobStore against real postgres", () => {
     expect(Math.round(ages.conflict)).toBe(1_800);
   });
 
+  // Worker priority (issue #1543), Postgres twins of the in-memory suite
+  // in review_jobs.test.ts: peek and lease share one tier order.
+  async function workerPriorityRowsPg() {
+    await store.enqueueIssue(makeIssueJob({ delivery: "pg-wp-impl-d" }));
+    await store.enqueueIssue(
+      makeIssueJob({
+        mode: "follow-up",
+        prNumber: 7,
+        headSha: "pg-wp-fu-sha",
+        delivery: "pg-wp-fu-d",
+        issueNumber: 21,
+        htmlUrl: "https://gitea.kirmanak.stream/kirmanak/demo/issues/21",
+      })
+    );
+    await store.enqueueIssue(
+      makeIssueJob({
+        mode: "conflict",
+        prNumber: 8,
+        headSha: "pg-wp-cf-sha",
+        delivery: "pg-wp-cf-d",
+        issueNumber: 22,
+        htmlUrl: "https://gitea.kirmanak.stream/kirmanak/demo/issues/22",
+      })
+    );
+    return {
+      implementId: await singleRowId(`kind = 'implement'`),
+      followUpId: await singleRowId(`kind = 'follow-up'`),
+      conflictId: await singleRowId(`kind = 'conflict'`),
+    };
+  }
+
+  test("worker priority: follow-up and conflict lease before an older implement on postgres, peek agreeing", async () => {
+    const nowMs = Date.now();
+    const ids = await workerPriorityRowsPg();
+    await stampRow(ids.implementId, nowMs - 2 * 3_600_000, nowMs - 2 * 3_600_000);
+    await stampRow(ids.followUpId, nowMs - 3_600_000, nowMs - 3_600_000);
+    await stampRow(ids.conflictId, nowMs - 1_800_000, nowMs - 1_800_000);
+    const peeked = await store.peekRunnable(WORKER_JOB_KINDS, 10, new Date(nowMs));
+    expect(peeked.map((row) => row.kind)).toEqual(["follow-up", "conflict", "implement"]);
+    expect((await store.lease("w1", 60_000, new Date(nowMs), WORKER_JOB_KINDS))?.id).toBe(peeked[0]?.id);
+    expect((await store.lease("w2", 60_000, new Date(nowMs), WORKER_JOB_KINDS))?.kind).toBe("conflict");
+    expect((await store.lease("w3", 60_000, new Date(nowMs), WORKER_JOB_KINDS))?.kind).toBe("implement");
+  });
+
+  test("worker priority: an implement due for more than 24 hours beats a newer follow-up on postgres", async () => {
+    const nowMs = Date.now();
+    const ids = await workerPriorityRowsPg();
+    await stampRow(ids.implementId, nowMs - 30 * 3_600_000, nowMs - 30 * 3_600_000);
+    await stampRow(ids.followUpId, nowMs - 3_600_000, nowMs - 3_600_000);
+    await stampRow(ids.conflictId, nowMs - 1_800_000, nowMs - 1_800_000);
+    const peeked = await store.peekRunnable(WORKER_JOB_KINDS, 10, new Date(nowMs));
+    expect(peeked.map((row) => row.kind)).toEqual(["implement", "follow-up", "conflict"]);
+    expect((await store.lease("w1", 60_000, new Date(nowMs), WORKER_JOB_KINDS))?.kind).toBe("implement");
+  });
+
+  test("worker priority: an implement due for exactly 24 hours already competes on postgres", async () => {
+    const nowMs = Date.now();
+    const ids = await workerPriorityRowsPg();
+    await stampRow(ids.implementId, nowMs - 24 * 3_600_000, nowMs - 24 * 3_600_000);
+    await stampRow(ids.followUpId, nowMs - 3_600_000, nowMs - 3_600_000);
+    expect((await store.peekRunnable(WORKER_JOB_KINDS, 10, new Date(nowMs)))[0]?.kind).toBe("implement");
+  });
+
+  test("worker priority: an implement created three days ago but due a minute ago (timer) loses to a newer follow-up on postgres", async () => {
+    const nowMs = Date.now();
+    const ids = await workerPriorityRowsPg();
+    await stampRow(ids.implementId, nowMs - 3 * 24 * 3_600_000, nowMs - 3 * 24 * 3_600_000);
+    await stampRow(ids.followUpId, nowMs - 3_600_000, nowMs - 3_600_000);
+    // The row sat on a timer (infra backoff) until a minute ago; the wait
+    // does not count towards its due age.
+    const leased = await store.leaseJobById(ids.implementId, "w1", 60_000, new Date(nowMs - 120_000));
+    expect(leased.leased).toBe(true);
+    expect(
+      await store.requeueInfra(
+        ids.implementId,
+        "w1",
+        60_000,
+        encodeInfraMarker(1, nowMs - 120_000),
+        new Date(nowMs - 120_000)
+      )
+    ).toBe(true);
+    const peeked = await store.peekRunnable(WORKER_JOB_KINDS, 10, new Date(nowMs));
+    expect(peeked.map((row) => row.kind)).toEqual(["follow-up", "conflict", "implement"]);
+    expect((await store.lease("w2", 60_000, new Date(nowMs), WORKER_JOB_KINDS))?.kind).toBe("follow-up");
+  });
+
+  test("worker priority: time parked on the model-run limit does not count towards the 24 hours on postgres", async () => {
+    const nowMs = Date.now();
+    const ids = await workerPriorityRowsPg();
+    const parkedAtMs = nowMs - 3 * 24 * 3_600_000;
+    await stampRow(ids.implementId, parkedAtMs, parkedAtMs);
+    await stampRow(ids.followUpId, nowMs - 3_600_000, nowMs - 3_600_000);
+    const leased = await store.leaseJobById(ids.implementId, "w1", 60_000, new Date(parkedAtMs));
+    expect(leased.leased).toBe(true);
+    const marker = encodeLimitWaitMarker({ dueAtMs: nowMs - 60_000, parkedAtMs });
+    expect(
+      await store.parkModelRunWait(ids.implementId, "w1", marker, new Date(nowMs - 60_000), new Date(parkedAtMs))
+    ).toBe(true);
+    const peeked = await store.peekRunnable(WORKER_JOB_KINDS, 10, new Date(nowMs));
+    expect(peeked.map((row) => row.kind)).toEqual(["follow-up", "conflict", "implement"]);
+    expect((await store.lease("w2", 60_000, new Date(nowMs), WORKER_JOB_KINDS))?.kind).toBe("follow-up");
+  });
+
+  test("worker priority: an early quota-rest release counts as due from the release, not creation, on postgres", async () => {
+    const nowMs = Date.now();
+    const ids = await workerPriorityRowsPg();
+    const parkedAtMs = nowMs - 3 * 24 * 3_600_000;
+    await stampRow(ids.implementId, parkedAtMs, parkedAtMs, nowMs + 24 * 3_600_000);
+    await stampRow(ids.followUpId, nowMs - 3_600_000, nowMs - 3_600_000);
+    await stampRow(ids.conflictId, nowMs - 1_800_000, nowMs - 1_800_000);
+    const marker = encodeLimitWaitMarker({
+      limitName: "MAX_QUOTA_PERCENT_WEEKLY",
+      dueAtMs: nowMs + 24 * 3_600_000,
+      parkedAtMs,
+    });
+    await sql.unsafe(`UPDATE review_jobs SET error = $2 WHERE id = $1`, [ids.implementId, marker]);
+    // Resting until tomorrow: only the follow-up and conflict are runnable.
+    expect((await store.peekRunnable(WORKER_JOB_KINDS, 10, new Date(nowMs))).map((row) => row.kind)).toEqual([
+      "follow-up",
+      "conflict",
+    ]);
+    // A newer quota reading lifts the rest early; due age counts from now.
+    expect(await store.wakeQuotaRestWaiters(["MAX_QUOTA_PERCENT_WEEKLY"], new Date(nowMs))).toBe(1);
+    expect((await store.get(ids.implementId))?.leasedUntil).toBe(nowMs);
+    expect((await store.peekRunnable(WORKER_JOB_KINDS, 10, new Date(nowMs))).map((row) => row.kind)).toEqual([
+      "follow-up",
+      "conflict",
+      "implement",
+    ]);
+    // 24 hours after the release it competes oldest-first instead of deferring.
+    expect(
+      (await store.peekRunnable(WORKER_JOB_KINDS, 10, new Date(nowMs + 25 * 3_600_000))).map((row) => row.kind)
+    ).toEqual(["implement", "follow-up", "conflict"]);
+    expect((await store.lease("w1", 60_000, new Date(nowMs), WORKER_JOB_KINDS))?.kind).toBe("follow-up");
+  });
+
+  test("worker priority: a follow-up whose wait has not passed does not block a due implement on postgres", async () => {
+    const nowMs = Date.now();
+    const ids = await workerPriorityRowsPg();
+    await stampRow(ids.implementId, nowMs - 2 * 3_600_000, nowMs - 2 * 3_600_000);
+    await stampRow(ids.followUpId, nowMs - 3 * 3_600_000, nowMs - 3 * 3_600_000, nowMs + 60_000);
+    await stampRow(ids.conflictId, nowMs - 3_600_000, nowMs - 3_600_000, nowMs + 120_000);
+    const peeked = await store.peekRunnable(WORKER_JOB_KINDS, 10, new Date(nowMs));
+    expect(peeked.map((row) => row.kind)).toEqual(["implement"]);
+    expect((await store.lease("w1", 60_000, new Date(nowMs), WORKER_JOB_KINDS))?.kind).toBe("implement");
+    expect(await store.lease("w2", 60_000, new Date(nowMs), WORKER_JOB_KINDS)).toBeUndefined();
+  });
+
+  test("reviews keep oldest-first order in their own queue on postgres", async () => {
+    const nowMs = Date.now();
+    await store.enqueue(makeJob({ prNumber: 7, headSha: "pg-wp-review-newer", delivery: "pg-wp-review-d1" }));
+    await store.enqueue(makeJob({ prNumber: 8, headSha: "pg-wp-review-older", delivery: "pg-wp-review-d2" }));
+    const newerId = await singleRowId(`pr_number = 7`);
+    const olderId = await singleRowId(`pr_number = 8`);
+    await stampRow(newerId, nowMs - 3_600_000, nowMs - 3_600_000);
+    await stampRow(olderId, nowMs - 2 * 3_600_000, nowMs - 2 * 3_600_000);
+    const peeked = await store.peekRunnable(["review"], 10, new Date(nowMs));
+    expect(peeked.map((row) => row.prNumber)).toEqual([8, 7]);
+    expect((await store.lease("e1", 60_000, new Date(nowMs)))?.prNumber).toBe(8);
+  });
+
   test("finding responses update the newest matching row on postgres", async () => {
     if (!pgDatabaseUrl) return;
     await sql.unsafe(`TRUNCATE jumi_review_findings RESTART IDENTITY`);
@@ -2188,6 +2355,154 @@ describePg("PgReviewJobStore against real postgres", () => {
     }
   });
 
+  test("api-key monthly spend rows replace assumed costs once and wake a matching waiter", async () => {
+    if (!pgDatabaseUrl) return;
+    const t0 = Date.UTC(2026, 1, 15, 12, 0, 0);
+    const nextMonth = Date.UTC(2026, 2, 1, 0, 0, 0);
+    const cap = 15;
+    const a = await store.admitModelRun({
+      jobId: 1,
+      jobKey: "api-a",
+      kind: "implement",
+      limit: null,
+      apiKey: true,
+      usdCap: cap,
+      now: new Date(t0),
+    });
+    expect(a.admitted).toBe(true);
+    expect(a.assumedUsd).toBe(10);
+    await store.recordModelRunCost({
+      runId: a.runId ?? 0,
+      totalCostUsd: 0,
+      sessionId: "sess-pg",
+      now: new Date(t0 + 1_000),
+    });
+    expect((await store.getApiKeyMonthlySpend(new Date(t0))).spentUsd).toBe(10);
+    const b = await store.admitModelRun({
+      jobId: 2,
+      jobKey: "api-b",
+      kind: "review",
+      limit: null,
+      apiKey: true,
+      usdCap: cap,
+      now: new Date(t0 + 2_000),
+    });
+    expect(b.admitted).toBe(true);
+    expect(b.assumedUsd).toBe(10);
+    expect((await store.getApiKeyMonthlySpend(new Date(t0))).spentUsd).toBe(20);
+    const c = await store.admitModelRun({
+      jobId: 3,
+      jobKey: "api-c",
+      kind: "implement",
+      limit: null,
+      apiKey: true,
+      usdCap: cap,
+      now: new Date(t0 + 3_000),
+    });
+    expect(c.admitted).toBe(false);
+    expect(c.limitName).toBe(MAX_API_KEY_USD_PER_MONTH_ENV);
+    expect(c.dueAtMs).toBe(nextMonth);
+    await store.enqueue(makeJob({ delivery: "pg-api-waiter", prNumber: 300 }), {
+      waitUntilMs: nextMonth,
+      waitMarker: encodeLimitWaitMarker({
+        limitName: MAX_API_KEY_USD_PER_MONTH_ENV,
+        dueAtMs: nextMonth,
+        parkedAtMs: t0,
+        carriedError: null,
+      }),
+    });
+    const replaced = await store.recordModelRunCost({
+      runId: b.runId ?? 0,
+      totalCostUsd: 4,
+      sessionId: "sess-pg",
+      now: new Date(t0 + 4_000),
+    });
+    expect(replaced.monthSpendUsd).toBe(4);
+    expect(await store.wakeQuotaRestWaiters([MAX_API_KEY_USD_PER_MONTH_ENV], new Date(t0 + 4_000))).toBe(1);
+    const waiterRow = await store.get(1);
+    expect(waiterRow?.leasedUntil).toBe(t0 + 4_000);
+  });
+
+  test("api-key assumed cost is released when the child never started", async () => {
+    if (!pgDatabaseUrl) return;
+    const t0 = Date.UTC(2026, 1, 15, 12, 0, 0);
+    const cap = 10;
+    const a = await store.admitModelRun({
+      jobId: 1,
+      jobKey: "api-release-a",
+      kind: "implement",
+      limit: null,
+      apiKey: true,
+      usdCap: cap,
+      now: new Date(t0),
+    });
+    expect(a.admitted).toBe(true);
+    expect(a.monthSpendUsd).toBe(10);
+    const refused = await store.admitModelRun({
+      jobId: 2,
+      jobKey: "api-release-b",
+      kind: "review",
+      limit: null,
+      apiKey: true,
+      usdCap: cap,
+      now: new Date(t0 + 1_000),
+    });
+    expect(refused.admitted).toBe(false);
+    expect(refused.limitName).toBe(MAX_API_KEY_USD_PER_MONTH_ENV);
+    const released = await store.releaseModelRun({ runId: a.runId ?? 0, now: new Date(t0 + 2_000) });
+    expect(released.monthSpendUsd).toBe(0);
+    const next = await store.admitModelRun({
+      jobId: 3,
+      jobKey: "api-release-c",
+      kind: "implement",
+      limit: null,
+      apiKey: true,
+      usdCap: cap,
+      now: new Date(t0 + 3_000),
+    });
+    expect(next.admitted).toBe(true);
+    expect(next.assumedUsd).toBe(10);
+    const reported = await store.recordModelRunCost({
+      runId: next.runId ?? 0,
+      totalCostUsd: 1,
+      sessionId: "sess-pg-release",
+      now: new Date(t0 + 4_000),
+    });
+    expect(reported.monthSpendUsd).toBe(1);
+    const afterReport = await store.releaseModelRun({ runId: next.runId ?? 0, now: new Date(t0 + 5_000) });
+    expect(afterReport.monthSpendUsd).toBe(1);
+  });
+
+  test("api-key admission with no cap reports the same month spend on both stores", async () => {
+    if (!pgDatabaseUrl) return;
+    const t0 = Date.UTC(2026, 1, 15, 12, 0, 0);
+    const admitTwice = async (target: MemoryReviewJobStore | PgReviewJobStore, prefix: string) => {
+      const first = await target.admitModelRun({
+        jobId: null,
+        jobKey: `${prefix}-one`,
+        kind: "review",
+        limit: null,
+        apiKey: true,
+        usdCap: null,
+        now: new Date(t0),
+      });
+      const second = await target.admitModelRun({
+        jobId: null,
+        jobKey: `${prefix}-two`,
+        kind: "implement",
+        limit: null,
+        apiKey: true,
+        usdCap: null,
+        now: new Date(t0 + 1_000),
+      });
+      return [first.monthSpendUsd, second.monthSpendUsd];
+    };
+    const memorySpend = await admitTwice(new MemoryReviewJobStore(), "api-uncapped-memory");
+    const pgSpend = await admitTwice(store, "api-uncapped-pg");
+    expect(memorySpend).toEqual([10, 20]);
+    expect(pgSpend).toEqual(memorySpend);
+  });
+
   test("a limit-wait park restores its carried marker on lease, through reclaim, and a repeat enqueue keeps it", async () => {
     if (!pgDatabaseUrl) return;
     const t0 = 1_700_100_000_000;
@@ -2247,6 +2562,25 @@ describePg("PgReviewJobStore against real postgres", () => {
     await expect(assertLedgerSchema(sql)).rejects.toThrow("review_handover_pending");
 
     // The router migration recreates the table; the job-mode check passes.
+    await store.migrate();
+    await assertLedgerSchema(sql);
+  });
+
+  test("job-mode schema check covers the API-key spend columns on jumi_model_runs", async () => {
+    if (!pgDatabaseUrl) return;
+    await sql.unsafe(
+      `ALTER TABLE jumi_model_runs
+       DROP COLUMN IF EXISTS api_key,
+       DROP COLUMN IF EXISTS cost_usd,
+       DROP COLUMN IF EXISTS cost_reported,
+       DROP COLUMN IF EXISTS session_id,
+       DROP COLUMN IF EXISTS reported_total_usd`
+    );
+    await expect(assertLedgerSchema(sql)).rejects.toThrow(
+      "jumi_model_runs missing columns: api_key, cost_usd, cost_reported, session_id, reported_total_usd"
+    );
+
+    // The router migration restores the columns and index; the job-mode check passes.
     await store.migrate();
     await assertLedgerSchema(sql);
   });

@@ -35,6 +35,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
+import { buildApiKeySpendView, resolveApiKeyUsdCap, utcMonthBounds } from "./api_key_spend.ts";
 import { type BoardItem, type BuildBoardGroupsOpts, buildBoardGroups } from "./board.ts";
 import { listGithubRateLimitWaits } from "./board_runner_state.ts";
 import { buildBoardQuotaAccounts } from "./quota_runner_state.ts";
@@ -88,6 +89,8 @@ export interface BoardMcpDeps {
   githubAppWarnings?: readonly string[];
   /** Configured subscription quota rest percentages for the runners tool. */
   quotaLimits?: QuotaPercentLimits;
+  /** Configured monthly USD cap for legacy Claude API-key runners in the runners tool. */
+  apiKeyUsdCap?: number | null;
   /**
    * True when this request authenticated with the kick bearer. Only then are
    * the `kick` and `repair_recovery` tools listed; a call without it is a
@@ -326,7 +329,7 @@ function createBoardMcpServer(deps: BoardMcpDeps): McpServer {
     "runners",
     {
       description:
-        "Current runner cooldowns (engine and worker roles), runner quota resets, GitHub rate-limit waits, and GitHub App subscription warnings, so 'why is nothing running?' has an answer.",
+        "Current runner cooldowns (engine and worker roles), runner quota resets, API-key monthly spend and rest state, GitHub rate-limit waits, and GitHub App subscription warnings, so 'why is nothing running?' has an answer.",
     },
     async () => {
       const started = Date.now();
@@ -367,12 +370,31 @@ function createBoardMcpServer(deps: BoardMcpDeps): McpServer {
         );
         const githubRateLimitWaits = await listGithubRateLimitWaits(store);
         const githubAppWarnings = [...(deps.githubAppWarnings ?? [])].map((line) => redact(line, secrets));
+        const nowMs = deps.nowMs ?? Date.now();
+        const configuredCap =
+          deps.apiKeyUsdCap !== undefined ? deps.apiKeyUsdCap : resolveApiKeyUsdCap({}, process.env);
+        const monthSpend =
+          typeof store.getApiKeyMonthlySpend === "function"
+            ? await store.getApiKeyMonthlySpend(new Date(nowMs))
+            : { ...utcMonthBounds(nowMs), spentUsd: 0 };
+        const apiKeySpend = buildApiKeySpendView({
+          monthStartMs: monthSpend.monthStartMs,
+          spentUsd: monthSpend.spentUsd,
+          capUsd: configuredCap,
+        });
         logger(
           `[board-mcp] tool=runners -/-#- rows=${cooldowns.length + quotaResets.length + githubRateLimitWaits.length} ms=${Date.now() - started}`
         );
         return mcpResult(
           redact(
-            JSON.stringify({ cooldowns, quotaResets, quotaAccounts, githubRateLimitWaits, githubAppWarnings }),
+            JSON.stringify({
+              cooldowns,
+              quotaResets,
+              quotaAccounts,
+              apiKeySpend,
+              githubRateLimitWaits,
+              githubAppWarnings,
+            }),
             secrets
           )
         );

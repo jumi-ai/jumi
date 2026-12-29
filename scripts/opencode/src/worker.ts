@@ -1,3 +1,4 @@
+import { resolveApiKeyUsdCap } from "./api_key_spend.ts";
 import { deleteCheckpointForIssueViaForge } from "./checkpoint.ts";
 import {
   ciStatePath,
@@ -674,7 +675,12 @@ export function processWorkerTick(
   pids?: Map<string, number>
 ): Promise<"idle" | "processed"> {
   return runWithModelRunRecorder(
-    { limit: resolveModelRunLimit(config), now: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now() },
+    {
+      limit: resolveModelRunLimit(config),
+      usdCap: resolveApiKeyUsdCap(config),
+      now: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+      log: logger,
+    },
     async () => {
       const quotaRuntime = await prepareQuotaRuntime({
         store,
