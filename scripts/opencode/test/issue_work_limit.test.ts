@@ -859,6 +859,121 @@ describe("wake races, failure release and catch-up", () => {
     });
   });
 
+  test("a GitHub push wakes held issues when the settings file read fails instead of treating it as unchanged", async () => {
+    await withWorkspace(async (home) => {
+      const base = Date.now() - 5_000;
+      const store = new MemoryReviewJobStore();
+      const tickApi = workerApi({ pulls: async () => [jumiPr(1)] });
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d12" }));
+      await processWorkerTick(
+        store,
+        makeWorkerConfig({ home, maxOpenPrsPerRepo: 1 }),
+        tickApi,
+        "worker-1",
+        {
+          now: () => base,
+          implement: (async () => {
+            await beforeModelRun();
+            return { status: "skipped", reason: "done" };
+          }) as never,
+        },
+        () => {}
+      );
+      expect((await store.get(1))?.leasedUntil).toBeGreaterThan(Date.now());
+      const throwingApi = makeIssueApi({
+        getRepo: async () => makeRepo(),
+        getRepoFile: async () => {
+          throw new Error("forge contents API 502");
+        },
+        listOpenPulls: async () => [jumiPr(1)] as never,
+      });
+      const response = await handleGithubWebhookEvent(
+        new TextEncoder().encode(
+          JSON.stringify(
+            makePushPayload({
+              before: "1111111111111111111111111111111111111111",
+              after: "2222222222222222222222222222222222222222",
+              commits: [{ modified: ["src/other.ts"] }],
+              repository: makeRepo({
+                html_url: "https://github.com/kirmanak/demo",
+                clone_url: "https://github.com/kirmanak/demo.git",
+              }),
+            })
+          )
+        ),
+        "push",
+        "d-gh-push-settings-read-failed",
+        { giteaUrl: "https://github.com", allowedOrgs: ["kirmanak"], allowedRepos: [], botUsername: "jumi" },
+        {
+          review: store,
+          worker: { queue: { enqueue: () => ({ key: "k", queued: false }) }, api: throwingApi as never },
+          logger: () => {},
+        } as never
+      );
+      expect(response.status).toBe(202);
+      expect((await store.get(1))?.leasedUntil).toBeLessThanOrEqual(Date.now());
+    });
+  });
+
+  test("a Gitea push wakes held issues when the settings file read fails instead of treating it as unchanged", async () => {
+    await withWorkspace(async (home) => {
+      const base = Date.now() - 5_000;
+      const store = new MemoryReviewJobStore();
+      const tickApi = workerApi({ pulls: async () => [jumiPr(1)] });
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d12" }));
+      await processWorkerTick(
+        store,
+        makeWorkerConfig({ home, maxOpenPrsPerRepo: 1 }),
+        tickApi,
+        "worker-1",
+        {
+          now: () => base,
+          implement: (async () => {
+            await beforeModelRun();
+            return { status: "skipped", reason: "done" };
+          }) as never,
+        },
+        () => {}
+      );
+      expect((await store.get(1))?.leasedUntil).toBeGreaterThan(Date.now());
+      const throwingApi = makeIssueApi({
+        getRepo: async () => makeRepo(),
+        getRepoFile: async () => {
+          throw new Error("forge contents API 502");
+        },
+        listOpenPulls: async () => [jumiPr(1)] as never,
+      });
+      const response = await handleWorkerWebhookEvent(
+        new TextEncoder().encode(
+          JSON.stringify(
+            makePushPayload({
+              before: "1111111111111111111111111111111111111111",
+              after: "2222222222222222222222222222222222222222",
+              commits: [{ modified: ["src/other.ts"] }],
+            })
+          )
+        ),
+        "push",
+        "push",
+        "d-gitea-push-settings-read-failed",
+        {
+          giteaUrl: "https://gitea.kirmanak.stream",
+          allowedOrgs: ["kirmanak"],
+          allowedRepos: [],
+          botUsername: "jumi",
+        },
+        {
+          queue: { enqueue: () => ({ key: "k", queued: false }) },
+          review: store,
+          api: throwingApi as never,
+          logger: () => {},
+        } as never
+      );
+      expect(response.status).toBe(202);
+      expect((await store.get(1))?.leasedUntil).toBeLessThanOrEqual(Date.now());
+    });
+  });
+
   test("a GitHub pull_request closed/merged event wakes a held issue through the GitHub handler", async () => {
     await withWorkspace(async (home) => {
       const base = Date.now() - 5_000;

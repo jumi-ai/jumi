@@ -236,7 +236,7 @@ function pushCommitListsChangeRepoSettings(payload: PushPayloadLike): boolean | 
  * Whether a default-branch push changed `.jumi.yml`. Treats push commit file
  * lists as positive evidence only (the payload may list only some commits),
  * then compares the settings file at `before` and `after` when a file reader
- * is available.
+ * is available. An unreadable settings file is not treated as unchanged.
  */
 export async function pushChangesRepoSettings(
   payload: PushPayloadLike,
@@ -259,10 +259,14 @@ export async function pushChangesRepoSettings(
     try {
       return await readFileAtRef(target.owner, target.repo, REPO_SETTINGS_FILE_PATH, ref);
     } catch {
-      return { found: false, content: undefined };
+      // A lookup error is not a missing file: an unreadable settings read
+      // cannot prove the push left `.jumi.yml` unchanged. Wake held issues;
+      // admission rechecks both limits authoritatively.
+      return undefined;
     }
   };
   const [oldFile, newFile] = await Promise.all([read(before), read(after)]);
+  if (!oldFile || !newFile) return true;
   if (oldFile.found !== newFile.found) return true;
   if (!oldFile.found) return false;
   return (oldFile.content ?? "") !== (newFile.content ?? "");
