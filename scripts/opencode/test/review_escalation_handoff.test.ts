@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { capFailedJobLog, hashText } from "../src/ci.ts";
 import { implementFollowUp } from "../src/followup.ts";
 import { forgePreset, makeIssueApi, makeReviewApi } from "../src/forge_fake.ts";
 import { encodePiFinalRetryMarker } from "../src/pi_final_retry.ts";
 import type { PiJobSeams } from "../src/pi_jobs.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
-import type { IssueApi, ReviewApi } from "../src/ports.ts";
+import type { BranchProtection, IssueApi, ReviewApi } from "../src/ports.ts";
 import { publishReviewResult } from "../src/review.ts";
 import { derivePublishedReviewOutcome } from "../src/review_effective.ts";
 import { MemoryReviewJobStore, WORKER_JOB_KINDS } from "../src/review_jobs.ts";
@@ -51,10 +52,21 @@ const CATALOG: PiProfileCatalog = {
     scopes: ["public"],
     sku: "contributor",
   },
+  "pi-go-ember": {
+    provider: "pi-go-ember",
+    model: "loopback-1",
+    effort: "high",
+    endpoint: "https://opencode.ai/zen/go/v1",
+    fundingPool: "ember-pool",
+    payer: "ember-subscription",
+    credentialRef: "env:EXAMPLE_EMBER_KEY",
+    scopes: ["public"],
+    sku: "contributor",
+  },
 };
 
-function piDeployment() {
-  return { mode: "pi" as const, catalog: CATALOG, allowlist: ["pi-go-spark"] };
+function piDeployment(allowlist: string[] = ["pi-go-spark"]) {
+  return { mode: "pi" as const, catalog: CATALOG, allowlist };
 }
 
 let restoreUnsandboxed: (() => void) | undefined;
@@ -96,7 +108,7 @@ async function seedBare(bare: string, seed: string): Promise<string> {
   return head;
 }
 
-function pullFor(forge: "github" | "gitea", headSha = HEAD, prNumber = PR) {
+function pullFor(forge: "github" | "gitea", headSha = HEAD, prNumber = PR, issueNumber = ISSUE) {
   const host = forge === "github" ? "github.example" : "gitea.kirmanak.stream";
   const repo = makeRepo({
     owner: makeUser({ login: OWNER }),
@@ -110,7 +122,7 @@ function pullFor(forge: "github" | "gitea", headSha = HEAD, prNumber = PR) {
   return makePR({
     number: prNumber,
     title: "Fix the thing",
-    body: `Fixes #${ISSUE}`,
+    body: `Fixes #${issueNumber}`,
     user: makeUser({ login: BOT }),
     html_url: `https://${host}/${OWNER}/${REPO}/${forge === "github" ? "pull" : "pulls"}/${prNumber}`,
     head: {
@@ -124,13 +136,13 @@ function pullFor(forge: "github" | "gitea", headSha = HEAD, prNumber = PR) {
   });
 }
 
-function issueFor(forge: "github" | "gitea") {
+function issueFor(forge: "github" | "gitea", issueNumber = ISSUE) {
   const host = forge === "github" ? "github.example" : "gitea.kirmanak.stream";
   return makeIssue({
-    number: ISSUE,
+    number: issueNumber,
     title: "Fix the thing",
     body: "Please fix it.",
-    html_url: `https://${host}/${OWNER}/${REPO}/issues/${ISSUE}`,
+    html_url: `https://${host}/${OWNER}/${REPO}/issues/${issueNumber}`,
     user: makeUser({ login: "alice" }),
   });
 }
@@ -147,6 +159,17 @@ function redStatus(forge: "github" | "gitea") {
   };
 }
 
+function statusRow(forge: "github" | "gitea", id: number, context: string, state: "failure" | "success" | "pending") {
+  return {
+    id,
+    context,
+    state,
+    status: state,
+    description: `${context} ${state}`,
+    target_url: `https://${forge}.example/${OWNER}/${REPO}/actions/runs/1/jobs/${id}`,
+  };
+}
+
 function workerApi(
   forge: "github" | "gitea",
   opts: {
@@ -156,19 +179,26 @@ function workerApi(
     statusState?: "failure" | "success";
     pendingSibling?: boolean;
     prNumber?: number;
+    issueNumber?: number;
+    statusRows?: ReturnType<typeof statusRow>[];
+    rerunActionJob?: (owner: string, repo: string, jobId: number, runId?: number) => Promise<void>;
+    getBranch?: (owner: string, repo: string, branch: string) => Promise<BranchProtection>;
   } = {}
 ) {
   const headSha = opts.headSha ?? HEAD;
-  const pr = pullFor(forge, headSha, opts.prNumber ?? PR);
+  const prNumber = opts.prNumber ?? PR;
+  const issueNumber = opts.issueNumber ?? ISSUE;
+  const pr = pullFor(forge, headSha, prNumber, issueNumber);
   const statuses =
-    opts.statusState === "success"
+    opts.statusRows ??
+    (opts.statusState === "success"
       ? []
       : [
           redStatus(forge),
           ...(opts.pendingSibling
             ? [{ id: 2, context: "lint", state: "pending", status: "pending", description: "lint running" }]
             : []),
-        ];
+        ]);
   const posted: string[] = [];
   const api = makeIssueApi({
     capabilities: forgePreset(forge).capabilities,
@@ -182,7 +212,8 @@ function workerApi(
         owner: makeUser({ login: OWNER }),
         private: false,
       }),
-    getIssue: async () => issueFor(forge),
+    getIssue: async () => issueFor(forge, issueNumber),
+    ...(opts.rerunActionJob ? { rerunActionJob: opts.rerunActionJob } : {}),
     listOpenPulls: async () => [pr],
     getPR: async () => pr,
     listIssueComments: async () => opts.comments ?? [],
@@ -203,6 +234,7 @@ function workerApi(
     getActionJobLogs: async () => "##[error] build failed",
     getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
     getRepoFile: async () => ({ found: false as const }),
+    ...(opts.getBranch ? { getBranch: opts.getBranch } : {}),
   });
   return Object.assign(api as unknown as IssueApi, { posted });
 }
@@ -271,12 +303,13 @@ function makeComment(body: string, id = 1) {
   };
 }
 
-async function loopbackSeams(steps: LoopbackStep[]) {
+async function loopbackSeams(steps: LoopbackStep[] = [], stepsForRoute?: (routeName: string) => LoopbackStep[]) {
   const captured: string[] = [];
   const seams: PiJobSeams = {
     sandboxAvailable: true,
-    sessionDepsFor: async () => {
-      const { runtime, model } = await makeLoopback(`jumi-escalation-${Math.random()}`, steps, {
+    sessionDepsFor: async (route) => {
+      const routeSteps = stepsForRoute ? stepsForRoute(route.name) : steps;
+      const { runtime, model } = await makeLoopback(`jumi-escalation-${Math.random()}`, routeSteps, {
         onContext: (context) => {
           captured.push(contextText(context));
         },
@@ -387,24 +420,27 @@ async function runPiWorkerEscalation(opts: {
   home: string;
   work: string;
   bare: string;
-  steps: LoopbackStep[];
+  steps?: LoopbackStep[];
   api?: IssueApi;
   delivery?: string;
   prNumber?: number;
+  issueNumber?: number;
+  deployment?: ReturnType<typeof piDeployment>;
+  stepsForRoute?: (routeName: string) => LoopbackStep[];
 }) {
   ensureUnsandboxed();
   const job = makeIssueJob({
     delivery: opts.delivery ?? `delivery-${Math.random()}`,
     owner: OWNER,
     repo: REPO,
-    issueNumber: ISSUE,
+    issueNumber: opts.issueNumber ?? ISSUE,
     prNumber: opts.prNumber ?? PR,
     headSha: HEAD,
     mode: "follow-up",
     trigger: { event: "workflow_job", sender: "workflow_job" },
   });
   await opts.store.enqueueIssue(job);
-  const { seams, captured } = await loopbackSeams(opts.steps);
+  const { seams, captured } = await loopbackSeams(opts.steps ?? [], opts.stepsForRoute);
   const config = makeWorkerConfig({
     home: opts.home,
     workdir: opts.work,
@@ -420,7 +456,7 @@ async function runPiWorkerEscalation(opts: {
     api,
     "worker-1",
     {
-      piDeployment: piDeployment(),
+      piDeployment: opts.deployment ?? piDeployment(),
       piSeams: {
         ...seams,
         prepareCheckout: async (workdir) => {
@@ -480,18 +516,20 @@ async function runLegacyWorkerEscalation(opts: {
   store: MemoryReviewJobStore;
   home: string;
   work: string;
-  engine: (opts: { workdir: string; workerMcp?: { url: string; token: string } }) => Promise<unknown>;
+  engine: (opts: { workdir: string; workerMcp?: { url: string; token: string }; model?: string }) => Promise<unknown>;
   api?: IssueApi;
   delivery?: string;
   logs?: string[];
   maxWaitMs?: number;
   prNumber?: number;
+  issueNumber?: number;
+  chain?: Array<{ name: string; type: "opencode"; model: string }>;
 }) {
   const job = makeIssueJob({
     delivery: opts.delivery ?? `legacy-${Math.random()}`,
     owner: OWNER,
     repo: REPO,
-    issueNumber: ISSUE,
+    issueNumber: opts.issueNumber ?? ISSUE,
     prNumber: opts.prNumber ?? PR,
     headSha: HEAD,
     mode: "follow-up",
@@ -517,6 +555,7 @@ async function runLegacyWorkerEscalation(opts: {
       followUp: async (shared) =>
         implementFollowUp({
           ...(shared as unknown as Record<string, unknown>),
+          ...(opts.chain ? { chain: opts.chain } : {}),
           gitRunner: cleanGitRunner(),
           heartbeatIntervalMs: 0,
           openCodeRunner: opts.engine as never,
@@ -1824,5 +1863,652 @@ describe("durable escalation handoff (issue #1497)", () => {
         []
       );
     }
+  });
+});
+
+describe("follow-up escalation check name validation (issue #1498)", () => {
+  const FAIL = "Plan / gate (pull_request)";
+  const WRONG = `${FAIL} — Chart assert (ci/assert.sh)`;
+  const PASSING = "lint / build (pull_request)";
+  const HANDLED = "already handled check";
+  const REASON = "The chart gate needs an upstream chart fix; pin or hold. Options are in the pull body.";
+
+  function freshComment() {
+    return {
+      ...makeComment("please look at the failing chart gate", 55),
+      user: makeUser({ login: "alice" }),
+    };
+  }
+
+  async function seedHandled(store: MemoryReviewJobStore, checkName: string, sha: string) {
+    await store.skipLatches.put(
+      { owner: OWNER, repo: REPO, issueNumber: 12 },
+      {
+        ci: {
+          prNumber: 12,
+          handled: [
+            {
+              sha: sha.toLowerCase(),
+              checkName,
+              logHash: hashText(capFailedJobLog("##[error] build failed")),
+            },
+          ],
+          updatedAt: new Date().toISOString(),
+        },
+      }
+    );
+  }
+
+  function coverageAt(store: MemoryReviewJobStore, prNumber = 12) {
+    return store.escalations.listCoverage({ owner: OWNER, repo: REPO, prNumber, headSha: HEAD });
+  }
+
+  test("legacy: a wrong name errors with the exact heading name, then the exact name escalates without a rerun", async () => {
+    HEAD = "a".repeat(40);
+    await withTempDirs(["jumi-name-leg-home-", "jumi-name-leg-work-"], async (home, work) => {
+      const store = new MemoryReviewJobStore();
+      const reruns: number[] = [];
+      const logs: string[] = [];
+      const results: Array<{ ok: boolean; text: string }> = [];
+      const api = workerApi("gitea", {
+        issueNumber: 12,
+        prNumber: 12,
+        statusRows: [statusRow("gitea", 1, FAIL, "failure"), statusRow("gitea", 2, PASSING, "success")],
+        rerunActionJob: async (_owner, _repo, jobId) => void reruns.push(jobId),
+      });
+      const result = await runLegacyWorkerEscalation({
+        store,
+        home: home!,
+        work: work!,
+        issueNumber: 12,
+        prNumber: 12,
+        api,
+        logs,
+        engine: async (opts) => {
+          const mcp = opts.workerMcp!;
+          const wrong = await probeWorkerMcpServer(mcp.url, mcp.token, "escalate", { check: WRONG, reason: REASON });
+          results.push(wrong);
+          const exact = await probeWorkerMcpServer(mcp.url, mcp.token, "escalate", { check: FAIL, reason: REASON });
+          results.push(exact);
+          const noChanges = await probeWorkerMcpServer(mcp.url, mcp.token, "no_changes", {
+            reason: "The chart gate fails upstream; the maintainer should decide.",
+          });
+          expect(noChanges.ok).toBe(true);
+          return { status: "ok" };
+        },
+      });
+      expect(result.result).toBe("processed");
+      expect(results[0]?.ok).toBe(false);
+      expect(results[0]?.text).toContain(FAIL);
+      expect(results[0]?.text).toContain("failing step");
+      expect(results[0]?.text).toContain("`reason`");
+      expect(results[1]?.ok).toBe(true);
+      expect(await reviewRows(store)).toHaveLength(1);
+      expect((await reviewRows(store))[0]?.delivery).toBe(`followup-body-12-${HEAD}`);
+      const coverage = await coverageAt(store);
+      expect(coverage).toHaveLength(1);
+      expect(coverage[0]?.check).toBe(FAIL);
+      expect(reruns).toEqual([]);
+      expect(logs.some((line) => line.includes("names no unhandled failure"))).toBe(false);
+    });
+  });
+
+  test("pi: a wrong name errors with the exact heading name, then the exact name escalates without a rerun", async () => {
+    await withTempDirs(
+      ["jumi-name-pi-home-", "jumi-name-pi-work-", "jumi-name-pi-bare-", "jumi-name-pi-seed-"],
+      async (home, work, bare, seed) => {
+        HEAD = await seedBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        const reruns: number[] = [];
+        const api = workerApi("github", {
+          issueNumber: 12,
+          prNumber: 12,
+          statusRows: [statusRow("github", 1, FAIL, "failure"), statusRow("github", 2, PASSING, "success")],
+          rerunActionJob: async (_owner, _repo, jobId) => void reruns.push(jobId),
+        });
+        const result = await runPiWorkerEscalation({
+          store,
+          home: home!,
+          work: work!,
+          bare: bare!,
+          issueNumber: 12,
+          prNumber: 12,
+          api,
+          steps: [
+            { tool: "jumi_escalate", args: { check: WRONG, reason: REASON } },
+            { tool: "jumi_escalate", args: { check: FAIL, reason: REASON } },
+            { tool: "jumi_no_changes", args: { reason: "The chart gate fails upstream; maintainer decides." } },
+          ],
+        });
+        expect(result.result).toBe("processed");
+        expect(result.captured.some((text) => text.includes(FAIL) && text.includes("failing step"))).toBe(true);
+        expect(await reviewRows(store)).toHaveLength(1);
+        expect((await reviewRows(store))[0]?.delivery).toBe(`followup-body-12-${HEAD}`);
+        const coverage = await coverageAt(store);
+        expect(coverage).toHaveLength(1);
+        expect(coverage[0]?.check).toBe(FAIL);
+        expect(reruns).toEqual([]);
+      }
+    );
+  });
+
+  test("legacy: wrong name never corrected records no escalation and runs ordinary rerun handling", async () => {
+    HEAD = "a".repeat(40);
+    await withTempDirs(["jumi-name-wrong-leg-home-", "jumi-name-wrong-leg-work-"], async (home, work) => {
+      const store = new MemoryReviewJobStore();
+      const reruns: number[] = [];
+      let toolResult: { ok: boolean; text: string } | undefined;
+      const api = workerApi("gitea", {
+        issueNumber: 12,
+        prNumber: 12,
+        statusRows: [statusRow("gitea", 1, FAIL, "failure")],
+        rerunActionJob: async (_owner, _repo, jobId) => void reruns.push(jobId),
+      });
+      const result = await runLegacyWorkerEscalation({
+        store,
+        home: home!,
+        work: work!,
+        issueNumber: 12,
+        prNumber: 12,
+        api,
+        engine: async (opts) => {
+          const mcp = opts.workerMcp!;
+          toolResult = await probeWorkerMcpServer(mcp.url, mcp.token, "escalate", { check: WRONG, reason: REASON });
+          const noChanges = await probeWorkerMcpServer(mcp.url, mcp.token, "no_changes", {
+            reason: "The chart gate fails upstream; maintainer decides.",
+          });
+          expect(noChanges.ok).toBe(true);
+          return { status: "ok" };
+        },
+      });
+      expect(result.result).toBe("processed");
+      expect(toolResult?.ok).toBe(false);
+      expect(toolResult?.text).toContain(FAIL);
+      expect(await reviewRows(store)).toHaveLength(0);
+      expect(await coverageAt(store)).toEqual([]);
+      expect(reruns).toEqual([1]);
+    });
+  });
+
+  test("pi: wrong name never corrected records no escalation and runs ordinary rerun handling", async () => {
+    await withTempDirs(
+      ["jumi-name-wrong-pi-home-", "jumi-name-wrong-pi-work-", "jumi-name-wrong-pi-bare-", "jumi-name-wrong-pi-seed-"],
+      async (home, work, bare, seed) => {
+        HEAD = await seedBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        const reruns: number[] = [];
+        const api = workerApi("github", {
+          issueNumber: 12,
+          prNumber: 12,
+          statusRows: [statusRow("github", 1, FAIL, "failure")],
+          rerunActionJob: async (_owner, _repo, jobId) => void reruns.push(jobId),
+        });
+        const result = await runPiWorkerEscalation({
+          store,
+          home: home!,
+          work: work!,
+          bare: bare!,
+          issueNumber: 12,
+          prNumber: 12,
+          api,
+          steps: [
+            { tool: "jumi_escalate", args: { check: WRONG, reason: REASON } },
+            { tool: "jumi_no_changes", args: { reason: "The chart gate fails upstream; maintainer decides." } },
+          ],
+        });
+        expect(result.result).toBe("processed");
+        expect(result.captured.some((text) => text.includes(FAIL) && text.includes("failing step"))).toBe(true);
+        expect(await reviewRows(store)).toHaveLength(0);
+        expect(await coverageAt(store)).toEqual([]);
+        expect(reruns).toEqual([1]);
+      }
+    );
+  });
+
+  test("legacy: after an accepted escalation a wrong name errors without replacing it", async () => {
+    HEAD = "a".repeat(40);
+    await withTempDirs(["jumi-name-replace-leg-home-", "jumi-name-replace-leg-work-"], async (home, work) => {
+      const store = new MemoryReviewJobStore();
+      const results: Array<{ ok: boolean; text: string }> = [];
+      const api = workerApi("gitea", {
+        issueNumber: 12,
+        prNumber: 12,
+        statusRows: [statusRow("gitea", 1, FAIL, "failure")],
+      });
+      const result = await runLegacyWorkerEscalation({
+        store,
+        home: home!,
+        work: work!,
+        issueNumber: 12,
+        prNumber: 12,
+        api,
+        engine: async (opts) => {
+          const mcp = opts.workerMcp!;
+          results.push(await probeWorkerMcpServer(mcp.url, mcp.token, "escalate", { check: FAIL, reason: REASON }));
+          results.push(await probeWorkerMcpServer(mcp.url, mcp.token, "escalate", { check: WRONG, reason: REASON }));
+          results.push(
+            await probeWorkerMcpServer(mcp.url, mcp.token, "no_changes", {
+              reason: "The chart gate fails upstream; maintainer decides.",
+            })
+          );
+          return { status: "ok" };
+        },
+      });
+      expect(result.result).toBe("processed");
+      expect(results.map((entry) => entry.ok)).toEqual([true, false, true]);
+      expect(results[1]?.text).toContain(FAIL);
+      expect((await coverageAt(store))[0]?.check).toBe(FAIL);
+    });
+  });
+
+  test("pi: after an accepted escalation a wrong name errors without replacing it", async () => {
+    await withTempDirs(
+      [
+        "jumi-name-replace-pi-home-",
+        "jumi-name-replace-pi-work-",
+        "jumi-name-replace-pi-bare-",
+        "jumi-name-replace-pi-seed-",
+      ],
+      async (home, work, bare, seed) => {
+        HEAD = await seedBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        const api = workerApi("github", {
+          issueNumber: 12,
+          prNumber: 12,
+          statusRows: [statusRow("github", 1, FAIL, "failure")],
+        });
+        const result = await runPiWorkerEscalation({
+          store,
+          home: home!,
+          work: work!,
+          bare: bare!,
+          issueNumber: 12,
+          prNumber: 12,
+          api,
+          steps: [
+            { tool: "jumi_escalate", args: { check: FAIL, reason: REASON } },
+            { tool: "jumi_escalate", args: { check: WRONG, reason: REASON } },
+            { tool: "jumi_no_changes", args: { reason: "The chart gate fails upstream; maintainer decides." } },
+          ],
+        });
+        expect(result.result).toBe("processed");
+        expect(result.captured.some((text) => text.includes(FAIL) && text.includes("failing step"))).toBe(true);
+        expect((await coverageAt(store))[0]?.check).toBe(FAIL);
+      }
+    );
+  });
+
+  test("legacy: counterexamples are rejected even with one unhandled failing check", async () => {
+    HEAD = "a".repeat(40);
+    await withTempDirs(["jumi-name-counter-leg-home-", "jumi-name-counter-leg-work-"], async (home, work) => {
+      const store = new MemoryReviewJobStore();
+      await seedHandled(store, HANDLED, HEAD);
+      const reruns: number[] = [];
+      const results: Array<{ ok: boolean; text: string }> = [];
+      const api = workerApi("gitea", {
+        issueNumber: 12,
+        prNumber: 12,
+        statusRows: [
+          statusRow("gitea", 1, FAIL, "failure"),
+          statusRow("gitea", 2, PASSING, "success"),
+          statusRow("gitea", 3, HANDLED, "failure"),
+        ],
+        rerunActionJob: async (_owner, _repo, jobId) => void reruns.push(jobId),
+      });
+      const result = await runLegacyWorkerEscalation({
+        store,
+        home: home!,
+        work: work!,
+        issueNumber: 12,
+        prNumber: 12,
+        api,
+        engine: async (opts) => {
+          const mcp = opts.workerMcp!;
+          for (const wrong of ["gate", "Plan / gate", PASSING, HANDLED, WRONG]) {
+            results.push(await probeWorkerMcpServer(mcp.url, mcp.token, "escalate", { check: wrong, reason: REASON }));
+          }
+          const noChanges = await probeWorkerMcpServer(mcp.url, mcp.token, "no_changes", {
+            reason: "The chart gate fails upstream; maintainer decides.",
+          });
+          expect(noChanges.ok).toBe(true);
+          return { status: "ok" };
+        },
+      });
+      expect(result.result).toBe("processed");
+      expect(results).toHaveLength(5);
+      for (const entry of results) {
+        expect(entry.ok).toBe(false);
+        expect(entry.text).toContain(FAIL);
+        expect(entry.text).toContain("`reason`");
+      }
+      expect(await reviewRows(store)).toHaveLength(0);
+      expect(await coverageAt(store)).toEqual([]);
+      expect(reruns).toEqual([1]);
+    });
+  });
+
+  test("pi: counterexamples are rejected even with one unhandled failing check", async () => {
+    await withTempDirs(
+      [
+        "jumi-name-counter-pi-home-",
+        "jumi-name-counter-pi-work-",
+        "jumi-name-counter-pi-bare-",
+        "jumi-name-counter-pi-seed-",
+      ],
+      async (home, work, bare, seed) => {
+        HEAD = await seedBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        await seedHandled(store, HANDLED, HEAD);
+        const reruns: number[] = [];
+        const api = workerApi("github", {
+          issueNumber: 12,
+          prNumber: 12,
+          statusRows: [
+            statusRow("github", 1, FAIL, "failure"),
+            statusRow("github", 2, PASSING, "success"),
+            statusRow("github", 3, HANDLED, "failure"),
+          ],
+          rerunActionJob: async (_owner, _repo, jobId) => void reruns.push(jobId),
+        });
+        const wrongNames = ["gate", "Plan / gate", PASSING, HANDLED, WRONG];
+        const result = await runPiWorkerEscalation({
+          store,
+          home: home!,
+          work: work!,
+          bare: bare!,
+          issueNumber: 12,
+          prNumber: 12,
+          api,
+          steps: [
+            ...wrongNames.map((check) => ({ tool: "jumi_escalate", args: { check, reason: REASON } })),
+            { tool: "jumi_no_changes", args: { reason: "The chart gate fails upstream; maintainer decides." } },
+          ],
+        });
+        expect(result.result).toBe("processed");
+        expect(await reviewRows(store)).toHaveLength(0);
+        expect(await coverageAt(store)).toEqual([]);
+        expect(reruns).toEqual([1]);
+        expect(result.captured.some((text) => text.includes("failing step") && text.includes(FAIL))).toBe(true);
+      }
+    );
+  });
+
+  test("legacy and pi: no failing check returns the no-qualifying-name error", async () => {
+    HEAD = "a".repeat(40);
+    await withTempDirs(["jumi-name-green-leg-home-", "jumi-name-green-leg-work-"], async (home, work) => {
+      const store = new MemoryReviewJobStore();
+      let result: { ok: boolean; text: string } | undefined;
+      const api = workerApi("gitea", {
+        issueNumber: 12,
+        prNumber: 12,
+        statusRows: [statusRow("gitea", 1, PASSING, "success")],
+        comments: [freshComment()],
+      });
+      const followUp = await runLegacyWorkerEscalation({
+        store,
+        home: home!,
+        work: work!,
+        issueNumber: 12,
+        prNumber: 12,
+        api,
+        engine: async (opts) => {
+          const mcp = opts.workerMcp!;
+          result = await probeWorkerMcpServer(mcp.url, mcp.token, "escalate", { check: FAIL, reason: REASON });
+          const noChanges = await probeWorkerMcpServer(mcp.url, mcp.token, "no_changes", {
+            reason: "No failing check remains; nothing to change.",
+          });
+          expect(noChanges.ok).toBe(true);
+          return { status: "ok" };
+        },
+      });
+      expect(followUp.result).toBe("processed");
+      expect(result?.ok).toBe(false);
+      expect(result?.text).toContain("no check name qualifies");
+      expect(result?.text).toContain("`reason`");
+      expect(await reviewRows(store)).toHaveLength(0);
+      expect(await coverageAt(store)).toEqual([]);
+    });
+    await withTempDirs(
+      ["jumi-name-green-pi-home-", "jumi-name-green-pi-work-", "jumi-name-green-pi-bare-", "jumi-name-green-pi-seed-"],
+      async (home, work, bare, seed) => {
+        HEAD = await seedBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        const api = workerApi("github", {
+          issueNumber: 12,
+          prNumber: 12,
+          statusRows: [statusRow("github", 1, PASSING, "success")],
+          comments: [freshComment()],
+        });
+        const result = await runPiWorkerEscalation({
+          store,
+          home: home!,
+          work: work!,
+          bare: bare!,
+          issueNumber: 12,
+          prNumber: 12,
+          api,
+          steps: [
+            { tool: "jumi_escalate", args: { check: FAIL, reason: REASON } },
+            { tool: "jumi_no_changes", args: { reason: "No failing check remains; nothing to change." } },
+          ],
+        });
+        expect(result.result).toBe("processed");
+        expect(result.captured.some((text) => text.includes("no check name qualifies"))).toBe(true);
+        expect(await reviewRows(store)).toHaveLength(0);
+        expect(await coverageAt(store)).toEqual([]);
+      }
+    );
+  });
+
+  test("pending required check: legacy accepts the unhandled failing name while pi rejects every name", async () => {
+    HEAD = "a".repeat(40);
+    const requiredGate = "Required gate (pull_request)";
+    const branch = async () => ({ enableStatusCheck: true, requiredContexts: [requiredGate] });
+    await withTempDirs(["jumi-name-pend-leg-home-", "jumi-name-pend-leg-work-"], async (home, work) => {
+      const store = new MemoryReviewJobStore();
+      let legacyResult: { ok: boolean; text: string } | undefined;
+      const api = workerApi("gitea", {
+        issueNumber: 12,
+        prNumber: 12,
+        statusRows: [statusRow("gitea", 1, requiredGate, "pending"), statusRow("gitea", 2, FAIL, "failure")],
+        comments: [freshComment()],
+        getBranch: branch,
+      });
+      const followUp = await runLegacyWorkerEscalation({
+        store,
+        home: home!,
+        work: work!,
+        issueNumber: 12,
+        prNumber: 12,
+        api,
+        engine: async (opts) => {
+          const mcp = opts.workerMcp!;
+          legacyResult = await probeWorkerMcpServer(mcp.url, mcp.token, "escalate", { check: FAIL, reason: REASON });
+          const noChanges = await probeWorkerMcpServer(mcp.url, mcp.token, "no_changes", {
+            reason: "The chart gate fails upstream; maintainer decides.",
+          });
+          expect(noChanges.ok).toBe(true);
+          return { status: "ok" };
+        },
+      });
+      expect(followUp.result).toBe("processed");
+      expect(legacyResult?.ok).toBe(true);
+      expect((await coverageAt(store))[0]?.check).toBe(FAIL);
+    });
+    await withTempDirs(
+      ["jumi-name-pend-pi-home-", "jumi-name-pend-pi-work-", "jumi-name-pend-pi-bare-", "jumi-name-pend-pi-seed-"],
+      async (home, work, bare, seed) => {
+        HEAD = await seedBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        const api = workerApi("github", {
+          issueNumber: 12,
+          prNumber: 12,
+          statusRows: [statusRow("github", 1, requiredGate, "pending"), statusRow("github", 2, FAIL, "failure")],
+          comments: [freshComment()],
+          getBranch: branch,
+        });
+        const result = await runPiWorkerEscalation({
+          store,
+          home: home!,
+          work: work!,
+          bare: bare!,
+          issueNumber: 12,
+          prNumber: 12,
+          api,
+          steps: [
+            { tool: "jumi_escalate", args: { check: FAIL, reason: REASON } },
+            { tool: "jumi_no_changes", args: { reason: "The chart gate fails upstream; maintainer decides." } },
+          ],
+        });
+        expect(result.result).toBe("processed");
+        expect(result.captured.some((text) => text.includes("no check name qualifies"))).toBe(true);
+        expect(await coverageAt(store)).toEqual([]);
+      }
+    );
+  });
+
+  test("legacy: provider fallback attempt still rejects the wrong name", async () => {
+    HEAD = "a".repeat(40);
+    await withTempDirs(["jumi-name-hop-leg-home-", "jumi-name-hop-leg-work-"], async (home, work) => {
+      const store = new MemoryReviewJobStore();
+      const api = workerApi("gitea", {
+        issueNumber: 12,
+        prNumber: 12,
+        statusRows: [statusRow("gitea", 1, FAIL, "failure")],
+      });
+      let wrong: { ok: boolean; text: string } | undefined;
+      const result = await runLegacyWorkerEscalation({
+        store,
+        home: home!,
+        work: work!,
+        issueNumber: 12,
+        prNumber: 12,
+        api,
+        chain: [
+          { name: "spark", type: "opencode", model: "provider-a/spark" },
+          { name: "grok", type: "opencode", model: "provider-b/grok" },
+        ],
+        engine: async (opts) => {
+          if (opts.model === "provider-a/spark") {
+            return {
+              status: "exit",
+              exitCode: 1,
+              message: "RESOURCE_EXHAUSTED (code 429): Individual quota reached",
+            };
+          }
+          const mcp = opts.workerMcp!;
+          wrong = await probeWorkerMcpServer(mcp.url, mcp.token, "escalate", { check: WRONG, reason: REASON });
+          const noChanges = await probeWorkerMcpServer(mcp.url, mcp.token, "no_changes", {
+            reason: "The chart gate fails upstream; maintainer decides.",
+          });
+          expect(noChanges.ok).toBe(true);
+          return { status: "ok" };
+        },
+      });
+      expect(result.result).toBe("processed");
+      expect(wrong?.ok).toBe(false);
+      expect(wrong?.text).toContain(FAIL);
+      expect(await coverageAt(store)).toEqual([]);
+    });
+  });
+
+  test("pi: provider fallback with a fresh result store still rejects the wrong name", async () => {
+    await withTempDirs(
+      ["jumi-name-hop-pi-home-", "jumi-name-hop-pi-work-", "jumi-name-hop-pi-bare-", "jumi-name-hop-pi-seed-"],
+      async (home, work, bare, seed) => {
+        HEAD = await seedBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        const api = workerApi("github", {
+          issueNumber: 12,
+          prNumber: 12,
+          statusRows: [statusRow("github", 1, FAIL, "failure")],
+        });
+        const result = await runPiWorkerEscalation({
+          store,
+          home: home!,
+          work: work!,
+          bare: bare!,
+          issueNumber: 12,
+          prNumber: 12,
+          api,
+          deployment: piDeployment(["pi-go-spark", "pi-go-ember"]),
+          stepsForRoute: (routeName) =>
+            routeName === "pi-go-spark"
+              ? [
+                  {
+                    providerError: {
+                      status: 400,
+                      errorMessage: "Your credit balance is too low to access the Anthropic API",
+                    },
+                  },
+                ]
+              : [
+                  { tool: "jumi_escalate", args: { check: WRONG, reason: REASON } },
+                  { tool: "jumi_no_changes", args: { reason: "The chart gate fails upstream; maintainer decides." } },
+                ],
+        });
+        expect(result.result).toBe("processed");
+        expect(result.captured.some((text) => text.includes(FAIL) && text.includes("failing step"))).toBe(true);
+        expect(await reviewRows(store)).toHaveLength(0);
+        expect(await coverageAt(store)).toEqual([]);
+      }
+    );
+  });
+
+  test("legacy: an accepted check name longer than 200 characters survives the no_changes continuation", async () => {
+    HEAD = "a".repeat(40);
+    const longName = `${FAIL} / ${"extra-segment-".repeat(20)}tail`;
+    expect(longName.length).toBeGreaterThan(200);
+    await withTempDirs(["jumi-name-long-leg-home-", "jumi-name-long-leg-work-"], async (home, work) => {
+      const store = new MemoryReviewJobStore();
+      const logs: string[] = [];
+      let turns = 0;
+      let continuationError: { ok: boolean; text: string } | undefined;
+      const api = workerApi("gitea", {
+        issueNumber: 12,
+        prNumber: 12,
+        statusRows: [statusRow("gitea", 1, longName, "failure")],
+      });
+      const result = await runLegacyWorkerEscalation({
+        store,
+        home: home!,
+        work: work!,
+        issueNumber: 12,
+        prNumber: 12,
+        api,
+        logs,
+        engine: async (opts) => {
+          turns++;
+          const mcp = opts.workerMcp!;
+          if (turns === 1) {
+            const accepted = await probeWorkerMcpServer(mcp.url, mcp.token, "escalate", {
+              check: longName,
+              reason: REASON,
+            });
+            expect(accepted.ok).toBe(true);
+            return { status: "ok" };
+          }
+          continuationError = await probeWorkerMcpServer(mcp.url, mcp.token, "escalate", {
+            check: `${longName} — extra step`,
+            reason: REASON,
+          });
+          const noChanges = await probeWorkerMcpServer(mcp.url, mcp.token, "no_changes", {
+            reason: "The long check fails upstream; maintainer decides.",
+          });
+          expect(noChanges.ok).toBe(true);
+          return { status: "ok" };
+        },
+      });
+      expect(result.result).toBe("processed");
+      expect(turns).toBe(2);
+      expect(continuationError?.ok).toBe(false);
+      expect(continuationError?.text).toContain(longName);
+      expect(logs.some((line) => line.includes("restore failed for escalate"))).toBe(false);
+      const rows = await reviewRows(store);
+      expect(rows).toHaveLength(1);
+      const coverage = await coverageAt(store);
+      expect(coverage).toHaveLength(1);
+      expect(coverage[0]?.check).toBe(longName);
+    });
   });
 });

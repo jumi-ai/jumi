@@ -4,6 +4,7 @@
 // the existing maintainer hold via one same-head followup-body review.
 
 import { CI_FAILED_REASON, type CiFollowUpState, parseCiState } from "./ci.ts";
+import { normalizeEscalationCheckName, validateEscalation } from "./escalation_checks.ts";
 import { BODY_ONLY_REVIEW_ACTION } from "./review.ts";
 import {
   bypassCiFailedForAdmittedReview,
@@ -15,43 +16,7 @@ import { skipLatchesFor } from "./skip_latches.ts";
 import type { ReviewJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 
-const MAX_ESCALATION_CHECK_CHARS = 200;
-const MAX_ESCALATION_REASON_CHARS = 2000;
-
-function validateEscalationCheck(check: unknown): { ok: true; check: string } | { ok: false; error: string } {
-  if (typeof check !== "string") return { ok: false, error: "check is required" };
-  const trimmed = check.replaceAll("\0", "").trim();
-  if (!trimmed) return { ok: false, error: "check is required" };
-  if (trimmed.length > MAX_ESCALATION_CHECK_CHARS) {
-    return { ok: false, error: `check is too long (max ${MAX_ESCALATION_CHECK_CHARS} chars)` };
-  }
-  return { ok: true, check: trimmed };
-}
-
-function validateEscalationReason(reason: unknown): { ok: true; reason: string } | { ok: false; error: string } {
-  if (typeof reason !== "string") return { ok: false, error: "reason is required" };
-  const trimmed = reason.replaceAll("\0", "").trim();
-  if (!trimmed) return { ok: false, error: "reason is required" };
-  if (trimmed.length > MAX_ESCALATION_REASON_CHARS) {
-    return { ok: false, error: `reason is too long (max ${MAX_ESCALATION_REASON_CHARS} chars)` };
-  }
-  return { ok: true, reason: trimmed };
-}
-
-export function validateEscalation(input: {
-  check?: unknown;
-  reason?: unknown;
-}): { ok: true; check: string; reason: string } | { ok: false; error: string } {
-  const checked = validateEscalationCheck(input.check);
-  if (!checked.ok) return checked;
-  const reasoned = validateEscalationReason(input.reason);
-  if (!reasoned.ok) return reasoned;
-  return { ok: true, check: checked.check, reason: reasoned.reason };
-}
-
-export function normalizeEscalationCheckName(name: string): string {
-  return name.trim();
-}
+export { normalizeEscalationCheckName, validateEscalation };
 
 /**
  * Stable prefix of the parent-prepended escalation note. `publishReviewResult`

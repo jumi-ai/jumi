@@ -99,6 +99,8 @@ export interface PiPublishPrState {
   kind: string;
   jobHeadSha?: string;
   checkoutHeadSha?: string;
+  /** Receives the live PR detail the pre-push guard read (jumi#1596). */
+  onLivePr?: (pr: Pull) => void;
   log: (message: string) => void;
 }
 
@@ -114,6 +116,11 @@ async function checkPrBeforePiPublish(
       "pi " + state.kind + " pre-push PR read failed: " + errorMessage(err) + "; not pushing without live PR state"
     );
     throw err;
+  }
+  try {
+    state.onLivePr?.(live);
+  } catch {
+    // Observation only; the guard's failures and skips stay unchanged.
   }
   const closedReason = piClosedPrReason(live);
   if (closedReason) return closedReason;
@@ -159,6 +166,7 @@ export async function guardAndPushPiWorkerBranch(
       kind: opts.kind,
       ...(opts.jobHeadSha !== undefined ? { jobHeadSha: opts.jobHeadSha } : {}),
       ...(opts.checkoutHeadSha !== undefined ? { checkoutHeadSha: opts.checkoutHeadSha } : {}),
+      ...(opts.onLivePr !== undefined ? { onLivePr: opts.onLivePr } : {}),
       log: opts.log,
     });
     if (skipReason !== undefined) return { status: "skipped", reason: skipReason };

@@ -24,7 +24,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { validateEscalation } from "./ci_escalation.ts";
+import { type EscalationCheckGuard, validateEscalation } from "./escalation_checks.ts";
 import { type RemainingItem, validateRemainingItems } from "./pr_closing.ts";
 import { validateFindingResponse } from "./review_findings.ts";
 import { agyMcpServerEntry, claudeMcpConfigFor, codexMcpTomlEntry, openCodeMcpEntry } from "./review_mcp.ts";
@@ -282,6 +282,8 @@ export class WorkerResultStore {
   private escalation?: WorkerEscalation;
   private closed = false;
 
+  constructor(readonly escalationGuard?: EscalationCheckGuard) {}
+
   get isClosed(): boolean {
     return this.closed;
   }
@@ -444,7 +446,7 @@ export class WorkerResultStore {
 
   setEscalation(input: { check?: unknown; reason?: unknown }): { ok: true } | { ok: false; error: string } {
     if (this.closed) return { ok: false, error: "worker spawn ended: result store is closed" };
-    const validated = validateEscalation(input);
+    const validated = validateEscalation(input, this.escalationGuard);
     if (!validated.ok) return validated;
     this.escalation = { check: validated.check, reason: validated.reason };
     return { ok: true };
@@ -485,7 +487,7 @@ export function rotateResultScope(
 ): WorkerResultStore {
   const handoff = prev.getHandoff();
   prev.close();
-  const fresh = new WorkerResultStore();
+  const fresh = new WorkerResultStore(prev.escalationGuard);
   if (handoff != null) {
     const carried = fresh.setHandoff({ notes: handoff });
     if (!carried.ok) log(`worker result: handoff carry failed: ${carried.error}`);
@@ -600,7 +602,7 @@ function toolSchemas(opts?: {
     {
       name: "escalate",
       description:
-        "Record that a named failing check cannot be fixed in this repository without narrowing the PR. Reason must cite the evidence (repro command, upstream issue or release, version constraint) and the maintainer options; also describe the options with set_pr_body.",
+        "Record that a named failing check cannot be fixed in this repository without narrowing the PR. For check, copy the exact check name from its heading in the CI section (JUMI_CI.md), not a step or a log line. Some failures shown there are already handled, so the section is a guide to spelling, not the list of accepted names. Put details such as the failing step in reason, which must cite the evidence (repro command, upstream issue or release, version constraint) and the maintainer options; also describe the options with set_pr_body.",
       inputSchema: {
         type: "object",
         properties: { check: { type: "string" }, reason: { type: "string" } },
