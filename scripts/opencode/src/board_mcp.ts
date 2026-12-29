@@ -35,7 +35,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
-import { resolveApiKeyUsdCap, utcMonthBounds } from "./api_key_spend.ts";
+import { buildApiKeySpendView, resolveApiKeyUsdCap, utcMonthBounds } from "./api_key_spend.ts";
 import { type BoardItem, type BuildBoardGroupsOpts, buildBoardGroups } from "./board.ts";
 import { listGithubRateLimitWaits } from "./board_runner_state.ts";
 import { buildBoardQuotaAccounts } from "./quota_runner_state.ts";
@@ -373,19 +373,15 @@ function createBoardMcpServer(deps: BoardMcpDeps): McpServer {
         const nowMs = deps.nowMs ?? Date.now();
         const configuredCap =
           deps.apiKeyUsdCap !== undefined ? deps.apiKeyUsdCap : resolveApiKeyUsdCap({}, process.env);
-        const capUsd =
-          configuredCap != null && Number.isFinite(configuredCap) && configuredCap > 0 ? configuredCap : null;
         const monthSpend =
           typeof store.getApiKeyMonthlySpend === "function"
             ? await store.getApiKeyMonthlySpend(new Date(nowMs))
             : { ...utcMonthBounds(nowMs), spentUsd: 0 };
-        const apiKeySpend = {
+        const apiKeySpend = buildApiKeySpendView({
           monthStartMs: monthSpend.monthStartMs,
-          monthStart: new Date(monthSpend.monthStartMs).toISOString(),
-          monthSpendUsd: monthSpend.spentUsd,
-          capUsd,
-          resting: capUsd != null && monthSpend.spentUsd >= capUsd,
-        };
+          spentUsd: monthSpend.spentUsd,
+          capUsd: configuredCap,
+        });
         logger(
           `[board-mcp] tool=runners -/-#- rows=${cooldowns.length + quotaResets.length + githubRateLimitWaits.length} ms=${Date.now() - started}`
         );

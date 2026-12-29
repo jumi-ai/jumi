@@ -261,27 +261,24 @@ export async function pgAdmitApiKeyModelRun(
         windowCount = count + 1;
       }
       const bounds = utcMonthBounds(now.getTime());
-      let spent = 0;
-      if (usdCap != null) {
-        const spendRows = asPgRows<{ total: unknown }>(
-          await tx.unsafe(
-            `SELECT COALESCE(SUM(cost_usd), 0)::double precision AS total
-             FROM jumi_model_runs
-             WHERE api_key = TRUE AND started_at >= $1::timestamptz AND started_at < $2::timestamptz`,
-            [new Date(bounds.monthStartMs).toISOString(), new Date(bounds.nextMonthStartMs).toISOString()]
-          )
-        );
-        spent = Number(spendRows[0]?.total ?? 0);
-        if (!Number.isFinite(spent) || spent < 0) spent = 0;
-        if (spent >= usdCap) {
-          return {
-            admitted: false,
-            limit: usdCap,
-            limitName: MAX_API_KEY_USD_PER_MONTH_ENV,
-            dueAtMs: bounds.nextMonthStartMs,
-            monthSpendUsd: spent,
-          };
-        }
+      const spendRows = asPgRows<{ total: unknown }>(
+        await tx.unsafe(
+          `SELECT COALESCE(SUM(cost_usd), 0)::double precision AS total
+           FROM jumi_model_runs
+           WHERE api_key = TRUE AND started_at >= $1::timestamptz AND started_at < $2::timestamptz`,
+          [new Date(bounds.monthStartMs).toISOString(), new Date(bounds.nextMonthStartMs).toISOString()]
+        )
+      );
+      let spent = Number(spendRows[0]?.total ?? 0);
+      if (!Number.isFinite(spent) || spent < 0) spent = 0;
+      if (usdCap != null && spent >= usdCap) {
+        return {
+          admitted: false,
+          limit: usdCap,
+          limitName: MAX_API_KEY_USD_PER_MONTH_ENV,
+          dueAtMs: bounds.nextMonthStartMs,
+          monthSpendUsd: spent,
+        };
       }
       const maxRows = asPgRows<{ m: unknown }>(
         await tx.unsafe(

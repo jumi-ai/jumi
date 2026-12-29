@@ -1,4 +1,4 @@
-import { renderApiKeySpendMetrics, resolveApiKeyUsdCap } from "./api_key_spend.ts";
+import { buildApiKeySpendView, renderApiKeySpendMetrics, resolveApiKeyUsdCap } from "./api_key_spend.ts";
 import * as apiKeySpendStore from "./api_key_spend_store.ts";
 import {
   AUTOMERGE_RECONCILE_SCHEMA_SQL,
@@ -8905,10 +8905,15 @@ export async function renderQueueMetrics(
   );
   const apiKeySpend = await store.getApiKeyMonthlySpend(now);
   const apiKeyCap = opts?.apiKeyUsdCap !== undefined ? opts.apiKeyUsdCap : resolveApiKeyUsdCap({}, process.env);
-  const apiKeyMetrics = renderApiKeySpendMetrics({
-    monthSpendUsd: apiKeySpend.spentUsd,
+  const apiKeyView = buildApiKeySpendView({
+    monthStartMs: apiKeySpend.monthStartMs,
+    spentUsd: apiKeySpend.spentUsd,
     capUsd: apiKeyCap,
-    resting: apiKeyCap != null && apiKeyCap > 0 && apiKeySpend.spentUsd >= apiKeyCap,
+  });
+  const apiKeyMetrics = renderApiKeySpendMetrics({
+    monthSpendUsd: apiKeyView.monthSpendUsd,
+    capUsd: apiKeyView.capUsd,
+    resting: apiKeyView.resting,
   });
   return `${lines.join("\n")}\n${await modelRunLimit.renderModelRunMetrics(store, now, opts)}${apiKeyMetrics}${quotaMetrics}`;
 }

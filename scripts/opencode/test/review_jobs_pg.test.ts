@@ -33,6 +33,7 @@ import {
   MAX_ATTEMPTS_REASON,
   MarkCancelledRefusedError,
   MarkPublishedRefusedError,
+  MemoryReviewJobStore,
   openPgReviewJobStoreForJob,
   PgReviewJobStore,
   QueueUnavailableError,
@@ -2306,6 +2307,36 @@ describePg("PgReviewJobStore against real postgres", () => {
     expect(reported.monthSpendUsd).toBe(1);
     const afterReport = await store.releaseModelRun({ runId: next.runId ?? 0, now: new Date(t0 + 5_000) });
     expect(afterReport.monthSpendUsd).toBe(1);
+  });
+
+  test("api-key admission with no cap reports the same month spend on both stores", async () => {
+    if (!pgDatabaseUrl) return;
+    const t0 = Date.UTC(2026, 1, 15, 12, 0, 0);
+    const admitTwice = async (target: MemoryReviewJobStore | PgReviewJobStore, prefix: string) => {
+      const first = await target.admitModelRun({
+        jobId: null,
+        jobKey: `${prefix}-one`,
+        kind: "review",
+        limit: null,
+        apiKey: true,
+        usdCap: null,
+        now: new Date(t0),
+      });
+      const second = await target.admitModelRun({
+        jobId: null,
+        jobKey: `${prefix}-two`,
+        kind: "implement",
+        limit: null,
+        apiKey: true,
+        usdCap: null,
+        now: new Date(t0 + 1_000),
+      });
+      return [first.monthSpendUsd, second.monthSpendUsd];
+    };
+    const memorySpend = await admitTwice(new MemoryReviewJobStore(), "api-uncapped-memory");
+    const pgSpend = await admitTwice(store, "api-uncapped-pg");
+    expect(memorySpend).toEqual([10, 20]);
+    expect(pgSpend).toEqual(memorySpend);
   });
 
   test("a limit-wait park restores its carried marker on lease, through reclaim, and a repeat enqueue keeps it", async () => {
