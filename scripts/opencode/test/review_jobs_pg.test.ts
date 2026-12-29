@@ -13,6 +13,8 @@ import {
 import { EngineFailedError } from "../src/engine.ts";
 import { encodeInfraMarker } from "../src/infra.ts";
 import {
+  encodeLimitWaitMarker,
+  MAX_API_KEY_USD_PER_MONTH_ENV,
   MODEL_RUN_WINDOW_MS,
   ModelRunLimitWaitError,
   parseLimitWaitMarker,
@@ -2186,6 +2188,74 @@ describePg("PgReviewJobStore against real postgres", () => {
       await sqlA.close?.();
       await sqlB.close?.();
     }
+  });
+
+  test("api-key monthly spend rows replace assumed costs once and wake a matching waiter", async () => {
+    if (!pgDatabaseUrl) return;
+    const t0 = Date.UTC(2026, 1, 15, 12, 0, 0);
+    const nextMonth = Date.UTC(2026, 2, 1, 0, 0, 0);
+    const cap = 15;
+    const a = await store.admitModelRun({
+      jobId: 1,
+      jobKey: "api-a",
+      kind: "implement",
+      limit: null,
+      apiKey: true,
+      usdCap: cap,
+      now: new Date(t0),
+    });
+    expect(a.admitted).toBe(true);
+    expect(a.assumedUsd).toBe(10);
+    await store.recordModelRunCost({
+      runId: a.runId ?? 0,
+      totalCostUsd: 0,
+      sessionId: "sess-pg",
+      now: new Date(t0 + 1_000),
+    });
+    expect((await store.getApiKeyMonthlySpend(new Date(t0))).spentUsd).toBe(10);
+    const b = await store.admitModelRun({
+      jobId: 2,
+      jobKey: "api-b",
+      kind: "review",
+      limit: null,
+      apiKey: true,
+      usdCap: cap,
+      now: new Date(t0 + 2_000),
+    });
+    expect(b.admitted).toBe(true);
+    expect(b.assumedUsd).toBe(10);
+    expect((await store.getApiKeyMonthlySpend(new Date(t0))).spentUsd).toBe(20);
+    const c = await store.admitModelRun({
+      jobId: 3,
+      jobKey: "api-c",
+      kind: "implement",
+      limit: null,
+      apiKey: true,
+      usdCap: cap,
+      now: new Date(t0 + 3_000),
+    });
+    expect(c.admitted).toBe(false);
+    expect(c.limitName).toBe(MAX_API_KEY_USD_PER_MONTH_ENV);
+    expect(c.dueAtMs).toBe(nextMonth);
+    await store.enqueue(makeJob({ delivery: "pg-api-waiter", prNumber: 300 }), {
+      waitUntilMs: nextMonth,
+      waitMarker: encodeLimitWaitMarker({
+        limitName: MAX_API_KEY_USD_PER_MONTH_ENV,
+        dueAtMs: nextMonth,
+        parkedAtMs: t0,
+        carriedError: null,
+      }),
+    });
+    const replaced = await store.recordModelRunCost({
+      runId: b.runId ?? 0,
+      totalCostUsd: 4,
+      sessionId: "sess-pg",
+      now: new Date(t0 + 4_000),
+    });
+    expect(replaced.monthSpendUsd).toBe(4);
+    expect(await store.wakeQuotaRestWaiters([MAX_API_KEY_USD_PER_MONTH_ENV], new Date(t0 + 4_000))).toBe(1);
+    const waiterRow = await store.get(1);
+    expect(waiterRow?.leasedUntil).toBeNull();
   });
 
   test("a limit-wait park restores its carried marker on lease, through reclaim, and a repeat enqueue keeps it", async () => {

@@ -6,7 +6,8 @@
  * The memory and Postgres stores share newest-observation-wins semantics.
  */
 
-import { isLimitWaitMarker, parseLimitWaitMarker } from "./model_run_limit.ts";
+import { buildApiKeySpendSnapshot, resolveApiKeyUsdCap } from "./api_key_spend.ts";
+import { type ApiKeyMonthSpend, isLimitWaitMarker, parseLimitWaitMarker } from "./model_run_limit.ts";
 import { type SqlClient, wrapSqlError } from "./sql_client.ts";
 import {
   normalizeQuotaReading,
@@ -136,11 +137,16 @@ export interface QuotaReadingLedger {
   listRunnerQuotaReadings?(): Promise<QuotaReading[]>;
   recordRunnerQuotaReading?(reading: QuotaReading): Promise<void>;
   wakeQuotaRestWaiters?(limitNames: readonly string[], now?: Date): Promise<number>;
+  getApiKeyMonthlySpend?(now?: Date): Promise<ApiKeyMonthSpend>;
 }
 
 export interface PrepareQuotaRuntimeInput {
   store: QuotaReadingLedger;
-  config?: { maxQuotaPercent5h?: number | null; maxQuotaPercentWeekly?: number | null };
+  config?: {
+    maxQuotaPercent5h?: number | null;
+    maxQuotaPercentWeekly?: number | null;
+    maxApiKeyUsdPerMonth?: number | null;
+  };
   prior?: QuotaRuntime;
   now?: () => number;
   log?: (message: string) => void;
@@ -154,22 +160,14 @@ export async function prepareQuotaRuntime(input: PrepareQuotaRuntimeInput): Prom
   const limits = input.prior
     ? { ...resolveQuotaLimits(input.config ?? {}, process.env), ...input.prior.limits }
     : resolveQuotaLimits(input.config ?? {}, process.env);
+  const apiKeyCapUsd = resolveApiKeyUsdCap(input.config ?? {}) ?? input.prior?.apiKeySpend?.capUsd ?? null;
   const store = input.prior?.store ?? new SubscriptionQuotaStore();
   const baseNow = input.now ?? input.prior?.now ?? (() => Date.now());
   const ledger = input.store;
-  const refresh =
-    input.prior?.refresh ??
-    (typeof ledger.listRunnerQuotaReadings === "function"
-      ? async () => {
-          const persisted = (await ledger.listRunnerQuotaReadings?.()) ?? [];
-          for (const reading of persisted) store.restore(reading);
-        }
-      : undefined);
   const runtime: QuotaRuntime = {
     store,
     limits,
     now: baseNow,
-    ...(refresh ? { refresh } : {}),
     ...(input.prior?.persist
       ? { persist: input.prior.persist }
       : typeof ledger.recordRunnerQuotaReading === "function"
@@ -190,9 +188,35 @@ export async function prepareQuotaRuntime(input: PrepareQuotaRuntimeInput): Prom
         : {}),
     ...((input.log ?? input.prior?.log) ? { log: input.log ?? input.prior?.log } : {}),
   };
-  if (refresh) {
+  const refreshReadings =
+    input.prior?.refresh ??
+    (typeof ledger.listRunnerQuotaReadings === "function"
+      ? async () => {
+          const persisted = (await ledger.listRunnerQuotaReadings?.()) ?? [];
+          for (const reading of persisted) store.restore(reading);
+        }
+      : undefined);
+  const refreshSpend =
+    typeof ledger.getApiKeyMonthlySpend === "function"
+      ? async () => {
+          const now = new Date(baseNow());
+          const spent = await ledger.getApiKeyMonthlySpend?.(now);
+          runtime.apiKeySpend = buildApiKeySpendSnapshot({
+            nowMs: now.getTime(),
+            spentUsd: spent?.spentUsd ?? 0,
+            capUsd: apiKeyCapUsd,
+          });
+        }
+      : undefined;
+  if (refreshReadings || refreshSpend) {
+    runtime.refresh = async () => {
+      if (refreshReadings) await refreshReadings();
+      if (refreshSpend) await refreshSpend();
+    };
+  }
+  if (runtime.refresh) {
     try {
-      await refresh();
+      await runtime.refresh();
     } catch (err) {
       // A lookup error is not an empty reading list: log and fail the tick
       // before it leases a job that could spawn past a shared rest.

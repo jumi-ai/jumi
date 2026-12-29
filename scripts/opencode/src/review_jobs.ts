@@ -1,3 +1,5 @@
+import { renderApiKeySpendMetrics, resolveApiKeyUsdCap } from "./api_key_spend.ts";
+import * as apiKeySpendStore from "./api_key_spend_store.ts";
 import {
   AUTOMERGE_RECONCILE_SCHEMA_SQL,
   type AutomergeReconcileStore,
@@ -2865,6 +2867,9 @@ export class MemoryReviewJobStore implements ReviewJobStore {
 
   admitModelRun = (input: modelRunLimit.ModelRunAdmissionInput) => mrs.memoryAdmitModelRun(this, input);
   recordModelRun = (input: modelRunLimit.ModelRunRecordInput) => mrs.memoryRecordModelRun(this, input);
+  recordModelRunCost = (input: modelRunLimit.ModelRunCostInput) =>
+    apiKeySpendStore.memoryRecordModelRunCost(this, input);
+  getApiKeyMonthlySpend = (now?: Date) => apiKeySpendStore.memoryGetApiKeyMonthlySpend(this, now);
   parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date) =>
     mrs.memoryParkModelRunWait(this, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}) });
   countModelRunsInWindow = (now?: Date) => mrs.memoryCountModelRunsInWindow(this, now);
@@ -5185,6 +5190,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(AUTOMERGE_RECONCILE_SCHEMA_SQL);
         await tx.unsafe(PUSH_CONFIRM_SCHEMA_SQL);
         await tx.unsafe(mrs.MODEL_RUNS_SCHEMA_SQL);
+        await tx.unsafe(apiKeySpendStore.API_KEY_SPEND_SCHEMA_SQL);
         await tx.unsafe(quotaLedger.RUNNER_QUOTA_READINGS_SCHEMA_SQL);
         await tx.unsafe(PI_POOL_HOLDS_SCHEMA_SQL);
         // Recovery-board repair suppressions share this ledger: create them
@@ -6873,6 +6879,9 @@ export class PgReviewJobStore implements ReviewJobStore {
 
   admitModelRun = (input: modelRunLimit.ModelRunAdmissionInput) => mrs.pgAdmitModelRun(this.sql, input);
   recordModelRun = (input: modelRunLimit.ModelRunRecordInput) => mrs.pgRecordModelRun(this.sql, input);
+  recordModelRunCost = (input: modelRunLimit.ModelRunCostInput) =>
+    apiKeySpendStore.pgRecordModelRunCost(this.sql, input);
+  getApiKeyMonthlySpend = (now?: Date) => apiKeySpendStore.pgGetApiKeyMonthlySpend(this.sql, now);
   parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date) =>
     mrs.pgParkModelRunWait(this.sql, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}) });
   countModelRunsInWindow = (now?: Date) => mrs.pgCountModelRunsInWindow(this.sql, now);
@@ -8846,7 +8855,11 @@ export function isJobMode(env: Record<string, string | undefined> = process.env)
 export async function renderQueueMetrics(
   store: ReviewJobStore,
   now = new Date(),
-  opts?: { limit?: number | null; quotaLimits?: import("./subscription_quota.ts").QuotaPercentLimits }
+  opts?: {
+    limit?: number | null;
+    quotaLimits?: import("./subscription_quota.ts").QuotaPercentLimits;
+    apiKeyUsdCap?: number | null;
+  }
 ): Promise<string> {
   const counts = await store.countByKindState();
   const ages = await store.oldestQueuedAgeSeconds(now);
@@ -8888,5 +8901,12 @@ export async function renderQueueMetrics(
     now,
     opts?.quotaLimits ? { limits: opts.quotaLimits } : {}
   );
-  return `${lines.join("\n")}\n${await modelRunLimit.renderModelRunMetrics(store, now, opts)}${quotaMetrics}`;
+  const apiKeySpend = await store.getApiKeyMonthlySpend(now);
+  const apiKeyCap = opts?.apiKeyUsdCap !== undefined ? opts.apiKeyUsdCap : resolveApiKeyUsdCap({}, process.env);
+  const apiKeyMetrics = renderApiKeySpendMetrics({
+    monthSpendUsd: apiKeySpend.spentUsd,
+    capUsd: apiKeyCap,
+    resting: apiKeyCap != null && apiKeyCap > 0 && apiKeySpend.spentUsd >= apiKeyCap,
+  });
+  return `${lines.join("\n")}\n${await modelRunLimit.renderModelRunMetrics(store, now, opts)}${apiKeyMetrics}${quotaMetrics}`;
 }

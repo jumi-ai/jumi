@@ -1,0 +1,193 @@
+/**
+ * Per-lease model-run recorder: rolling run-count admission, API-key monthly
+ * spend admission and post-run cost reporting (jumi#1554/#1541).
+ */
+
+import { AsyncLocalStorage } from "node:async_hooks";
+import {
+  type ApiKeySpendSnapshot,
+  buildApiKeySpendSnapshot,
+  isApiKeyClaudeRunner,
+  MAX_API_KEY_USD_PER_MONTH_ENV,
+} from "./api_key_spend.ts";
+import type { Engine, EngineResult, EngineRunOptions } from "./engine.ts";
+import {
+  isModelRunLimitWaitError,
+  type ModelRunCostResult,
+  type ModelRunLeaseBinding,
+  ModelRunLimitRecordError,
+  ModelRunLimitWaitError,
+} from "./model_run_types.ts";
+import { resolveQuotaRuntime } from "./subscription_quota.ts";
+import { errorMessage } from "./util/error.ts";
+
+interface ModelRunRecorderState {
+  limit: number | null;
+  usdCap: number | null;
+  now: () => number;
+  log?: (message: string) => void;
+  lease?: ModelRunLeaseBinding & { admitted: boolean };
+}
+
+const recorderStorage = new AsyncLocalStorage<ModelRunRecorderState>();
+
+/**
+ * Run one lease-owning tick with its own model-run recorder. Async-local
+ * state keeps two ticks racing in one process isolated on their own lease
+ * and limit decision.
+ */
+export function runWithModelRunRecorder<T>(
+  opts: { limit?: number | null; usdCap?: number | null; now?: () => number; log?: (message: string) => void },
+  fn: () => T
+): T {
+  return recorderStorage.run(
+    {
+      limit: opts.limit ?? null,
+      usdCap: opts.usdCap ?? null,
+      now: opts.now ?? Date.now,
+      ...(opts.log ? { log: opts.log } : {}),
+    },
+    fn
+  );
+}
+
+export function bindActiveModelRunLease(binding: ModelRunLeaseBinding): void {
+  const state = recorderStorage.getStore();
+  if (state) state.lease = { ...binding, admitted: false };
+}
+
+interface ModelRunAttempt {
+  readonly runId: number | null;
+  readonly apiKey: boolean;
+  /** Record the spawn's reported cost/session after the child finishes. Best-effort for the run itself. */
+  finish(result: Pick<EngineResult, "costUsd" | "sessionId">): Promise<ModelRunCostResult | undefined>;
+}
+
+/**
+ * Account for one model runner start right before it begins. The first call
+ * of a lease atomically checks and records; later calls of the same lease
+ * only record. API-key runs also check the monthly USD cap on every spawn
+ * (including later runs and resumes in the same lease) and insert their
+ * assumed cost before the child starts.
+ */
+async function beginModelRun(input?: {
+  apiKey?: boolean;
+  runtime?: { apiKeySpend?: ApiKeySpendSnapshot };
+}): Promise<ModelRunAttempt | undefined> {
+  const state = recorderStorage.getStore();
+  const lease = state?.lease;
+  if (!state || !lease) return undefined;
+  const apiKey = input?.apiKey === true;
+  const runtime = input?.runtime;
+  // Without a limit or API-key accounting the record only timestamps the run;
+  // skip the injected seam clock so existing flows keep their clock budget.
+  const nowMs = state.limit != null || apiKey ? state.now() : Date.now();
+  const now = new Date(nowMs);
+  let runId: number | null = null;
+  if (!lease.admitted || apiKey) {
+    try {
+      const result = await lease.store.admitModelRun({
+        jobId: lease.jobId,
+        jobKey: lease.jobKey,
+        kind: lease.kind,
+        limit: lease.admitted ? null : state.limit,
+        ...(apiKey ? { apiKey: true, usdCap: state.usdCap } : {}),
+        now,
+      });
+      if (!result.admitted) {
+        if (apiKey && runtime && result.limitName === MAX_API_KEY_USD_PER_MONTH_ENV) {
+          const capUsd = result.limit ?? state.usdCap ?? null;
+          runtime.apiKeySpend = buildApiKeySpendSnapshot({
+            nowMs,
+            spentUsd: Math.max(result.monthSpendUsd ?? 0, capUsd ?? 0),
+            capUsd,
+          });
+        }
+        throw new ModelRunLimitWaitError({
+          ...(result.limitName ? { limitName: result.limitName } : {}),
+          limit: result.limit ?? state.limit ?? 0,
+          dueAtMs: result.dueAtMs ?? nowMs,
+        });
+      }
+      if (!lease.admitted) lease.admitted = true;
+      runId = result.runId ?? null;
+    } catch (err) {
+      if (isModelRunLimitWaitError(err)) throw err;
+      if (state.limit != null || (apiKey && state.usdCap != null)) {
+        throw new ModelRunLimitRecordError(errorMessage(err));
+      }
+      lease.admitted = true;
+      runId = null;
+    }
+  } else {
+    try {
+      await lease.store.recordModelRun({
+        jobId: lease.jobId,
+        jobKey: lease.jobKey,
+        kind: lease.kind,
+        now,
+      });
+    } catch (err) {
+      if (state.limit != null) throw new ModelRunLimitRecordError(errorMessage(err));
+    }
+  }
+  return {
+    runId,
+    apiKey,
+    finish: async (result) => {
+      if (!apiKey || runId == null) return undefined;
+      const active = recorderStorage.getStore() ?? state;
+      const finishNow = new Date(active.now());
+      try {
+        const cost = await lease.store.recordModelRunCost({
+          runId,
+          ...(typeof result.costUsd === "number" ? { totalCostUsd: result.costUsd } : {}),
+          ...(typeof result.sessionId === "string" && result.sessionId ? { sessionId: result.sessionId } : {}),
+          now: finishNow,
+        });
+        if (runtime) {
+          runtime.apiKeySpend = buildApiKeySpendSnapshot({
+            nowMs: finishNow.getTime(),
+            spentUsd: cost.monthSpendUsd,
+            capUsd: state.usdCap,
+          });
+        }
+        if (state.usdCap != null && cost.monthSpendUsd < state.usdCap) {
+          try {
+            await lease.store.wakeQuotaRestWaiters?.([MAX_API_KEY_USD_PER_MONTH_ENV], finishNow);
+          } catch (wakeErr) {
+            active.log?.(`api-key spend waiter wake failed: ${errorMessage(wakeErr)}`);
+          }
+        }
+        return cost;
+      } catch (err) {
+        active.log?.(`reported cost record failed for model run ${runId}: ${errorMessage(err)}`);
+        return undefined;
+      }
+    },
+  };
+}
+
+/** Back-compat wrapper for callers (Pi attempts) that only need the admission gate. */
+export async function beforeModelRun(): Promise<void> {
+  await beginModelRun();
+}
+
+/** Wrap a legacy base engine so every actual spawn passes the model-run gate. */
+export function withModelRunAdmission(engine: Engine): Engine {
+  return async (opts: EngineRunOptions): Promise<EngineResult> => {
+    const runtime = opts.quotaRuntime ?? resolveQuotaRuntime();
+    const apiKey = isApiKeyClaudeRunner({ type: opts.type, auth: opts.auth });
+    let attempt: ModelRunAttempt | undefined;
+    if (!opts.abortSignal?.aborted) {
+      if (opts.type === "claude" || opts.type === "codex") {
+        const { assertQuotaAllowsSpawn } = await import("./quota_rest.ts");
+        await assertQuotaAllowsSpawn(runtime, opts);
+      }
+      attempt = await beginModelRun({ apiKey, runtime });
+    }
+    const result = await engine(opts);
+    if (attempt) await attempt.finish(result);
+    return result;
+  };
+}

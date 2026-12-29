@@ -12,7 +12,7 @@ import {
   type RunnerCooldownConfig,
   type RunnerCooldownStore,
 } from "./runner_cooldown.ts";
-import { type QuotaRuntime, runnerIsResting } from "./subscription_quota.ts";
+import { type QuotaRuntime, runnerIsRestingInRuntime } from "./subscription_quota.ts";
 import { errorMessage } from "./util/error.ts";
 
 export const RUNNERS_FILE_ENV = "JUMI_RUNNERS_FILE";
@@ -510,9 +510,7 @@ function applyCooldownToOrder(
   const cooled: NamedRunner[] = [];
   const restingRunners: NamedRunner[] = [];
   for (const runner of chain) {
-    const quotaResting = ordering.quotaRuntime
-      ? runnerIsResting(ordering.quotaRuntime.store, ordering.quotaRuntime.limits, runner, nowMs)
-      : false;
+    const quotaResting = ordering.quotaRuntime ? runnerIsRestingInRuntime(ordering.quotaRuntime, runner, nowMs) : false;
     if (quotaResting) {
       restingRunners.push(runner);
       if (ordering.logger) {
@@ -520,6 +518,7 @@ function applyCooldownToOrder(
           runner: runner.name,
           account: runner.type ?? null,
         });
+        // API-key monthly-cap rests share the same skip event.
       }
       continue;
     }

@@ -142,6 +142,10 @@ export interface EngineResult {
   hopDeclined?: boolean;
   /** A later runner remained, but this quota hop was refused (lease, session, or abort). */
   hopRefused?: boolean;
+  /** Claude Code's own session spend estimate from the final `result` event, when reported. */
+  costUsd?: number;
+  /** Claude Code session id from the stream, used to link resumed runs' cumulative spend. */
+  sessionId?: string;
   /** Structured Claude safety-classifier refusal or Opus model-usage mismatch (jumi#1472). */
   claudeRefusal?: ClaudeRefusal;
   /**

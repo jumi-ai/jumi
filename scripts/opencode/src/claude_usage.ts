@@ -83,6 +83,8 @@ export class ClaudeStreamParser {
   private readonly assistantUsage = new Map<string, { model: string; tokens: Record<TokenType, number> }>();
   private readonly streamInspection = createClaudeStreamInspection();
   private anonymousMessages = 0;
+  private resultCostUsd: number | undefined;
+  private lastSessionId: string | undefined;
 
   constructor(opts?: { now?: () => number }) {
     this.now = opts?.now ?? Date.now;
@@ -132,6 +134,16 @@ export class ClaudeStreamParser {
     return usage;
   }
 
+  /** Claude Code's own session spend estimate from the final `result` event, when present. */
+  costUsd(): number | undefined {
+    return this.resultCostUsd;
+  }
+
+  /** Claude session id seen in the stream (result or earlier event), when present. */
+  sessionId(): string | undefined {
+    return this.lastSessionId;
+  }
+
   /** Structured refusal signals collected from the stream-json events. */
   inspection(): ClaudeStreamInspection {
     return this.streamInspection;
@@ -152,6 +164,9 @@ export class ClaudeStreamParser {
       return;
     }
     inspectClaudeStreamEvent(event, this.streamInspection);
+    if (typeof event.session_id === "string" && event.session_id.trim()) {
+      this.lastSessionId = event.session_id.trim();
+    }
     if (event.type === "rate_limit_event") {
       const parsed = parseClaudeRateLimitEvent(event, this.now());
       if (parsed.readings.length > 0) {
@@ -173,6 +188,13 @@ export class ClaudeStreamParser {
     if (event.type === "result") {
       if (typeof event.result === "string" && event.result) this.textParts.push(event.result);
       this.resultUsage = parseClaudeModelUsage(event.modelUsage) ?? this.resultUsage;
+      if (
+        typeof event.total_cost_usd === "number" &&
+        Number.isFinite(event.total_cost_usd) &&
+        event.total_cost_usd >= 0
+      ) {
+        this.resultCostUsd = event.total_cost_usd;
+      }
       return;
     }
     if (event.type === "assistant" && isRecord(event.message)) this.recordAssistant(event.message);
