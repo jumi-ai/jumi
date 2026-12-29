@@ -2869,6 +2869,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   recordModelRun = (input: modelRunLimit.ModelRunRecordInput) => mrs.memoryRecordModelRun(this, input);
   recordModelRunCost = (input: modelRunLimit.ModelRunCostInput) =>
     apiKeySpendStore.memoryRecordModelRunCost(this, input);
+  releaseModelRun = (input: modelRunLimit.ModelRunReleaseInput) => apiKeySpendStore.memoryReleaseModelRun(this, input);
   getApiKeyMonthlySpend = (now?: Date) => apiKeySpendStore.memoryGetApiKeyMonthlySpend(this, now);
   parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date) =>
     mrs.memoryParkModelRunWait(this, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}) });
@@ -6881,6 +6882,7 @@ export class PgReviewJobStore implements ReviewJobStore {
   recordModelRun = (input: modelRunLimit.ModelRunRecordInput) => mrs.pgRecordModelRun(this.sql, input);
   recordModelRunCost = (input: modelRunLimit.ModelRunCostInput) =>
     apiKeySpendStore.pgRecordModelRunCost(this.sql, input);
+  releaseModelRun = (input: modelRunLimit.ModelRunReleaseInput) => apiKeySpendStore.pgReleaseModelRun(this.sql, input);
   getApiKeyMonthlySpend = (now?: Date) => apiKeySpendStore.pgGetApiKeyMonthlySpend(this.sql, now);
   parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date) =>
     mrs.pgParkModelRunWait(this.sql, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}) });

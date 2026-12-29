@@ -682,6 +682,7 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
     })();
 
     const childPid = proc.pid;
+    opts.modelRunObserver?.childStarted();
     await opts.onPid?.(childPid);
     const onAbort = () => {
       try {
@@ -723,6 +724,12 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
       if (timeout) clearTimeout(timeout);
     }
 
+    const reportedFields: Pick<EngineResult, "costUsd" | "sessionId"> = {};
+    const reportedCostUsd = parser.costUsd();
+    if (reportedCostUsd !== undefined) reportedFields.costUsd = reportedCostUsd;
+    const reportedSessionId = parser.sessionId();
+    if (reportedSessionId !== undefined) reportedFields.sessionId = reportedSessionId;
+    opts.modelRunObserver?.childReported(reportedFields);
     if (!isClaudeApiKeyRunner(opts)) {
       logClaudeQuotaSampleOnce(log, { runner: claudeRunnerDisplayName(opts), ...parser.quotaSampleState() });
     }
@@ -730,11 +737,6 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
     // timeout, 143, cancel). Fail-open: no usage records nothing.
     const parsedUsage = parser.usage();
     recordClaudeUsage(parsedUsage);
-    const reportedFields: Pick<EngineResult, "costUsd" | "sessionId"> = {};
-    const reportedCostUsd = parser.costUsd();
-    if (reportedCostUsd !== undefined) reportedFields.costUsd = reportedCostUsd;
-    const reportedSessionId = parser.sessionId();
-    if (reportedSessionId !== undefined) reportedFields.sessionId = reportedSessionId;
     const finishRun = (result: EngineResult): EngineResult => observeEngineRun(opts, { ...reportedFields, ...result });
     // The API key gets the same redaction as the setup token wherever the
     // parent publishes child text: logs, traces, diary, board, issue and PR

@@ -44,6 +44,14 @@ const REQUIRED_WORKER = {
 const T0 = Date.UTC(2026, 1, 15, 12, 0, 0);
 const NEXT_MONTH = Date.UTC(2026, 2, 1, 0, 0, 0);
 
+async function waitForPath(path: string): Promise<void> {
+  for (let attempt = 0; attempt < 2_000; attempt++) {
+    if (await Bun.file(path).exists()) return;
+    await Bun.sleep(5);
+  }
+  throw new Error(`timed out waiting for ${path}`);
+}
+
 const claudeApi: NamedRunner = {
   name: "claude-api",
   type: "claude",
@@ -506,6 +514,194 @@ printf '%s\\n' '${resultEvent}'
     });
     expect((await store.getApiKeyMonthlySpend(new Date(T0))).spentUsd).toBe(0);
     expect(store.modelRuns.every((row) => row.apiKey !== true)).toBe(true);
+  });
+});
+
+describe("API-key monthly cap failed and aborted Claude runs", () => {
+  const hopInitEvent = JSON.stringify({ type: "system", subtype: "init", session_id: "sess-hop" });
+  const hopResultEvent = JSON.stringify({
+    type: "result",
+    subtype: "success",
+    result: "done",
+    total_cost_usd: 1,
+    modelUsage: {},
+  });
+  const abortInitEvent = JSON.stringify({ type: "system", subtype: "init", session_id: "sess-abort" });
+  const abortResultEvent = JSON.stringify({
+    type: "result",
+    subtype: "success",
+    result: "done",
+    total_cost_usd: 2.5,
+    modelUsage: {},
+  });
+  const resumedResultEvent = JSON.stringify({
+    type: "result",
+    subtype: "success",
+    result: "done",
+    total_cost_usd: 4,
+    modelUsage: {},
+  });
+
+  test("a runner whose child never started releases its assumed cost so the next API-key runner runs", async () => {
+    const missingKey: NamedRunner = { ...claudeApi, name: "claude-missing", authEnv: "MISSING_KEY" };
+    const workingKey: NamedRunner = { ...claudeApi, name: "claude-working", authEnv: "WORKING_KEY" };
+    await withEnv(
+      { WORKING_KEY: "api-key-value", MISSING_KEY: undefined, [MAX_API_KEY_USD_PER_MONTH_ENV]: undefined },
+      async () => {
+        for (const cap of [10, 100] as const) {
+          const store = new MemoryReviewJobStore();
+          const runtime = await prepareQuotaRuntime({
+            store,
+            config: { maxApiKeyUsdPerMonth: cap },
+            now: () => T0,
+            log: () => {},
+          });
+          await withFakeClaude(
+            `#!/bin/sh
+printf '%s\\n' '${hopInitEvent}'
+printf '%s\\n' '${hopResultEvent}'
+`,
+            async (workdir) => {
+              await runWithModelRunRecorder({ usdCap: cap, now: () => T0 }, async () => {
+                bindActiveModelRunLease({ jobId: null, jobKey: `missing-key-hop-${cap}`, kind: "review", store });
+                const chain = withEngineChain(async (opts) => runClaude({ ...opts, prompt: "prompt" }), {
+                  chain: [missingKey, workingKey],
+                  selection: "ordered",
+                  quotaRuntime: runtime,
+                });
+                const result = await chain({
+                  model: missingKey.model,
+                  type: "claude",
+                  workdir,
+                  home: "/data",
+                  sanitizeEnv: true,
+                });
+                expect(result.status).toBe("ok");
+                expect(result.costUsd).toBe(1);
+                expect(result.sessionId).toBe("sess-hop");
+              });
+            }
+          );
+          expect((await store.getApiKeyMonthlySpend(new Date(T0))).spentUsd).toBe(1);
+          const rows = store.modelRuns.filter((row) => row.apiKey === true);
+          expect(rows).toHaveLength(2);
+          expect(rows[0]?.costUsd).toBe(0);
+          expect(rows[1]?.costUsd).toBe(1);
+        }
+      }
+    );
+  });
+
+  test("an aborted run stores the reported cost and session, and a resumed report replaces them once", async () => {
+    const store = new MemoryReviewJobStore();
+    const cap = 100;
+    const runtime = await prepareQuotaRuntime({
+      store,
+      config: { maxApiKeyUsdPerMonth: cap },
+      now: () => T0,
+      log: () => {},
+    });
+    const runChain = (workdir: string, extra: { abortSignal?: AbortSignal; continueSession?: boolean } = {}) => {
+      const chain = withEngineChain(async (opts) => runClaude({ ...opts, prompt: "prompt" }), {
+        chain: [claudeApi],
+        selection: "ordered",
+        quotaRuntime: runtime,
+      });
+      return chain({
+        model: claudeApi.model,
+        type: "claude",
+        workdir,
+        home: "/data",
+        sanitizeEnv: true,
+        ...extra,
+      });
+    };
+    await withEnv({ MY_KEY: "api-key-value", [MAX_API_KEY_USD_PER_MONTH_ENV]: undefined }, async () => {
+      await withFakeClaude(
+        `#!/bin/sh
+printf '%s\\n' '${abortInitEvent}'
+printf '%s\\n' '${abortResultEvent}'
+: > "$PWD/printed.marker"
+exec sleep 10
+`,
+        async (workdir) => {
+          const controller = new AbortController();
+          await runWithModelRunRecorder({ usdCap: cap, now: () => T0 }, async () => {
+            bindActiveModelRunLease({ jobId: null, jobKey: "aborted-api-key", kind: "review", store });
+            const pending = runChain(workdir, { abortSignal: controller.signal });
+            await waitForPath(`${workdir}/printed.marker`);
+            controller.abort();
+            await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+          });
+        }
+      );
+      expect((await store.getApiKeyMonthlySpend(new Date(T0))).spentUsd).toBe(2.5);
+      const abortedRow = store.modelRuns.find((candidate) => candidate.apiKey === true);
+      expect(abortedRow?.costUsd).toBe(2.5);
+      expect(abortedRow?.costReported).toBe(true);
+      expect(abortedRow?.sessionId).toBe("sess-abort");
+
+      await withFakeClaude(
+        `#!/bin/sh
+printf '%s\\n' '${abortInitEvent}'
+printf '%s\\n' '${resumedResultEvent}'
+`,
+        async (workdir) => {
+          await runWithModelRunRecorder({ usdCap: cap, now: () => T0 }, async () => {
+            bindActiveModelRunLease({ jobId: null, jobKey: "resumed-api-key", kind: "review", store });
+            const result = await runChain(workdir, { continueSession: true });
+            expect(result.status).toBe("ok");
+            expect(result.costUsd).toBe(4);
+          });
+        }
+      );
+    });
+    expect((await store.getApiKeyMonthlySpend(new Date(T0))).spentUsd).toBe(4);
+  });
+
+  test("a started child that reported nothing keeps the assumed cost after an abort", async () => {
+    const store = new MemoryReviewJobStore();
+    const cap = 20;
+    const runtime = await prepareQuotaRuntime({
+      store,
+      config: { maxApiKeyUsdPerMonth: cap },
+      now: () => T0,
+      log: () => {},
+    });
+    await withEnv({ MY_KEY: "api-key-value", [MAX_API_KEY_USD_PER_MONTH_ENV]: undefined }, async () => {
+      await withFakeClaude(
+        `#!/bin/sh
+: > "$PWD/started.marker"
+exec sleep 10
+`,
+        async (workdir) => {
+          const controller = new AbortController();
+          await runWithModelRunRecorder({ usdCap: cap, now: () => T0 }, async () => {
+            bindActiveModelRunLease({ jobId: null, jobKey: "silent-abort", kind: "review", store });
+            const chain = withEngineChain(async (opts) => runClaude({ ...opts, prompt: "prompt" }), {
+              chain: [claudeApi],
+              selection: "ordered",
+              quotaRuntime: runtime,
+            });
+            const pending = chain({
+              model: claudeApi.model,
+              type: "claude",
+              workdir,
+              home: "/data",
+              sanitizeEnv: true,
+              abortSignal: controller.signal,
+            });
+            await waitForPath(`${workdir}/started.marker`);
+            controller.abort();
+            await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+          });
+        }
+      );
+    });
+    expect((await store.getApiKeyMonthlySpend(new Date(T0))).spentUsd).toBe(DEFAULT_API_KEY_RUN_ASSUMED_USD);
+    const row = store.modelRuns.find((candidate) => candidate.apiKey === true);
+    expect(row?.costUsd).toBe(DEFAULT_API_KEY_RUN_ASSUMED_USD);
+    expect(row?.costReported).toBe(false);
   });
 });
 

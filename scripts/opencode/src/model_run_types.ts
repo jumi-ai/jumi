@@ -86,6 +86,11 @@ export interface ModelRunCostInput {
   now?: Date;
 }
 
+export interface ModelRunReleaseInput {
+  runId: number;
+  now?: Date;
+}
+
 export interface ModelRunCostResult {
   monthStartMs: number;
   nextMonthStartMs: number;
@@ -106,6 +111,8 @@ export interface ModelRunCapacityStore {
   admitModelRun(input: ModelRunAdmissionInput): Promise<ModelRunAdmissionResult>;
   recordModelRun(input: ModelRunRecordInput): Promise<void>;
   recordModelRunCost(input: ModelRunCostInput): Promise<ModelRunCostResult>;
+  /** Remove the assumed cost of a run whose child process never started. */
+  releaseModelRun(input: ModelRunReleaseInput): Promise<ModelRunCostResult>;
   getApiKeyMonthlySpend(now?: Date): Promise<ApiKeyMonthSpend>;
   parkModelRunWait(id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date): Promise<boolean>;
   countModelRunsInWindow(now?: Date): Promise<number>;

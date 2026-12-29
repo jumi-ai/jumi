@@ -2258,6 +2258,56 @@ describePg("PgReviewJobStore against real postgres", () => {
     expect(waiterRow?.leasedUntil).toBeNull();
   });
 
+  test("api-key assumed cost is released when the child never started", async () => {
+    if (!pgDatabaseUrl) return;
+    const t0 = Date.UTC(2026, 1, 15, 12, 0, 0);
+    const cap = 10;
+    const a = await store.admitModelRun({
+      jobId: 1,
+      jobKey: "api-release-a",
+      kind: "implement",
+      limit: null,
+      apiKey: true,
+      usdCap: cap,
+      now: new Date(t0),
+    });
+    expect(a.admitted).toBe(true);
+    expect(a.monthSpendUsd).toBe(10);
+    const refused = await store.admitModelRun({
+      jobId: 2,
+      jobKey: "api-release-b",
+      kind: "review",
+      limit: null,
+      apiKey: true,
+      usdCap: cap,
+      now: new Date(t0 + 1_000),
+    });
+    expect(refused.admitted).toBe(false);
+    expect(refused.limitName).toBe(MAX_API_KEY_USD_PER_MONTH_ENV);
+    const released = await store.releaseModelRun({ runId: a.runId ?? 0, now: new Date(t0 + 2_000) });
+    expect(released.monthSpendUsd).toBe(0);
+    const next = await store.admitModelRun({
+      jobId: 3,
+      jobKey: "api-release-c",
+      kind: "implement",
+      limit: null,
+      apiKey: true,
+      usdCap: cap,
+      now: new Date(t0 + 3_000),
+    });
+    expect(next.admitted).toBe(true);
+    expect(next.assumedUsd).toBe(10);
+    const reported = await store.recordModelRunCost({
+      runId: next.runId ?? 0,
+      totalCostUsd: 1,
+      sessionId: "sess-pg-release",
+      now: new Date(t0 + 4_000),
+    });
+    expect(reported.monthSpendUsd).toBe(1);
+    const afterReport = await store.releaseModelRun({ runId: next.runId ?? 0, now: new Date(t0 + 5_000) });
+    expect(afterReport.monthSpendUsd).toBe(1);
+  });
+
   test("a limit-wait park restores its carried marker on lease, through reclaim, and a repeat enqueue keeps it", async () => {
     if (!pgDatabaseUrl) return;
     const t0 = 1_700_100_000_000;

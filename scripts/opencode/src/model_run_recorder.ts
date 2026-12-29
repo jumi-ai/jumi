@@ -61,6 +61,8 @@ interface ModelRunAttempt {
   readonly apiKey: boolean;
   /** Record the spawn's reported cost/session after the child finishes. Best-effort for the run itself. */
   finish(result: Pick<EngineResult, "costUsd" | "sessionId">): Promise<ModelRunCostResult | undefined>;
+  /** Remove the assumed cost when no child process ever started. Best-effort for the run itself. */
+  release(): Promise<ModelRunCostResult | undefined>;
 }
 
 /**
@@ -131,40 +133,51 @@ async function beginModelRun(input?: {
       if (state.limit != null) throw new ModelRunLimitRecordError(errorMessage(err));
     }
   }
+  const settle = async (
+    call: (now: Date, id: number) => Promise<ModelRunCostResult>,
+    failureLabel: string
+  ): Promise<ModelRunCostResult | undefined> => {
+    if (!apiKey || runId == null) return undefined;
+    const id = runId;
+    const active = recorderStorage.getStore() ?? state;
+    const finishNow = new Date(active.now());
+    try {
+      const cost = await call(finishNow, id);
+      if (runtime) {
+        runtime.apiKeySpend = buildApiKeySpendSnapshot({
+          nowMs: finishNow.getTime(),
+          spentUsd: cost.monthSpendUsd,
+          capUsd: state.usdCap,
+        });
+      }
+      if (state.usdCap != null && cost.monthSpendUsd < state.usdCap) {
+        try {
+          await lease.store.wakeQuotaRestWaiters?.([MAX_API_KEY_USD_PER_MONTH_ENV], finishNow);
+        } catch (wakeErr) {
+          active.log?.(`api-key spend waiter wake failed: ${errorMessage(wakeErr)}`);
+        }
+      }
+      return cost;
+    } catch (err) {
+      active.log?.(`${failureLabel} for model run ${id}: ${errorMessage(err)}`);
+      return undefined;
+    }
+  };
   return {
     runId,
     apiKey,
-    finish: async (result) => {
-      if (!apiKey || runId == null) return undefined;
-      const active = recorderStorage.getStore() ?? state;
-      const finishNow = new Date(active.now());
-      try {
-        const cost = await lease.store.recordModelRunCost({
-          runId,
-          ...(typeof result.costUsd === "number" ? { totalCostUsd: result.costUsd } : {}),
-          ...(typeof result.sessionId === "string" && result.sessionId ? { sessionId: result.sessionId } : {}),
-          now: finishNow,
-        });
-        if (runtime) {
-          runtime.apiKeySpend = buildApiKeySpendSnapshot({
-            nowMs: finishNow.getTime(),
-            spentUsd: cost.monthSpendUsd,
-            capUsd: state.usdCap,
-          });
-        }
-        if (state.usdCap != null && cost.monthSpendUsd < state.usdCap) {
-          try {
-            await lease.store.wakeQuotaRestWaiters?.([MAX_API_KEY_USD_PER_MONTH_ENV], finishNow);
-          } catch (wakeErr) {
-            active.log?.(`api-key spend waiter wake failed: ${errorMessage(wakeErr)}`);
-          }
-        }
-        return cost;
-      } catch (err) {
-        active.log?.(`reported cost record failed for model run ${runId}: ${errorMessage(err)}`);
-        return undefined;
-      }
-    },
+    finish: (result) =>
+      settle(
+        (now, id) =>
+          lease.store.recordModelRunCost({
+            runId: id,
+            ...(typeof result.costUsd === "number" ? { totalCostUsd: result.costUsd } : {}),
+            ...(typeof result.sessionId === "string" && result.sessionId ? { sessionId: result.sessionId } : {}),
+            now,
+          }),
+        "reported cost record failed"
+      ),
+    release: () => settle((now, id) => lease.store.releaseModelRun({ runId: id, now }), "assumed cost release failed"),
   };
 }
 
@@ -186,8 +199,36 @@ export function withModelRunAdmission(engine: Engine): Engine {
       }
       attempt = await beginModelRun({ apiKey, runtime });
     }
-    const result = await engine(opts);
-    if (attempt) await attempt.finish(result);
+    if (!attempt) return engine(opts);
+    let childStarted = false;
+    const reported: Pick<EngineResult, "costUsd" | "sessionId"> = {};
+    const observedOpts: EngineRunOptions = attempt.apiKey
+      ? {
+          ...opts,
+          modelRunObserver: {
+            childStarted: () => {
+              childStarted = true;
+            },
+            childReported: (fields) => {
+              if (typeof fields.costUsd === "number") reported.costUsd = fields.costUsd;
+              if (typeof fields.sessionId === "string" && fields.sessionId) reported.sessionId = fields.sessionId;
+            },
+          },
+        }
+      : opts;
+    let result: EngineResult;
+    try {
+      result = await engine(observedOpts);
+    } catch (err) {
+      if (childStarted) await attempt.finish(reported);
+      else await attempt.release();
+      throw err;
+    }
+    await attempt.finish({
+      ...reported,
+      ...(typeof result.costUsd === "number" ? { costUsd: result.costUsd } : {}),
+      ...(typeof result.sessionId === "string" && result.sessionId ? { sessionId: result.sessionId } : {}),
+    });
     return result;
   };
 }

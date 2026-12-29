@@ -49,6 +49,17 @@ export interface EngineRunOptions {
   forgeUrl?: string;
   abortSignal?: AbortSignal;
   onPid?: (pid: number) => void | Promise<void>;
+  /**
+   * Internal model-run accounting observer set by `withModelRunAdmission`:
+   * runners call `childStarted` once their child process exists and
+   * `childReported` once it ends with whatever cost/session its output
+   * carried, before returning or throwing, so a run that throws after its
+   * child ended still settles its ledger row. Callers never set this.
+   */
+  modelRunObserver?: {
+    childStarted(): void;
+    childReported(reported: Pick<EngineResult, "costUsd" | "sessionId">): void;
+  };
   logger?: (message: string) => void;
   trace?: TraceContext;
   prompt?: string;

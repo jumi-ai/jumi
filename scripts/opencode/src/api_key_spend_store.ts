@@ -15,6 +15,7 @@ import {
   type ModelRunAdmissionResult,
   type ModelRunCostInput,
   type ModelRunCostResult,
+  type ModelRunReleaseInput,
   type ModelRunRow,
 } from "./model_run_types.ts";
 import { type SqlClient, wrapSqlError } from "./sql_client.ts";
@@ -200,6 +201,16 @@ export function memoryRecordModelRunCost(
   row.reportedTotalUsd = Math.max(baseline, total);
   if (sessionId) row.sessionId = sessionId;
   return Promise.resolve(memorySpendResult(host, nowMs, { chargedUsd: increase }));
+}
+
+export function memoryReleaseModelRun(
+  host: MemoryModelRunHost,
+  input: ModelRunReleaseInput
+): Promise<ModelRunCostResult> {
+  const nowMs = input.now?.getTime() ?? Date.now();
+  const row = host.modelRuns.find((candidate) => candidate.id === input.runId);
+  if (row && row.apiKey === true && row.costReported !== true) row.costUsd = 0;
+  return Promise.resolve(memorySpendResult(host, nowMs));
 }
 
 export function memoryGetApiKeyMonthlySpend(host: MemoryModelRunHost, now = new Date()): Promise<ApiKeyMonthSpend> {
@@ -413,6 +424,28 @@ export async function pgRecordModelRunCost(sql: SqlClient, input: ModelRunCostIn
         [rowId, increase, Math.max(baseline, total), sessionId]
       );
       return spend({ chargedUsd: increase });
+    });
+  } catch (err) {
+    wrapSqlError(err);
+  }
+}
+
+export async function pgReleaseModelRun(sql: SqlClient, input: ModelRunReleaseInput): Promise<ModelRunCostResult> {
+  const now = input.now ?? new Date();
+  try {
+    return await sql.begin(async (tx) => {
+      await tx.unsafe(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, ["jumi_model_run_limit"]);
+      await tx.unsafe(
+        `UPDATE jumi_model_runs SET cost_usd = 0
+         WHERE id = $1 AND api_key = TRUE AND cost_reported = FALSE`,
+        [input.runId]
+      );
+      const month = await pgMonthSpendUsd(tx, now.getTime());
+      return {
+        monthStartMs: month.monthStartMs,
+        nextMonthStartMs: month.nextMonthStartMs,
+        monthSpendUsd: month.spentUsd,
+      };
     });
   } catch (err) {
     wrapSqlError(err);
