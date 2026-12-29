@@ -394,7 +394,8 @@ describe("subscription quota readings and rest", () => {
     expect(quotaAccountStatus(quotaStore, "claude", { weekly: 80 }, T0 + 5_000).resting).toBe(true);
     await ingestQuotaReadings(runtime, [reading({ percent: 70, observedAtMs: T0 + 5_000 })]);
     expect(quotaAccountStatus(quotaStore, "claude", { weekly: 80 }, T0 + 5_000).resting).toBe(false);
-    expect(row.leasedUntil).toBeNull();
+    // Stamped with the release time, not cleared, so due age counts from the wake (#1543).
+    expect(row.leasedUntil).toBe(T0 + 5_000);
     expect(parseLimitWaitMarker(row.error)?.limitName).toBe(MAX_QUOTA_PERCENT_WEEKLY_ENV);
   });
 
@@ -899,7 +900,7 @@ describe("engine chain rest enforcement", () => {
     const latest = reading({ percent: 70, observedAtMs: T0 + 5_000 });
     await ingestQuotaReadings(runtime, [latest]);
     expect(quotaAccountStatus(runtime.store, "claude", { weekly: 80 }, T0 + 5_000).resting).toBe(false);
-    expect(row.leasedUntil).toBeNull();
+    expect(row.leasedUntil).toBe(T0 + 5_000);
     expect(await ledger.listRunnerQuotaReadings?.()).toEqual([latest]);
   });
 

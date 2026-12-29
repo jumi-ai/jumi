@@ -100,8 +100,12 @@ export async function pgWakeQuotaRestWaiters(
     const patterns = limitNames.map((name) => `limit-wait:${escapeLike(encodeURIComponent(name))}:%`);
     const clauses = patterns.map((_, index) => `error LIKE $${index + 2} ESCAPE '!'`).join(" OR ");
     const result = await sql.unsafe(
+      // Stamp the release time instead of clearing leased_until: the worker
+      // priority order counts an implement's due age from leased_until, so a
+      // cleared value would fall back to created_at and count the whole
+      // rest as due time (#1543). A past leased_until stays runnable.
       `UPDATE review_jobs
-       SET leased_until = NULL, updated_at = NOW()
+       SET leased_until = $1::timestamptz, updated_at = NOW()
        WHERE state = 'queued' AND leased_until IS NOT NULL AND leased_until > $1::timestamptz
          AND (${clauses})
        RETURNING id`,
@@ -125,7 +129,9 @@ export function memoryWakeQuotaRestWaiters(
     if (!isLimitWaitMarker(row.error)) continue;
     const parsed = parseLimitWaitMarker(row.error);
     if (!parsed || !names.has(parsed.limitName)) continue;
-    row.leasedUntil = null;
+    // Stamp the release time (see pgWakeQuotaRestWaiters): not null, or the
+    // worker priority order falls back to created_at (#1543).
+    row.leasedUntil = nowMs;
     row.updatedAt = nowMs;
     woken++;
   }

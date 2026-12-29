@@ -2087,6 +2087,39 @@ describePg("PgReviewJobStore against real postgres", () => {
     expect((await store.lease("w2", 60_000, new Date(nowMs), WORKER_JOB_KINDS))?.kind).toBe("follow-up");
   });
 
+  test("worker priority: an early quota-rest release counts as due from the release, not creation, on postgres", async () => {
+    const nowMs = Date.now();
+    const ids = await workerPriorityRowsPg();
+    const parkedAtMs = nowMs - 3 * 24 * 3_600_000;
+    await stampRow(ids.implementId, parkedAtMs, parkedAtMs, nowMs + 24 * 3_600_000);
+    await stampRow(ids.followUpId, nowMs - 3_600_000, nowMs - 3_600_000);
+    await stampRow(ids.conflictId, nowMs - 1_800_000, nowMs - 1_800_000);
+    const marker = encodeLimitWaitMarker({
+      limitName: "MAX_QUOTA_PERCENT_WEEKLY",
+      dueAtMs: nowMs + 24 * 3_600_000,
+      parkedAtMs,
+    });
+    await sql.unsafe(`UPDATE review_jobs SET error = $2 WHERE id = $1`, [ids.implementId, marker]);
+    // Resting until tomorrow: only the follow-up and conflict are runnable.
+    expect((await store.peekRunnable(WORKER_JOB_KINDS, 10, new Date(nowMs))).map((row) => row.kind)).toEqual([
+      "follow-up",
+      "conflict",
+    ]);
+    // A newer quota reading lifts the rest early; due age counts from now.
+    expect(await store.wakeQuotaRestWaiters(["MAX_QUOTA_PERCENT_WEEKLY"], new Date(nowMs))).toBe(1);
+    expect((await store.get(ids.implementId))?.leasedUntil).toBe(nowMs);
+    expect((await store.peekRunnable(WORKER_JOB_KINDS, 10, new Date(nowMs))).map((row) => row.kind)).toEqual([
+      "follow-up",
+      "conflict",
+      "implement",
+    ]);
+    // 24 hours after the release it competes oldest-first instead of deferring.
+    expect(
+      (await store.peekRunnable(WORKER_JOB_KINDS, 10, new Date(nowMs + 25 * 3_600_000))).map((row) => row.kind)
+    ).toEqual(["implement", "follow-up", "conflict"]);
+    expect((await store.lease("w1", 60_000, new Date(nowMs), WORKER_JOB_KINDS))?.kind).toBe("follow-up");
+  });
+
   test("worker priority: a follow-up whose wait has not passed does not block a due implement on postgres", async () => {
     const nowMs = Date.now();
     const ids = await workerPriorityRowsPg();
