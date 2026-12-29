@@ -1,5 +1,6 @@
 import { lastCheckTrailer, parseReviewedCommitSha } from "./followup.ts";
 import type { Comment, InlineComment, PullReview } from "./ports.ts";
+import { parseExactNameStatusList, parseExactPathList, usablePullFilenames } from "./review_carry_paths.ts";
 import { type ResolvedReviewFacts, type ReviewTrustCtx, resolveReviewFacts } from "./review_facts.ts";
 import { buildCheckTrailer, describeSuggestionsReason, isSuggestionFindingFirstLine } from "./verdict.ts";
 import type { GitRunner } from "./workspace.ts";
@@ -197,8 +198,6 @@ export interface CleanMergeOptions {
   pullRenamed?: boolean;
   /** When true, a rename score in the merge diff declines as ambiguous. */
   strictRenames?: boolean;
-  /** When true, an empty PR file list declines as incomplete proof. */
-  requirePullFiles?: boolean;
   /** When true, the merge diff passes `--no-renames` (Pi path). */
   useNoRenames?: boolean;
   /** Log prefix for the git half of the gate (`carry`, `pi carry`). */
@@ -211,11 +210,14 @@ export interface CleanMergeOptions {
  * the two parents, and the merge brings in no file the pull itself changes.
  * With `targetTipSha` set, the second parent must also equal or be an
  * ancestor of the recorded target tip. With `strictRenames`, ambiguous
- * renames decline. Any uncertainty returns ineligible; never throws.
+ * renames decline. Both paths require a nonempty PR file list with usable
+ * names, and Git path lists come from NUL-delimited lossless output; any
+ * uncertainty returns ineligible and never throws.
  */
 export async function checkCleanMerge(opts: CleanMergeOptions): Promise<CarryEligibility> {
   const tag = opts.label ?? "carry";
-  const run = (args: string[]) => opts.git(args, { cwd: opts.cwd, env: opts.env });
+  const run = (args: string[], exactPaths = false) =>
+    opts.git(args, { cwd: opts.cwd, env: opts.env, ...(exactPaths ? { exactPaths: true } : {}) });
   let parentsLine: string;
   try {
     parentsLine = await run(["rev-list", "--parents", "-n", "1", "HEAD"]);
@@ -268,40 +270,40 @@ export async function checkCleanMerge(opts: CleanMergeOptions): Promise<CarryEli
   }
   const nameOnlyArgs =
     opts.useNoRenames === true
-      ? ["diff", "--name-only", "--no-renames", p1, "HEAD"]
-      : ["diff", "--name-only", p1, "HEAD"];
+      ? ["diff", "--name-only", "-z", "--no-renames", p1, "HEAD"]
+      : ["diff", "--name-only", "-z", p1, "HEAD"];
   let mergeNames = "";
   let mergeStatus = "";
   try {
-    mergeNames = await run(nameOnlyArgs);
+    mergeNames = await run(nameOnlyArgs, true);
     if (opts.strictRenames === true) {
-      mergeStatus = await run(["diff", "--name-status", p1, "HEAD"]);
+      mergeStatus = await run(["diff", "--name-status", "-z", p1, "HEAD"], true);
     }
   } catch (err) {
     opts.log?.(`${tag} diff unavailable: ${String(err)}`);
     return { eligible: false, reason: "diff unavailable", parent1: p1, parent2: p2 };
   }
+  const mergePaths = parseExactPathList(mergeNames);
+  if (!mergePaths) {
+    opts.log?.(`${tag} merge diff unusable`);
+    return { eligible: false, reason: "diff unavailable", parent1: p1, parent2: p2 };
+  }
   if (opts.strictRenames === true) {
-    for (const line of mergeStatus.split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      // `git diff --name-status` rename scores look like `R100\told\tnew`.
-      if (/^R\d*\s/i.test(trimmed)) {
-        return { eligible: false, reason: "ambiguous rename", parent1: p1, parent2: p2 };
-      }
+    const statuses = parseExactNameStatusList(mergeStatus);
+    if (!statuses) {
+      opts.log?.(`${tag} merge status unusable`);
+      return { eligible: false, reason: "diff unavailable", parent1: p1, parent2: p2 };
+    }
+    if (statuses.some((record) => record.status.startsWith("R"))) {
+      return { eligible: false, reason: "ambiguous rename", parent1: p1, parent2: p2 };
     }
   }
-  const mergeSet = new Set(
-    mergeNames
-      .split("\n")
-      .map((line) => line.trim())
-      .filter(Boolean)
-  );
-  const pullNames = opts.pullFilenames.map((name) => name.trim()).filter(Boolean);
-  // An empty PR file list is incomplete proof: decline instead of carrying.
-  if (opts.requirePullFiles === true && pullNames.length === 0) {
+  const pullNames = usablePullFilenames(opts.pullFilenames);
+  // A missing, empty or malformed PR file list is incomplete proof: decline.
+  if (!pullNames) {
     return { eligible: false, reason: "pr files unavailable", parent1: p1, parent2: p2 };
   }
+  const mergeSet = new Set(mergePaths);
   const overlap = pullNames.filter((name) => mergeSet.has(name));
   if (overlap.length > 0) {
     return { eligible: false, reason: "overlap with PR files", parent1: p1, parent2: p2 };

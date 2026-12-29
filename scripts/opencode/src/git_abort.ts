@@ -1,5 +1,6 @@
 import { accessSync, constants as fsConstants } from "node:fs";
 import { join } from "node:path";
+import { decodeGitExactPaths, decodeGitText, readReaderBytes } from "./git_output.ts";
 
 /**
  * Abortable `git` spawn: process-group cancellation for `runGit`.
@@ -59,28 +60,6 @@ function isGroupAlive(pgid: number): boolean {
   }
 }
 
-async function readReader(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<string> {
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      chunks.push(value);
-      totalBytes += value.byteLength;
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const output = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    output.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder().decode(output).trim();
-}
-
 export interface OwnedGroupGitResult {
   stdout: string;
   stderr: string;
@@ -98,7 +77,12 @@ export interface OwnedGroupGitResult {
  */
 export async function runGitInOwnedGroup(
   args: string[],
-  opts: { cwd: string; env: Record<string, string | undefined>; signal: AbortSignal }
+  opts: {
+    cwd: string;
+    env: Record<string, string | undefined>;
+    signal: AbortSignal;
+    exactPaths?: boolean;
+  }
 ): Promise<OwnedGroupGitResult> {
   const signal = opts.signal;
   if (signal.aborted) throw gitAbortError();
@@ -114,8 +98,8 @@ export async function runGitInOwnedGroup(
   const pgid = proc.pid;
   const outReader = (proc.stdout as unknown as ReadableStream<Uint8Array>).getReader();
   const errReader = (proc.stderr as unknown as ReadableStream<Uint8Array>).getReader();
-  const outPromise = readReader(outReader);
-  const errPromise = readReader(errReader);
+  const outPromise = readReaderBytes(outReader);
+  const errPromise = readReaderBytes(errReader);
   const exitPromise = proc.exited;
   // Suppress unhandled rejections: the abort path cancels these readers and
   // settles them via allSettled below instead of awaiting their EOF.
@@ -127,8 +111,13 @@ export async function runGitInOwnedGroup(
     signal.addEventListener("abort", onAbort, { once: true });
   });
   const completed = (async () => {
-    const [stdout, stderr, exitCode] = await Promise.all([outPromise, errPromise, exitPromise]);
-    return { stdout, stderr, exitCode };
+    const [stdoutBytes, stderrBytes, exitCode] = await Promise.all([outPromise, errPromise, exitPromise]);
+    const exact = opts.exactPaths === true && exitCode === 0;
+    return {
+      stdout: exact ? decodeGitExactPaths(stdoutBytes) : decodeGitText(stdoutBytes),
+      stderr: decodeGitText(stderrBytes),
+      exitCode,
+    };
   })();
   // Avoid an unhandled rejection when the abort wins the race below.
   completed.catch(() => undefined);
