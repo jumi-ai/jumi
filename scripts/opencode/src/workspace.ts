@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { childScratchDir, ensureEngineScratchIgnored } from "./engine_scratch.ts";
 import { forgeCommitterEmail, forgeCommitterName } from "./forge.ts";
 import { runGitInOwnedGroup } from "./git_abort.ts";
-import { decodeGitExactPaths, decodeGitText, readStreamBytes, wantsExactPathOutput } from "./git_output.ts";
+import { decodeGitExactPaths, decodeGitText, readStreamBytes } from "./git_output.ts";
 import type { Pull, Repo } from "./ports.ts";
 import type { ReviewJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
@@ -592,7 +592,7 @@ export async function runGit(
   }
 ): Promise<string> {
   const signal = opts.signal;
-  const exactPaths = opts.exactPaths === true || wantsExactPathOutput(args);
+  const exactPaths = opts.exactPaths === true;
   const throwFailure = (stdout: string, stderr: string, exitCode: number): never => {
     const secrets = [opts.env.GIT_AUTH_TOKEN];
     const details = redactGitSecrets([stdout, stderr].filter(Boolean).join("\n"), secrets);

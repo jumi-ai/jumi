@@ -218,7 +218,8 @@ export interface CleanMergeOptions {
  */
 export async function checkCleanMerge(opts: CleanMergeOptions): Promise<CarryEligibility> {
   const tag = opts.label ?? "carry";
-  const run = (args: string[]) => opts.git(args, { cwd: opts.cwd, env: opts.env });
+  const run = (args: string[], exactPaths = false) =>
+    opts.git(args, { cwd: opts.cwd, env: opts.env, ...(exactPaths ? { exactPaths: true } : {}) });
   let parentsLine: string;
   try {
     parentsLine = await run(["rev-list", "--parents", "-n", "1", "HEAD"]);
@@ -276,9 +277,9 @@ export async function checkCleanMerge(opts: CleanMergeOptions): Promise<CarryEli
   let mergeNames = "";
   let mergeStatus = "";
   try {
-    mergeNames = await run(nameOnlyArgs);
+    mergeNames = await run(nameOnlyArgs, true);
     if (opts.strictRenames === true) {
-      mergeStatus = await run(["diff", "--name-status", "-z", p1, "HEAD"]);
+      mergeStatus = await run(["diff", "--name-status", "-z", p1, "HEAD"], true);
     }
   } catch (err) {
     opts.log?.(`${tag} diff unavailable: ${String(err)}`);

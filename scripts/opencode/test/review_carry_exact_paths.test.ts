@@ -240,10 +240,17 @@ describe("exact path records through the production Git runner", () => {
       const args = ["diff", "--name-only", "-z", base, head];
 
       for (const run of [
-        (argsToRun: string[]) => runGit(argsToRun, { cwd: dir, env }),
-        (argsToRun: string[]) => runGit(argsToRun, { cwd: dir, env, signal: new AbortController().signal }),
+        (argsToRun: string[], exactPaths = false) =>
+          runGit(argsToRun, { cwd: dir, env, ...(exactPaths ? { exactPaths: true } : {}) }),
+        (argsToRun: string[], exactPaths = false) =>
+          runGit(argsToRun, {
+            cwd: dir,
+            env,
+            signal: new AbortController().signal,
+            ...(exactPaths ? { exactPaths: true } : {}),
+          }),
       ]) {
-        const raw = await run(args);
+        const raw = await run(args, true);
         expect(raw.endsWith("\0")).toBe(true);
         const records = raw.slice(0, -1).split("\0");
         expect(new Set(records)).toEqual(new Set(names));
@@ -251,7 +258,7 @@ describe("exact path records through the production Git runner", () => {
         expect(records).toContain(" leading.ts");
         expect(records).toContain("trailing.ts ");
 
-        expect(await run(["diff", "--name-only", "-z", head, head])).toBe("");
+        expect(await run(["diff", "--name-only", "-z", head, head], true)).toBe("");
       }
 
       // Ordinary text commands keep the trimmed stdout contract.
@@ -277,11 +284,15 @@ describe("exact path records through the production Git runner", () => {
       const head = commitAll(dir, "invalid name");
       const env = gitTestEnv();
       for (const signal of [undefined, new AbortController().signal]) {
-        const opts = signal ? { cwd: dir, env, signal } : { cwd: dir, env };
-        await expect(runGit(["diff", "--name-only", "-z", base, head], opts)).rejects.toThrow(/losslessly/);
-        await expect(runGit(["diff", "--name-only", "-z", "no-such-ref", "HEAD"], opts)).rejects.toThrow(
+        const exactOpts = signal ? { cwd: dir, env, signal, exactPaths: true } : { cwd: dir, env, exactPaths: true };
+        await expect(runGit(["diff", "--name-only", "-z", base, head], exactOpts)).rejects.toThrow(/losslessly/);
+        await expect(runGit(["diff", "--name-only", "-z", "no-such-ref", "HEAD"], exactOpts)).rejects.toThrow(
           /failed with exit code/
         );
+        // Without the explicit option, ordinary `-z` text callers keep the trimmed, lossy contract.
+        const textOpts = signal ? { cwd: dir, env, signal } : { cwd: dir, env };
+        const lossy = await runGit(["diff", "--name-only", "-z", base, head], textOpts);
+        expect(lossy).toContain("\uFFFD");
       }
     });
   });

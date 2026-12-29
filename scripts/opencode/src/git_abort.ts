@@ -1,6 +1,6 @@
 import { accessSync, constants as fsConstants } from "node:fs";
 import { join } from "node:path";
-import { decodeGitExactPaths, decodeGitText, readReaderBytes, wantsExactPathOutput } from "./git_output.ts";
+import { decodeGitExactPaths, decodeGitText, readReaderBytes } from "./git_output.ts";
 
 /**
  * Abortable `git` spawn: process-group cancellation for `runGit`.
@@ -112,7 +112,7 @@ export async function runGitInOwnedGroup(
   });
   const completed = (async () => {
     const [stdoutBytes, stderrBytes, exitCode] = await Promise.all([outPromise, errPromise, exitPromise]);
-    const exact = (opts.exactPaths === true || wantsExactPathOutput(args)) && exitCode === 0;
+    const exact = opts.exactPaths === true && exitCode === 0;
     return {
       stdout: exact ? decodeGitExactPaths(stdoutBytes) : decodeGitText(stdoutBytes),
       stderr: decodeGitText(stderrBytes),
