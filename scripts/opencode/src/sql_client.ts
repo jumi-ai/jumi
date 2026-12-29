@@ -20,7 +20,9 @@ export type SqlClient = {
   close?: () => Promise<void>;
 };
 
-const PG_TEXT_ARRAY_ELEMENT = /^[A-Za-z0-9_-]+$/;
+// Safe unquoted element characters, including LIKE-pattern `:` and `%` used by
+// prefix arrays; comma, quotes, braces, whitespace and backslash still reject.
+const PG_TEXT_ARRAY_ELEMENT = /^[A-Za-z0-9_:%.-]+$/;
 
 /**
  * Bun `SQL.unsafe` stringifies JS arrays as `"a,b"`. Postgres then rejects

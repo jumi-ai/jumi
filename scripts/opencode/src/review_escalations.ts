@@ -155,6 +155,8 @@ const PROMOTE_CLEAR_ERROR_PREFIXES = [
   "conflict-lookup-retry:",
 ] as const;
 const PROMOTE_CLEAR_WAIT_PREFIXES = [...PROMOTE_CLEAR_ERROR_PREFIXES, "ci-lookup-retry:"] as const;
+const PROMOTE_CLEAR_WAIT_PATTERNS = PROMOTE_CLEAR_WAIT_PREFIXES.map((prefix) => `${prefix}%`);
+const PROMOTE_CLEAR_ERROR_PATTERNS = PROMOTE_CLEAR_ERROR_PREFIXES.map((prefix) => `${prefix}%`);
 
 function isPromotedWaitError(error: string | null | undefined): boolean {
   return Boolean(error && PROMOTE_CLEAR_ERROR_PREFIXES.some((prefix) => error.startsWith(prefix)));
@@ -523,6 +525,35 @@ function pgRows<T = Record<string, unknown>>(result: unknown): T[] {
   return [];
 }
 
+/**
+ * Read the issue latch generation under a share lock, creating the absent row
+ * first so the lock decides ordering with `clearIssueSkipLatch`'s generation
+ * bump within this transaction. Mirrors the fenced latch write in
+ * `PgSkipLatchStore.put`.
+ */
+async function lockSkipLatchGeneration(
+  tx: SqlClient,
+  owner: string,
+  repo: string,
+  issueNumber: number
+): Promise<number> {
+  await tx.unsafe(
+    `INSERT INTO issue_skip_latches (owner, repo, issue_number)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (owner, repo, issue_number) DO NOTHING`,
+    [owner, repo, issueNumber]
+  );
+  const rows = pgRows<{ generation: unknown }>(
+    await tx.unsafe(
+      `SELECT generation FROM issue_skip_latches
+       WHERE owner = $1 AND repo = $2 AND issue_number = $3
+       FOR SHARE`,
+      [owner, repo, issueNumber]
+    )
+  );
+  return rows[0] ? rowNumber(rows[0].generation) : 0;
+}
+
 export async function releaseActiveEscalationClaimsTx(tx: SqlClient, reviewJobIds: readonly number[]): Promise<void> {
   for (const id of reviewJobIds) {
     await tx.unsafe(
@@ -586,13 +617,7 @@ export class PgEscalationClaimStore implements EscalationClaimStore {
       ) {
         return { kind: "fence" as const };
       }
-      const latchRows = pgRows<{ generation: unknown }>(
-        await tx.unsafe(
-          `SELECT generation FROM issue_skip_latches WHERE owner = $1 AND repo = $2 AND issue_number = $3`,
-          [input.owner, input.repo, input.issueNumber]
-        )
-      );
-      const generation = latchRows[0] ? rowNumber(latchRows[0].generation) : 0;
+      const generation = await lockSkipLatchGeneration(tx, input.owner, input.repo, input.issueNumber);
       if (generation !== input.fence.generation) return { kind: "fence" as const };
       const active = pgRows<{
         id: unknown;
@@ -654,13 +679,12 @@ export class PgEscalationClaimStore implements EscalationClaimStore {
         const claimRows = pgRows(await tx.unsafe(`SELECT * FROM review_escalations WHERE review_job_id = $1`, [rowId]));
         const existing = claimRows[0] ? pgClaim(claimRows[0]) : undefined;
         if (existing?.state === "active") {
-          const existingLatch = pgRows<{ generation: unknown }>(
-            await tx.unsafe(
-              `SELECT generation FROM issue_skip_latches WHERE owner = $1 AND repo = $2 AND issue_number = $3`,
-              [existing.owner, existing.repo, existing.issueNumber]
-            )
+          const existingGeneration = await lockSkipLatchGeneration(
+            tx,
+            existing.owner,
+            existing.repo,
+            existing.issueNumber
           );
-          const existingGeneration = existingLatch[0] ? rowNumber(existingLatch[0].generation) : 0;
           if (existing.generation === existingGeneration) {
             if (
               existing.owner === input.owner &&
@@ -745,11 +769,11 @@ export class PgEscalationClaimStore implements EscalationClaimStore {
         if (promote) {
           await tx.unsafe(
             `UPDATE review_jobs
-             SET leased_until = CASE WHEN leased_until > NOW() AND (error LIKE 'ci-lookup-retry:%' OR error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'strict-refresh-wait:%' OR error LIKE 'conflict-wait:%' OR error LIKE 'conflict-lookup-retry:%') THEN NULL ELSE leased_until END,
-                 error = CASE WHEN leased_until > NOW() AND (error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'strict-refresh-wait:%' OR error LIKE 'conflict-wait:%' OR error LIKE 'conflict-lookup-retry:%') THEN NULL ELSE error END,
+             SET leased_until = CASE WHEN leased_until > NOW() AND error LIKE ANY($2::text[]) THEN NULL ELSE leased_until END,
+                 error = CASE WHEN leased_until > NOW() AND error LIKE ANY($3::text[]) THEN NULL ELSE error END,
                  updated_at = NOW()
              WHERE id = $1`,
-            [rowId]
+            [rowId, PROMOTE_CLEAR_WAIT_PATTERNS, PROMOTE_CLEAR_ERROR_PATTERNS]
           );
         }
         return { kind: "admitted" as const, result: admittedClaim(claim, false, false) };

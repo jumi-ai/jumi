@@ -5,6 +5,9 @@ describe("pgTextArrayLiteral", () => {
   test("formats closed job kinds as a postgres array literal, not a comma-string", () => {
     expect(pgTextArrayLiteral(["review"])).toBe("{review}");
     expect(pgTextArrayLiteral(["implement", "follow-up", "conflict"])).toBe("{implement,follow-up,conflict}");
+    expect(pgTextArrayLiteral(["ci-wait-pending:%", "ci-lookup-retry:%"])).toBe(
+      "{ci-wait-pending:%,ci-lookup-retry:%}"
+    );
     expect(pgTextArrayLiteral([])).toBe("{}");
   });
 
