@@ -22,7 +22,8 @@ import {
   splitRerunBudget,
 } from "./ci.ts";
 import { attributableToPr, baseForMarkdown } from "./ci_base.ts";
-import { buildEscalationSticky, normalizeEscalationCheckName } from "./ci_escalation.ts";
+import { buildEscalationSticky } from "./ci_escalation.ts";
+import { matchingEscalationChecks } from "./escalation_checks.ts";
 import type { FollowUpResult } from "./followup.ts";
 import { upsertWorkerComment } from "./gitea_issues.ts";
 import type { IssueApi } from "./ports.ts";
@@ -95,13 +96,7 @@ export async function handlePiRedCiNoChanges(opts: {
   const redChecks = opts.ci.unhandled;
   const latchKey = { owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber };
   const latches = skipLatchesFor({ home: opts.home });
-  const escalatedRedChecks =
-    opts.escalation && redChecks.length > 0
-      ? redChecks.filter(
-          (check) =>
-            normalizeEscalationCheckName(check.name) === normalizeEscalationCheckName(opts.escalation?.check ?? "")
-        )
-      : [];
+  const escalatedRedChecks = opts.escalation ? matchingEscalationChecks(redChecks, opts.escalation.check) : [];
   // An escalation covers only its named check; any other unhandled red check
   // still goes through today's rerun/stuck handling in the same round.
   let escalationStickyPart: string | undefined;

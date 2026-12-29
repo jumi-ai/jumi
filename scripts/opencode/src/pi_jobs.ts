@@ -143,6 +143,7 @@ import { baseForMarkdown } from "./ci_base.ts";
 import { bypassCiFailedForReviewIfEscalated } from "./ci_escalation.ts";
 import { stripSentinels } from "./claimed_worktree.ts";
 import type { ConflictResult } from "./conflict.ts";
+import { escalationCheckGuardFromCi } from "./escalation_checks.ts";
 import type { FollowUpResult } from "./followup.ts";
 import type { ForgeKind } from "./forge.ts";
 import { upsertWorkerComment } from "./gitea_issues.ts";
@@ -1741,7 +1742,6 @@ export async function runPiWorkerJob(
   const { scope } = visibilityGate;
 
   const piCredit = piCreditRuntimeForJob(opts.credit, role, log, () => nowMsOf(opts.seams), opts.prevError);
-  let store = new WorkerResultStore();
   // biome-ignore format: compact admission for the file-size ratchet.
   if (opts.kind === "conflict" && opts.prNumber !== undefined) { const { admitPiConflictOrSkip } = await import("./pi_conflict_cap.ts"); const early = await admitPiConflictOrSkip(opts, { api: opts.api, log, firstRoute, role, savePi }); if (early) return early; }
   // Scoped clean-hop worker store: only after the 2xx stream stop does the
@@ -1997,6 +1997,10 @@ export async function runPiWorkerJob(
       }
     }
   }
+  const escalationGuard = escalationCheckGuardFromCi(opts.kind === "follow-up" ? followUpCi : undefined, {
+    pendingBlocks: true,
+  });
+  let store = new WorkerResultStore(escalationGuard);
   if (opts.kind === "conflict" && opts.prNumber !== undefined && seamWorkdir === undefined) {
     const prepared = await preparePiWorkerPrSeed({
       api: opts.api,
@@ -2194,7 +2198,7 @@ export async function runPiWorkerJob(
         const needsCleanHop = cleanAttemptPending && ctx.attemptIndex > 0;
         cleanAttemptPending = false;
         // Fresh store only after the clean handoff; other hops share the parent store.
-        const routeStore = needsCleanHop ? new WorkerResultStore() : store;
+        const routeStore = needsCleanHop ? new WorkerResultStore(escalationGuard) : store;
         if (needsCleanHop) workerRouteStores.set(ctx.sessionId, routeStore);
         const piBefore = await snapshotPiHopWorktree(workdir, seamWorkdir);
         let piResult: PiAdapterResult;
