@@ -59,7 +59,12 @@ import {
   PI_CODEMODE_TOOL_NAME,
   withPiCodemodeScratch,
 } from "./pi_codemode.ts";
-import { piParentGitConfigArgs, piParentGitReadOnlyEnv, piParentGitRepoArgs } from "./pi_parent_git.ts";
+import {
+  piParentGitConfigArgs,
+  piParentGitPlanEnv,
+  piParentGitReadOnlyEnv,
+  piParentGitRepoPlan,
+} from "./pi_parent_git.ts";
 import {
   buildPiProviderOutcome,
   formatPiAttemptDiag,
@@ -1123,12 +1128,12 @@ export async function parentGitDiff(workdir: string): Promise<{ diff: string; di
     // Parent-observed reads over an agent-writable checkout: no inherited
     // parent env (provider/forge credentials never reach the child), no
     // pager, no repository-configured drivers or filters (jumi#1143).
-    const env = piParentGitReadOnlyEnv();
-    const repoArgs = await piParentGitRepoArgs(workdir);
+    const plan = await piParentGitRepoPlan(workdir);
+    const env = piParentGitPlanEnv(piParentGitReadOnlyEnv(), plan);
     const base = (subcommand: string[]): string[] => [
       "git",
       "--no-pager",
-      ...repoArgs,
+      ...plan.args,
       ...piParentGitConfigArgs(),
       ...subcommand,
     ];

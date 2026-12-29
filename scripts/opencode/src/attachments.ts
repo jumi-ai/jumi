@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { type AttachmentDownloadOptions, usableListedFetchUrl } from "./attachment_download.ts";
 import { isAttachmentByteBudgetError } from "./attachment_transfer.ts";
 import { ATTACHMENTS_DIR } from "./engine_scratch.ts";
 import { errorMessage, isEnoent } from "./util/error.ts";
@@ -33,9 +34,12 @@ export interface AttachmentRecord {
 }
 
 export interface AttachmentApi {
+  /** Successful listing is evidence only for the exact `browser_download_url` values returned; missing, empty or failed lists grant no authority. GitHub returns `[]`. */
   listIssueAttachments?(owner: string, repo: string, index: number): Promise<ForgeAttachment[]>;
+  /** Comment attachment listing; same listed-asset evidence rules as issue assets. */
   listIssueCommentAttachments?(owner: string, repo: string, commentId: number): Promise<ForgeAttachment[]>;
-  downloadAttachmentBytes?(url: string, maxBytes?: number): Promise<Uint8Array>;
+  /** Defaults to anonymous; pass `{ listed: true }` only for an exact fetch URL from a successful listing for this work. Gitea checks the configured origin; GitHub ignores it. */
+  downloadAttachmentBytes?(url: string, maxBytes?: number, options?: AttachmentDownloadOptions): Promise<Uint8Array>;
   listIssueComments?(owner: string, repo: string, index: number): Promise<Array<{ id: number; body: string }>>;
 }
 
@@ -80,13 +84,10 @@ function formatBytes(n: number): string {
 }
 
 /**
- * GitHub has no issue-asset list API: user-attachment links only appear as
- * markdown URLs in the issue/PR body. Extract them so the parent can attempt
- * a credentialed download, or record them as unsupported.
- *
- * Documented limitation: when the forge offers no list/download API for these
- * URLs, they are listed in the manifest as NOT STAGED with the reason
- * `github user-attachments not supported`.
+ * Extract body links (GitHub user-attachments and `/attachments/` URLs) for
+ * anonymous download. Limitation: body-only links are never listed-asset
+ * evidence, even on the forge origin, so a private one fails to stage; with
+ * no download API they stay NOT STAGED as `github user-attachments not supported`.
  */
 export function extractBodyAttachmentUrls(bodies: readonly (string | null | undefined)[]): string[] {
   const out: string[] = [];
@@ -114,8 +115,7 @@ export function extractBodyAttachmentUrls(bodies: readonly (string | null | unde
 function pickBodyUrl(bodies: readonly (string | null | undefined)[], fallback: string, keys: string[]): string {
   for (const body of bodies) {
     if (!body) continue;
-    const idx = body.indexOf(fallback);
-    if (idx >= 0) return fallback;
+    if (fallback && body.includes(fallback)) return fallback;
     for (const key of keys) {
       if (!key) continue;
       const at = body.indexOf(key);
@@ -233,18 +233,20 @@ async function listAllForgeAttachments(
   const out: ForgeAttachment[] = [];
   const seen = new Set<string>();
   const push = (attachment: ForgeAttachment) => {
+    if (!attachment || typeof attachment !== "object") return;
     const key = attachment.uuid || `${attachment.id ?? ""}:${attachment.browser_download_url}`;
     if (seen.has(key)) return;
     seen.add(key);
     out.push(attachment);
   };
   for (const index of indexes) {
-    if (typeof api.listIssueAttachments !== "function") break;
-    try {
-      const listed = await api.listIssueAttachments(owner, repo, index);
-      for (const attachment of listed ?? []) push(attachment);
-    } catch (err) {
-      log?.(`attachments: list ${owner}/${repo}#${index} failed: ${errorMessage(err)}`);
+    if (typeof api.listIssueAttachments === "function") {
+      try {
+        const listed = await api.listIssueAttachments(owner, repo, index);
+        for (const attachment of listed ?? []) push(attachment);
+      } catch (err) {
+        log?.(`attachments: list ${owner}/${repo}#${index} failed: ${errorMessage(err)}`);
+      }
     }
     if (typeof api.listIssueComments !== "function" || typeof api.listIssueCommentAttachments !== "function") {
       continue;
@@ -263,6 +265,15 @@ async function listAllForgeAttachments(
   return out;
 }
 
+/**
+ * Stage issue/PR attachments for the work being staged. Downloads default
+ * anonymous, so a body-only URL never gets authorization even on the forge
+ * origin; a private one stays `NOT STAGED: download failed`. On Gitea the
+ * listed-asset decision comes fresh from successful issue/comment listings
+ * for these indexes and applies only to that asset's exact usable
+ * `browser_download_url` on the configured origin (scheme, host, effective
+ * port); body display URLs stay separate. GitHub downloads anonymously.
+ */
 export async function stageIssueAttachments(opts: StageAttachmentsOptions): Promise<StageAttachmentsResult> {
   const log = opts.log ?? (() => undefined);
   const maxFiles = opts.maxFiles ?? MAX_ATTACHMENT_FILES;
@@ -277,8 +288,15 @@ export async function stageIssueAttachments(opts: StageAttachmentsOptions): Prom
 
   const forgeAttachments = await listAllForgeAttachments(opts.api, opts.owner, opts.repo, opts.indexes, log);
   const bodyUrls = extractBodyAttachmentUrls(bodies);
-  const knownUrls = new Set(forgeAttachments.map((attachment) => attachment.browser_download_url));
-  const githubOnlyUrls = bodyUrls.filter((url) => !knownUrls.has(url));
+  // Only a usable listed fetch URL can claim the body's exact URL, so a
+  // missing or unusable listing field leaves any body link body-only
+  // (anonymous) instead of inheriting listed authority.
+  const listedUrls = new Set<string>();
+  for (const attachment of forgeAttachments) {
+    const fetchUrl = usableListedFetchUrl(attachment.browser_download_url);
+    if (fetchUrl) listedUrls.add(fetchUrl);
+  }
+  const bodyOnlyUrls = bodyUrls.filter((url) => !listedUrls.has(url));
 
   const sources = opts.indexes.map((index) => `${opts.owner}/${opts.repo}#${index}`);
   const records: AttachmentRecord[] = [];
@@ -299,111 +317,133 @@ export async function stageIssueAttachments(opts: StageAttachmentsOptions): Prom
     }
     return { size: budget + 1, reason: `exceeds per-file cap (over ${maxPerFile} bytes)` };
   };
+
+  const stageBytes = async (params: {
+    fetchUrl: string;
+    displayUrl: string;
+    nameHint: string;
+    failureSize: number;
+    listed: boolean;
+    unsupportedReason: string;
+    source?: string;
+  }): Promise<void> => {
+    if (!canDownload) {
+      noteUnstaged(params.nameHint, params.failureSize, params.displayUrl, params.unsupportedReason, params.source);
+      return;
+    }
+    try {
+      const budget = remainingBudget();
+      const bytes = params.listed
+        ? await opts.api.downloadAttachmentBytes!(params.fetchUrl, budget, { listed: true })
+        : await opts.api.downloadAttachmentBytes!(params.fetchUrl, budget);
+      if (bytes.byteLength > maxPerFile) {
+        noteUnstaged(
+          params.nameHint,
+          bytes.byteLength,
+          params.displayUrl,
+          `exceeds per-file cap (${bytes.byteLength} > ${maxPerFile} bytes)`,
+          params.source
+        );
+        return;
+      }
+      if (totalBytes + bytes.byteLength > maxTotal) {
+        noteUnstaged(
+          params.nameHint,
+          bytes.byteLength,
+          params.displayUrl,
+          `exceeds total cap (max ${maxTotal} bytes)`,
+          params.source
+        );
+        return;
+      }
+      const name = sanitizeAttachmentName(params.nameHint, used);
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, name), bytes);
+      const sha256 = sha256Hex(bytes);
+      totalBytes += bytes.byteLength;
+      stagedFiles += 1;
+      records.push({
+        name,
+        size: bytes.byteLength,
+        sha256,
+        url: params.displayUrl,
+        staged: true,
+        source: params.source,
+      });
+    } catch (err) {
+      if (isAttachmentByteBudgetError(err)) {
+        const note = budgetExceededNote();
+        noteUnstaged(params.nameHint, note.size, params.displayUrl, note.reason, params.source);
+        return;
+      }
+      noteUnstaged(
+        params.nameHint,
+        params.failureSize,
+        params.displayUrl,
+        `download failed: ${errorMessage(err)}`,
+        params.source
+      );
+    }
+  };
+
   let counted = 0;
   for (const attachment of forgeAttachments) {
     counted += 1;
-    const url = pickBodyUrl(bodies, attachment.browser_download_url, [attachment.uuid ?? "", attachment.name]);
-    const nameHint = attachment.name || url.split(/[?#]/)[0]?.split("/").pop() || "attachment";
+    const assetName = typeof attachment.name === "string" ? attachment.name : "";
+    const fetchUrl = usableListedFetchUrl(attachment.browser_download_url);
+    const displayFallback =
+      fetchUrl ?? (typeof attachment.browser_download_url === "string" ? attachment.browser_download_url : "");
+    const displayUrl = pickBodyUrl(bodies, displayFallback, [attachment.uuid ?? "", assetName]);
+    const nameHint = assetName || displayUrl.split(/[?#]/)[0]?.split("/").pop() || "attachment";
     if (counted > maxFiles) {
-      noteUnstaged(nameHint, attachment.size, url, `exceeds count cap (max ${maxFiles} files)`, sources[0]);
+      noteUnstaged(nameHint, attachment.size, displayUrl, `exceeds count cap (max ${maxFiles} files)`, sources[0]);
       continue;
     }
     if (attachment.size > maxPerFile) {
       noteUnstaged(
         nameHint,
         attachment.size,
-        url,
+        displayUrl,
         `exceeds per-file cap (${attachment.size} > ${maxPerFile} bytes)`,
         sources[0]
       );
       continue;
     }
     if (totalBytes + attachment.size > maxTotal) {
-      noteUnstaged(nameHint, attachment.size, url, `exceeds total cap (max ${maxTotal} bytes)`, sources[0]);
+      noteUnstaged(nameHint, attachment.size, displayUrl, `exceeds total cap (max ${maxTotal} bytes)`, sources[0]);
       continue;
     }
-    if (!canDownload) {
-      noteUnstaged(nameHint, attachment.size, url, "forge download not supported", sources[0]);
+    if (!fetchUrl) {
+      noteUnstaged(nameHint, attachment.size, displayUrl, "download failed: missing browser_download_url", sources[0]);
       continue;
     }
-    try {
-      const budget = remainingBudget();
-      const bytes = await opts.api.downloadAttachmentBytes!(attachment.browser_download_url, budget);
-      if (bytes.byteLength > maxPerFile) {
-        noteUnstaged(
-          nameHint,
-          bytes.byteLength,
-          url,
-          `exceeds per-file cap (${bytes.byteLength} > ${maxPerFile} bytes)`,
-          sources[0]
-        );
-        continue;
-      }
-      if (totalBytes + bytes.byteLength > maxTotal) {
-        noteUnstaged(nameHint, bytes.byteLength, url, `exceeds total cap (max ${maxTotal} bytes)`, sources[0]);
-        continue;
-      }
-      const name = sanitizeAttachmentName(nameHint, used);
-      await mkdir(dir, { recursive: true });
-      await writeFile(join(dir, name), bytes);
-      const sha256 = sha256Hex(bytes);
-      totalBytes += bytes.byteLength;
-      stagedFiles += 1;
-      records.push({ name, size: bytes.byteLength, sha256, url, staged: true, source: sources[0] });
-    } catch (err) {
-      if (isAttachmentByteBudgetError(err)) {
-        const note = budgetExceededNote();
-        noteUnstaged(nameHint, note.size, url, note.reason, sources[0]);
-        continue;
-      }
-      noteUnstaged(nameHint, attachment.size, url, `download failed: ${errorMessage(err)}`, sources[0]);
-    }
+    await stageBytes({
+      fetchUrl,
+      displayUrl,
+      nameHint,
+      failureSize: attachment.size,
+      listed: true,
+      unsupportedReason: "forge download not supported",
+      source: sources[0],
+    });
   }
 
-  for (const url of githubOnlyUrls) {
+  for (const url of bodyOnlyUrls) {
+    const fallback = url.split(/[?#]/)[0]?.split("/").pop() || "attachment";
     if (counted >= maxFiles) {
-      const fallback = url.split(/[?#]/)[0]?.split("/").pop() || "attachment";
       noteUnstaged(fallback, 0, url, `exceeds count cap (max ${maxFiles} files)`, sources[0]);
       continue;
     }
     counted += 1;
-    const fallback = url.split(/[?#]/)[0]?.split("/").pop() || "attachment";
-    if (!canDownload) {
-      noteUnstaged(fallback, 0, url, "github user-attachments not supported", sources[0]);
-      continue;
-    }
-    try {
-      const budget = remainingBudget();
-      const bytes = await opts.api.downloadAttachmentBytes!(url, budget);
-      if (bytes.byteLength > maxPerFile) {
-        noteUnstaged(
-          fallback,
-          bytes.byteLength,
-          url,
-          `exceeds per-file cap (${bytes.byteLength} > ${maxPerFile} bytes)`,
-          sources[0]
-        );
-        continue;
-      }
-      if (totalBytes + bytes.byteLength > maxTotal) {
-        noteUnstaged(fallback, bytes.byteLength, url, `exceeds total cap (max ${maxTotal} bytes)`, sources[0]);
-        continue;
-      }
-      const name = sanitizeAttachmentName(fallback, used);
-      await mkdir(dir, { recursive: true });
-      await writeFile(join(dir, name), bytes);
-      const sha256 = sha256Hex(bytes);
-      totalBytes += bytes.byteLength;
-      stagedFiles += 1;
-      records.push({ name, size: bytes.byteLength, sha256, url, staged: true, source: sources[0] });
-    } catch (err) {
-      if (isAttachmentByteBudgetError(err)) {
-        const note = budgetExceededNote();
-        noteUnstaged(fallback, note.size, url, note.reason, sources[0]);
-        continue;
-      }
-      noteUnstaged(fallback, 0, url, `download failed: ${errorMessage(err)}`, sources[0]);
-    }
+    await stageBytes({
+      fetchUrl: url,
+      displayUrl: url,
+      nameHint: fallback,
+      failureSize: 0,
+      listed: false,
+      unsupportedReason: "github user-attachments not supported",
+      source: sources[0],
+    });
   }
 
   if (records.length === 0) {

@@ -880,8 +880,8 @@ describe("GiteaAPI", () => {
     expect(message).not.toContain(token);
   });
 
-  test("same-host attachment still sends the parent token", async () => {
-    let authorization: string | undefined;
+  test("same-host attachment is anonymous without a listed-asset decision", async () => {
+    let authorization: string | undefined = "unset";
     globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
       authorization = (init?.headers as Record<string, string> | undefined)?.Authorization;
       return new Response(new Uint8Array([1, 2, 3]));
@@ -889,6 +889,22 @@ describe("GiteaAPI", () => {
 
     const bytes = await new GiteaAPI("https://gitea.example.test", "token-1").downloadAttachmentBytes(
       "https://gitea.example.test/attachments/1"
+    );
+    expect(authorization).toBeUndefined();
+    expect(bytes).toEqual(new Uint8Array([1, 2, 3]));
+  });
+
+  test("listed Gitea attachment at the configured origin sends the parent token", async () => {
+    let authorization: string | undefined;
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      authorization = (init?.headers as Record<string, string> | undefined)?.Authorization;
+      return new Response(new Uint8Array([1, 2, 3]));
+    }) as unknown as typeof fetch;
+
+    const bytes = await new GiteaAPI("https://gitea.example.test:443", "token-1").downloadAttachmentBytes(
+      "https://gitea.example.test/attachments/1",
+      undefined,
+      { listed: true }
     );
     expect(authorization).toBe("token token-1");
     expect(bytes).toEqual(new Uint8Array([1, 2, 3]));

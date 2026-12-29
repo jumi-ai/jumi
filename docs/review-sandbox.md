@@ -200,8 +200,13 @@ parent-held credential, every push endpoint refused with 404 without contacting
 the forge; the sandbox is filesystem-only, so the loopback proxy stays
 reachable), and a review setup without a credential, or whose read-only proxy
 cannot start, ends `failed` under the repository's `onFailure` policy instead
-of falling back to read-write, direct credentials, or no auth. Worker setup
-kinds keep today's env and spawn. Fail-closed matches the spawn gate below: an
+of falling back to read-write, direct credentials, or no auth. Legacy worker
+setup kinds keep today's env and spawn; Pi worker setup runs `setup.run` in
+the Pi worker's Landlock shell sandbox with a scratch `HOME` and
+credential-free env (no authenticated Git proxy), while the parent's
+status/reset/clean/recheck Git uses the shared credential-free parent Git
+policy and stops under either failure policy when cleanup cannot establish a
+safe checkout. Fail-closed matches the spawn gate below: an
 unavailable sandbox yields a setup `failed` outcome under the repository's
 `onFailure` policy, never an unwrapped run, unless
 `JUMI_ALLOW_UNSANDBOXED_REVIEWS=1` is set (logged).

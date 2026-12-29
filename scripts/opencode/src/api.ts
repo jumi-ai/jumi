@@ -1,3 +1,4 @@
+import { type AttachmentDownloadOptions, attachmentOrigin, fetchAttachment } from "./attachment_download.ts";
 import { readBoundedAttachmentBytes, readBoundedErrorText } from "./attachment_transfer.ts";
 import { FORGE_CAPABILITIES, type ForgeCapabilities } from "./forge_capabilities.ts";
 import { forgeRequestError, isForbiddenError, isNotFoundError } from "./forge_errors.ts";
@@ -377,11 +378,13 @@ export class GiteaAPI {
   readonly capabilities: ForgeCapabilities = FORGE_CAPABILITIES.gitea;
   private readonly base: string;
   private readonly token: string;
+  private readonly origin: string | undefined;
 
   constructor(serverUrl: string, token: string) {
     // Ensure no trailing slash
     this.base = `${serverUrl.replace(/\/$/, "")}/api/v1`;
     this.token = token;
+    this.origin = attachmentOrigin(serverUrl);
   }
 
   // ── HTTP helpers ────────────────────────────────────────────────────────────
@@ -774,9 +777,12 @@ export class GiteaAPI {
 
   /**
    * Parent-side issue attachment reads.
-   * Listing goes through the forge API (`GET /repos/{owner}/{repo}/issues/{index}/assets`);
-   * the binary itself is fetched from the attachment's `browser_download_url`
-   * with the parent's token. The child never sees the forge.
+   * Listing goes through the authenticated forge API
+   * (`GET /repos/{owner}/{repo}/issues/{index}/assets`); each returned
+   * asset's `browser_download_url` is the listed fetch URL for a later
+   * download. A successful listing (including an empty one) is the `listed`
+   * evidence; a missing, empty or failed list grants no download authority.
+   * The child never sees the forge.
    */
   async listIssueAttachments(owner: string, repo: string, index: number): Promise<GiteaAttachment[]> {
     try {
@@ -798,17 +804,28 @@ export class GiteaAPI {
     }
   }
 
-  async downloadAttachmentBytes(url: string, maxBytes?: number): Promise<Uint8Array> {
-    // Only attach the parent token when the target lives on the configured
-    // forge host. Body-extracted URLs are untrusted input: sending
-    // `Authorization` to an arbitrary host would exfiltrate the token.
-    let sameHost = false;
-    try {
-      sameHost = new URL(url).host.toLowerCase() === new URL(this.base).host.toLowerCase();
-    } catch {
-      sameHost = false;
-    }
-    const res = await fetch(url, sameHost ? { headers: { Authorization: `token ${this.token}` } } : undefined);
+  /**
+   * Parent-side attachment download. Anonymous by default, even on the
+   * configured forge origin: body-extracted URLs are untrusted input.
+   *
+   * The parent token is sent only with the explicit `listed` decision from a
+   * successful issue or comment attachment listing for the work being
+   * staged, and only when this fetch URL matches the configured origin
+   * (scheme, host and effective port). Same-origin redirects may retain the
+   * header only when that original listed source qualified; a cross-origin
+   * redirect makes that hop and every later request in the chain anonymous,
+   * even if a later redirect returns to the configured origin.
+   */
+  async downloadAttachmentBytes(
+    url: string,
+    maxBytes?: number,
+    options?: AttachmentDownloadOptions
+  ): Promise<Uint8Array> {
+    const listed = options?.listed === true;
+    const res = await fetchAttachment(
+      url,
+      listed ? { listed: true, authorization: `token ${this.token}`, origin: this.origin } : { listed: false }
+    );
     if (!res.ok) {
       const text = await readBoundedErrorText(res).catch(() => "");
       throw forgeRequestError({
@@ -817,7 +834,8 @@ export class GiteaAPI {
         url,
         status: res.status,
         body: text,
-        // The header is host-scoped. The token is still scrubbed when the body or URL echoes it.
+        // The token is still scrubbed when the body or URL echoes it, even
+        // when the download stayed anonymous.
         secrets: [this.token],
       });
     }

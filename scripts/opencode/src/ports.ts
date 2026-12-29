@@ -1,3 +1,5 @@
+import type { AttachmentDownloadOptions } from "./attachment_download.ts";
+
 export type CheckState = "pending" | "success" | "error" | "failure" | "warning" | "skipped";
 
 interface Actor {
@@ -268,7 +270,7 @@ export interface CollaboratorPermission {
   role_name?: string;
 }
 
-/** Forge attachment metadata (Gitea issue assets; GitHub has no list API). */
+/** Forge attachment metadata (Gitea issue assets; GitHub listings are always empty). */
 export interface AttachmentMeta {
   id?: number;
   uuid?: string;
@@ -277,11 +279,24 @@ export interface AttachmentMeta {
   browser_download_url: string;
 }
 
-/** Parent-side attachment reads. Optional so existing fakes keep working. */
+/**
+ * Parent-side attachment reads. Optional so existing fakes keep working.
+ *
+ * Downloads default anonymous: a URL found only in task or PR text never
+ * gets authorization, even on the forge origin. On Gitea the adapter sends
+ * its token only for the exact `browser_download_url` of a successful issue
+ * or comment attachment listing for the staged work, and only when the fetch
+ * URL matches the configured origin (scheme, host and effective port);
+ * same-origin redirects may retain it, while a cross-origin redirect makes
+ * that hop and every later request in the chain anonymous. GitHub lists no
+ * attachments and downloads anonymously without installation credential
+ * lookup. A private body-only link that is not listed therefore stays
+ * `NOT STAGED: download failed` when it is not publicly readable.
+ */
 interface AttachmentSupport {
   listIssueAttachments?(owner: string, repo: string, index: number): Promise<AttachmentMeta[]>;
   listIssueCommentAttachments?(owner: string, repo: string, commentId: number): Promise<AttachmentMeta[]>;
-  downloadAttachmentBytes?(url: string, maxBytes?: number): Promise<Uint8Array>;
+  downloadAttachmentBytes?(url: string, maxBytes?: number, options?: AttachmentDownloadOptions): Promise<Uint8Array>;
 }
 
 /** One label history entry from the forge timeline/events API (Gitea or GitHub shape). */ export interface IssueTimelineEvent {
