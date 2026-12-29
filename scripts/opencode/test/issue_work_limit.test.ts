@@ -21,7 +21,16 @@ import { processWorkerTick } from "../src/worker.ts";
 import { loadWorkerConfig } from "../src/worker_config.ts";
 import { handleWorkerWebhookEvent } from "../src/worker_webhook.ts";
 import { makeIssueApi } from "./fakes/forge.ts";
-import { makeConfig, makeIssueJob, makePR, makePushPayload, makeRepo, makeUser, makeWorkerConfig } from "./fixtures.ts";
+import {
+  makeConfig,
+  makeIssueJob,
+  makePayload,
+  makePR,
+  makePushPayload,
+  makeRepo,
+  makeUser,
+  makeWorkerConfig,
+} from "./fixtures.ts";
 import { withWorkspace } from "./harness/temp.ts";
 
 const REQUIRED_CONFIG = {
@@ -790,6 +799,86 @@ describe("wake races, failure release and catch-up", () => {
     });
   });
 
+  test("a GitHub pull_request closed/merged event wakes a held issue through the GitHub handler", async () => {
+    await withWorkspace(async (home) => {
+      const base = Date.now() - 5_000;
+      const store = new MemoryReviewJobStore();
+      const githubRepo = makeRepo({
+        html_url: "https://github.com/kirmanak/demo",
+        clone_url: "https://github.com/kirmanak/demo.git",
+      });
+      let pulls = [jumiPr(1)];
+      const api = workerApi({ pulls: async () => pulls });
+      let starts = 0;
+      const tick = (nowMs: number) =>
+        processWorkerTick(
+          store,
+          makeWorkerConfig({ home, maxOpenPrsPerRepo: 1 }),
+          api,
+          `worker-${nowMs}`,
+          {
+            now: () => nowMs,
+            implement: (async () => {
+              await beforeModelRun();
+              starts++;
+              return { status: "skipped", reason: "done" };
+            }) as never,
+          },
+          () => {}
+        );
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d12" }));
+      await tick(base);
+      expect(starts).toBe(0);
+      expect((await store.get(1))?.leasedUntil).toBe(base + MODEL_RUN_WINDOW_MS);
+
+      pulls = [];
+      const closed = makePR({
+        number: 1,
+        state: "closed",
+        merged: true,
+        title: "Fix the thing",
+        user: makeUser({ login: "jumi" }),
+        html_url: "https://github.com/kirmanak/demo/pull/1",
+        head: {
+          label: "kirmanak:jumi/issue-12-fix-the-thing",
+          ref: "jumi/issue-12-fix-the-thing",
+          sha: "headsha",
+          repo: githubRepo,
+          repo_id: githubRepo.id,
+        },
+      });
+      const response = await handleGithubWebhookEvent(
+        new TextEncoder().encode(
+          JSON.stringify(
+            makePayload({
+              action: "closed",
+              number: 1,
+              pull_request: closed,
+              repository: githubRepo,
+              sender: makeUser({ login: "alice", type: "User" }),
+            })
+          )
+        ),
+        "pull_request",
+        "d-gh-close-jumi",
+        { giteaUrl: "https://github.com", allowedOrgs: ["kirmanak"], allowedRepos: [], botUsername: "jumi" },
+        {
+          review: store,
+          worker: {
+            queue: { enqueue: () => ({ key: "k", queued: false }) },
+            api: api as never,
+          },
+          logger: () => {},
+        } as never
+      );
+      expect(response.status).toBe(202);
+      expect((await store.get(1))?.leasedUntil).toBeLessThanOrEqual(Date.now());
+      await tick(Date.now() + 1_000);
+      expect(starts).toBe(1);
+      expect((await store.get(1))?.state).toBe("skipped");
+    });
+  });
+
   test("a restart with a new deployment value wakes held issues", async () => {
     await withWorkspace(async (home) => {
       const store = new MemoryReviewJobStore();
@@ -888,7 +977,7 @@ describe("wake races, failure release and catch-up", () => {
   test("an incomplete open PR read follows the failure path and never counts as zero", async () => {
     let caught: unknown;
     try {
-      summarizeOpenPulls([{ state: "open", user: {} }], { botUsername: "jumi", issueNumber: 12 });
+      summarizeOpenPulls([{ user: { login: "jumi" } }], { botUsername: "jumi", issueNumber: 12 });
     } catch (err) {
       caught = err;
     }
@@ -905,10 +994,53 @@ describe("wake races, failure release and catch-up", () => {
         modelRunLimit: null,
         now: new Date(T0),
         readOpenPulls: async () =>
-          summarizeOpenPulls([{ state: "open", user: {} }], { botUsername: "jumi", issueNumber: 1 }),
+          summarizeOpenPulls([{ user: { login: "jumi" } }], { botUsername: "jumi", issueNumber: 1 }),
       })
     ).rejects.toThrow("incomplete");
     expect(store.issueWorkPlaces).toHaveLength(0);
+  });
+
+  test("an open PR with a blank or missing author is skipped and does not poison admission", async () => {
+    const summary = summarizeOpenPulls(
+      [
+        { state: "open", user: { login: "" }, title: "Deleted account PR" },
+        { state: "open", user: null, title: "Missing author PR" },
+        { state: "open", title: "No user field" },
+        jumiPr(2, { title: "Jumi PR" }),
+      ],
+      { botUsername: "jumi", issueNumber: 12, owner: "kirmanak", repo: "demo" }
+    );
+    expect(summary.openJumiPullCount).toBe(1);
+    expect(summary.existingIssueWork).toBe(false);
+
+    await withWorkspace(async (home) => {
+      const store = new MemoryReviewJobStore();
+      const api = workerApi({
+        pulls: async () => [
+          makePR({ number: 1, title: "Deleted account PR", user: makeUser({ login: "" }) }),
+          { ...makePR({ number: 2, title: "Missing author PR" }), user: null },
+        ],
+      });
+      let starts = 0;
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d12" }));
+      await processWorkerTick(
+        store,
+        makeWorkerConfig({ home, maxOpenPrsPerRepo: 1 }),
+        api,
+        "worker-1",
+        {
+          now: () => T0,
+          implement: (async () => {
+            await beforeModelRun();
+            starts++;
+            return { status: "skipped", reason: "done" };
+          }) as never,
+        },
+        () => {}
+      );
+      expect(starts).toBe(1);
+      expect((await store.get(1))?.state).toBe("skipped");
+    });
   });
 
   test("another limit blocking the first model start takes no place; a later run keeps its place", async () => {

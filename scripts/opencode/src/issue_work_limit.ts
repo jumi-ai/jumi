@@ -145,8 +145,11 @@ export function summarizeOpenPulls(pulls: readonly unknown[], input: OpenPullSum
     if (raw.state === "closed") continue;
     if (raw.state !== "open") throw incomplete(`open PR entry has unknown state ${raw.state}`);
     if (raw.merged === true) continue;
+    // A missing or blank author (for example a PR whose account was deleted)
+    // cannot be a bot-authored PR while the bot account exists; skip it
+    // instead of failing every admission in the repository.
     const user = isRecord(raw.user) ? raw.user : undefined;
-    if (typeof user?.login !== "string" || !user.login.trim()) throw incomplete("open PR entry missing user.login");
+    if (typeof user?.login !== "string" || !user.login.trim()) continue;
     if (!loginEquals(user.login, input.botUsername)) continue;
     openJumiPullCount++;
     const title = typeof raw.title === "string" ? raw.title : "";
