@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { encodeCiAbsentWait, encodeCiLookupMarker, encodeCiPendingWait } from "../src/ci.ts";
 import { encodeInfraMarker, INFRA_RETRY_PREFIX } from "../src/infra.ts";
+import { encodeLimitWaitMarker } from "../src/model_run_limit.ts";
 import { encodeQuotaWaitMarker } from "../src/quota.ts";
 import {
   HEARTBEAT_MS,
@@ -16,6 +17,7 @@ import {
   QueueUnavailableError,
   RECLAIM_LEASED_BY,
   REVIEW_JOBS_SCHEMA_SQL,
+  REVIEW_KIND,
   renderQueueMetrics,
   WORKER_JOB_KINDS,
 } from "../src/review_jobs.ts";
@@ -291,6 +293,165 @@ describe("MemoryReviewJobStore", () => {
     const third = await store.lease("worker-c", 60_000, undefined, WORKER_JOB_KINDS);
     expect(third?.kind).toBe("conflict");
     expect(third?.issueNumber).toBe(12);
+  });
+
+  // Worker priority (issue #1543): follow-up/conflict work on an open pull
+  // beats a new implement for a free slot; peek and lease share the order.
+  // Rows are stamped relative to a captured now so ages are deterministic.
+  async function workerPriorityStore() {
+    const store = new MemoryReviewJobStore();
+    await store.enqueueIssue(makeIssueJob({ delivery: "wp-impl-d" }));
+    await store.enqueueIssue(
+      makeIssueJob({
+        mode: "follow-up",
+        prNumber: 7,
+        headSha: "wp-fu-sha",
+        delivery: "wp-fu-d",
+        issueNumber: 21,
+        htmlUrl: "https://gitea.kirmanak.stream/kirmanak/demo/issues/21",
+      })
+    );
+    await store.enqueueIssue(
+      makeIssueJob({
+        mode: "conflict",
+        prNumber: 8,
+        headSha: "wp-cf-sha",
+        delivery: "wp-cf-d",
+        issueNumber: 22,
+        htmlUrl: "https://gitea.kirmanak.stream/kirmanak/demo/issues/22",
+      })
+    );
+    const rowOf = (kind: string) => store.rows.find((row) => row.kind === kind)!;
+    const stamp = (row: (typeof store.rows)[number], createdAtMs: number, leasedUntilMs: number | null = null) => {
+      row.createdAt = createdAtMs;
+      row.updatedAt = createdAtMs;
+      row.leasedUntil = leasedUntilMs;
+    };
+    return { store, rowOf, stamp };
+  }
+
+  test("worker priority: follow-up and conflict lease before an older implement, peek agreeing", async () => {
+    const nowMs = Date.now();
+    const { store, rowOf, stamp } = await workerPriorityStore();
+    stamp(rowOf("implement"), nowMs - 2 * 3_600_000);
+    stamp(rowOf("follow-up"), nowMs - 3_600_000);
+    stamp(rowOf("conflict"), nowMs - 1_800_000);
+    const peeked = await store.peekRunnable(WORKER_JOB_KINDS, 10, new Date(nowMs));
+    expect(peeked.map((row) => row.kind)).toEqual(["follow-up", "conflict", "implement"]);
+    expect((await store.lease("w1", 60_000, new Date(nowMs), WORKER_JOB_KINDS))?.id).toBe(peeked[0]?.id);
+    expect((await store.lease("w2", 60_000, new Date(nowMs), WORKER_JOB_KINDS))?.kind).toBe("conflict");
+    expect((await store.lease("w3", 60_000, new Date(nowMs), WORKER_JOB_KINDS))?.kind).toBe("implement");
+  });
+
+  test("worker priority: an implement due for more than 24 hours beats a newer follow-up", async () => {
+    const nowMs = Date.now();
+    const { store, rowOf, stamp } = await workerPriorityStore();
+    stamp(rowOf("implement"), nowMs - 30 * 3_600_000);
+    stamp(rowOf("follow-up"), nowMs - 3_600_000);
+    const peeked = await store.peekRunnable(WORKER_JOB_KINDS, 10, new Date(nowMs));
+    expect(peeked.map((row) => row.kind)).toEqual(["implement", "follow-up", "conflict"]);
+    expect((await store.lease("w1", 60_000, new Date(nowMs), WORKER_JOB_KINDS))?.kind).toBe("implement");
+  });
+
+  test("worker priority: an implement due for exactly 24 hours already competes", async () => {
+    const nowMs = Date.now();
+    const { store, rowOf, stamp } = await workerPriorityStore();
+    stamp(rowOf("implement"), nowMs - 24 * 3_600_000);
+    stamp(rowOf("follow-up"), nowMs - 3_600_000);
+    expect((await store.peekRunnable(WORKER_JOB_KINDS, 10, new Date(nowMs)))[0]?.kind).toBe("implement");
+  });
+
+  test("worker priority: an implement created three days ago but due a minute ago (timer) loses to a newer follow-up", async () => {
+    const nowMs = Date.now();
+    const { store, rowOf, stamp } = await workerPriorityStore();
+    const implement = rowOf("implement");
+    stamp(implement, nowMs - 3 * 24 * 3_600_000);
+    stamp(rowOf("follow-up"), nowMs - 3_600_000);
+    // The row sat on a timer (infra backoff) until a minute ago; the wait
+    // does not count towards its due age.
+    const leased = await store.leaseJobById(implement.id, "w1", 60_000, new Date(nowMs - 120_000));
+    expect(leased.leased).toBe(true);
+    expect(
+      await store.requeueInfra(
+        implement.id,
+        "w1",
+        60_000,
+        encodeInfraMarker(1, nowMs - 120_000),
+        new Date(nowMs - 120_000)
+      )
+    ).toBe(true);
+    expect(rowOf("implement").leasedUntil).toBe(nowMs - 60_000);
+    const peeked = await store.peekRunnable(WORKER_JOB_KINDS, 10, new Date(nowMs));
+    expect(peeked.map((row) => row.kind)).toEqual(["follow-up", "conflict", "implement"]);
+    expect((await store.lease("w2", 60_000, new Date(nowMs), WORKER_JOB_KINDS))?.kind).toBe("follow-up");
+  });
+
+  test("worker priority: time parked on the model-run limit does not count towards the 24 hours", async () => {
+    const nowMs = Date.now();
+    const { store, rowOf, stamp } = await workerPriorityStore();
+    const implement = rowOf("implement");
+    stamp(implement, nowMs - 3 * 24 * 3_600_000);
+    stamp(rowOf("follow-up"), nowMs - 3_600_000);
+    const parkedAtMs = nowMs - 3 * 24 * 3_600_000;
+    const leased = await store.leaseJobById(implement.id, "w1", 60_000, new Date(parkedAtMs));
+    expect(leased.leased).toBe(true);
+    const marker = encodeLimitWaitMarker({ dueAtMs: nowMs - 60_000, parkedAtMs });
+    expect(
+      await store.parkModelRunWait(implement.id, "w1", marker, new Date(nowMs - 60_000), new Date(parkedAtMs))
+    ).toBe(true);
+    const peeked = await store.peekRunnable(WORKER_JOB_KINDS, 10, new Date(nowMs));
+    expect(peeked.map((row) => row.kind)).toEqual(["follow-up", "conflict", "implement"]);
+    expect((await store.lease("w2", 60_000, new Date(nowMs), WORKER_JOB_KINDS))?.kind).toBe("follow-up");
+  });
+
+  test("worker priority: a follow-up whose wait has not passed does not block a due implement", async () => {
+    const nowMs = Date.now();
+    const { store, rowOf, stamp } = await workerPriorityStore();
+    stamp(rowOf("implement"), nowMs - 2 * 3_600_000);
+    stamp(rowOf("follow-up"), nowMs - 3 * 3_600_000, nowMs + 60_000);
+    stamp(rowOf("conflict"), nowMs - 3_600_000, nowMs + 120_000);
+    const peeked = await store.peekRunnable(WORKER_JOB_KINDS, 10, new Date(nowMs));
+    expect(peeked.map((row) => row.kind)).toEqual(["implement"]);
+    expect((await store.lease("w1", 60_000, new Date(nowMs), WORKER_JOB_KINDS))?.kind).toBe("implement");
+    expect(await store.lease("w2", 60_000, new Date(nowMs), WORKER_JOB_KINDS)).toBeUndefined();
+  });
+
+  test("worker priority: the one-job-per-issue lease rule still applies", async () => {
+    const nowMs = Date.now();
+    const store = new MemoryReviewJobStore();
+    await store.enqueueIssue(makeIssueJob({ delivery: "wp-same-impl-d" }));
+    await store.enqueueIssue(
+      makeIssueJob({ mode: "follow-up", prNumber: 7, headSha: "wp-same-fu-sha", delivery: "wp-same-fu-d" })
+    );
+    const implement = store.rows.find((row) => row.kind === "implement")!;
+    implement.createdAt = nowMs - 2 * 3_600_000;
+    implement.updatedAt = implement.createdAt;
+    const followUp = store.rows.find((row) => row.kind === "follow-up")!;
+    followUp.createdAt = nowMs - 3_600_000;
+    followUp.updatedAt = followUp.createdAt;
+    expect((await store.peekRunnable(WORKER_JOB_KINDS, 10, new Date(nowMs))).map((row) => row.kind)).toEqual([
+      "follow-up",
+      "implement",
+    ]);
+    expect((await store.lease("w1", 60_000, new Date(nowMs), WORKER_JOB_KINDS))?.kind).toBe("follow-up");
+    // Same issue (12): the implement stays held behind the leased follow-up.
+    expect(await store.peekRunnable(WORKER_JOB_KINDS, 10, new Date(nowMs))).toEqual([]);
+    expect(await store.lease("w2", 60_000, new Date(nowMs), WORKER_JOB_KINDS)).toBeUndefined();
+  });
+
+  test("reviews keep oldest-first order in their own queue", async () => {
+    const nowMs = Date.now();
+    const store = new MemoryReviewJobStore();
+    await store.enqueue(makeJob({ prNumber: 7, headSha: "wp-review-newer", delivery: "wp-review-d1" }));
+    await store.enqueue(makeJob({ prNumber: 8, headSha: "wp-review-older", delivery: "wp-review-d2" }));
+    const [newer, older] = store.rows;
+    newer!.createdAt = nowMs - 3_600_000;
+    newer!.updatedAt = newer!.createdAt;
+    older!.createdAt = nowMs - 2 * 3_600_000;
+    older!.updatedAt = older!.createdAt;
+    const peeked = await store.peekRunnable([REVIEW_KIND], 10, new Date(nowMs));
+    expect(peeked.map((row) => row.prNumber)).toEqual([8, 7]);
+    expect((await store.lease("e1", 60_000, new Date(nowMs)))?.prNumber).toBe(8);
   });
 
   test("lease expiry reclaim requeues with attempt++", async () => {

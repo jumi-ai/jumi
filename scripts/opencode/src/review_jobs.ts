@@ -210,6 +210,10 @@ export type JobKind = (typeof JOB_KINDS)[number];
 export const REVIEW_KIND: JobKind = "review";
 export const WORKER_JOB_KINDS: readonly JobKind[] = ["implement", "follow-up", "conflict"];
 
+/** An `implement` due this long stops deferring to follow-up/conflict work (#1543);
+ * due time counts from `leased_until` (timer/limit expiry) or creation. */
+const WORKER_PRIORITY_IMPLEMENT_AGE_MS = 24 * 60 * 60 * 1000;
+
 /**
  * Fence refusal from `markCancelled`: the `leased_by`/`state = 'leased'`
  * update matched zero rows, so the caller provably did not commit the
@@ -540,8 +544,10 @@ export interface ReviewJobStore extends modelRunLimit.ModelRunCapacityStore {
   /**
    * Dispatch peek with the same runnable conditions as `lease()` (not the
    * `queued` count, which includes backoff rows and same-issue-held rows):
-   * `queued`, not-before passed, and no same-issue worker lease held. Oldest
-   * first. No state change: the one-shot Job leases the row itself.
+   * `queued`, not-before passed, and no same-issue worker lease held.
+   * Reviews oldest-first; worker kinds use the `lease()` tier order
+   * (follow-up/conflict and 24h-due implements first). No state change:
+   * the one-shot Job leases the row itself.
    * `exclude` holds current Job identities from a valid inventory; matching
    * rows are skipped before the limit so free slots fill past AlreadyExists
    * rows. Only a valid inventory may supply exclusions: an unreadable list
@@ -1719,6 +1725,32 @@ function leasesWorkerKinds(kinds: readonly JobKind[]): boolean {
   return kinds.some((kind) => isWorkerKind(kind));
 }
 
+/**
+ * Worker tiers (issue #1543): follow-up/conflict first, plus implements due
+ * at least `WORKER_PRIORITY_IMPLEMENT_AGE_MS`; oldest first within a tier.
+ * SQL twin: the `CASE` ordering in the Postgres queries below.
+ */
+function workerPriorityTier(row: Pick<ReviewJobRecord, "kind" | "createdAt" | "leasedUntil">, nowMs: number): number {
+  const kind = rowKind(row);
+  if (kind === "follow-up" || kind === "conflict") return 0;
+  if (kind === "implement") {
+    const dueSinceMs = row.leasedUntil ?? row.createdAt;
+    return dueSinceMs <= nowMs - WORKER_PRIORITY_IMPLEMENT_AGE_MS ? 0 : 1;
+  }
+  return 1;
+}
+
+/** Queue comparison shared by the in-memory `lease`/`peekRunnable`. */
+function compareQueuedRows(workerPriority: boolean, nowMs: number): (a: ReviewJobRecord, b: ReviewJobRecord) => number {
+  return (a, b) => {
+    if (workerPriority) {
+      const tier = workerPriorityTier(a, nowMs) - workerPriorityTier(b, nowMs);
+      if (tier !== 0) return tier;
+    }
+    return a.createdAt - b.createdAt || a.id - b.id;
+  };
+}
+
 export function isImplementTerminal(
   row: Pick<ReviewJobRecord, "kind" | "state" | "resultReason" | "payload">,
   job: IssueJob
@@ -2343,13 +2375,17 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     return this.locked(() => {
       const allowed = kindsOrReview(kinds);
       const serializeWorkers = leasesWorkerKinds(allowed);
+      // Worker priority only for a worker-only queue (Postgres twin below).
+      const workerPriority = allowed.every((kind) => isWorkerKind(kind));
       const ts = now.getTime();
-      const row = this.rows.find((item) => {
-        if (item.state !== "queued" || !allowed.includes(rowKind(item))) return false;
-        if (item.leasedUntil != null && item.leasedUntil > ts) return false;
-        if (serializeWorkers && isWorkerKind(rowKind(item)) && workerIssueIsLeased(this.rows, item)) return false;
-        return true;
-      });
+      const row = this.rows
+        .filter((item) => {
+          if (item.state !== "queued" || !allowed.includes(rowKind(item))) return false;
+          if (item.leasedUntil != null && item.leasedUntil > ts) return false;
+          if (serializeWorkers && isWorkerKind(rowKind(item)) && workerIssueIsLeased(this.rows, item)) return false;
+          return true;
+        })
+        .sort(compareQueuedRows(workerPriority, ts))[0];
       if (!row) return undefined;
       row.state = "leased";
       row.leasedBy = leasedBy;
@@ -2452,6 +2488,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     return this.locked(() => {
       const allowed = kindsOrReview(kinds);
       const serializeWorkers = leasesWorkerKinds(allowed);
+      const workerPriority = allowed.every((kind) => isWorkerKind(kind));
       const ts = now.getTime();
       const cap = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), 500) : 0;
       if (cap <= 0) return [];
@@ -2481,7 +2518,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
             return false;
           return true;
         })
-        .sort((a, b) => a.createdAt - b.createdAt || a.id - b.id)
+        .sort(compareQueuedRows(workerPriority, ts))
         .slice(0, cap)
         .map((row) => ({ ...row }));
     });
@@ -5734,6 +5771,11 @@ export class PgReviewJobStore implements ReviewJobStore {
     const allowed = kindsOrReview(kinds);
     const until = new Date(now.getTime() + leaseMs).toISOString();
     const serializeWorkers = leasesWorkerKinds(allowed);
+    const workerPriority = allowed.every((kind) => isWorkerKind(kind));
+    // Worker tiers (issue #1543): SQL twin of `workerPriorityTier` ($3 = now).
+    const orderBy = workerPriority
+      ? `ORDER BY CASE WHEN kind IN ('follow-up', 'conflict') OR (kind = 'implement' AND COALESCE(leased_until, created_at) <= $3::timestamptz - interval '24 hours') THEN 0 ELSE 1 END ASC, created_at ASC, id ASC`
+      : `ORDER BY created_at ASC, id ASC`;
     const runnable = `(leased_until IS NULL OR leased_until <= $3::timestamptz)`;
     const query = serializeWorkers
       ? `UPDATE review_jobs
@@ -5749,7 +5791,7 @@ export class PgReviewJobStore implements ReviewJobStore {
                  AND held.repo = review_jobs.repo
                  AND held.issue_number IS NOT DISTINCT FROM review_jobs.issue_number
              )
-           ORDER BY created_at ASC, id ASC
+           ${orderBy}
            FOR UPDATE SKIP LOCKED
            LIMIT 1
          )
@@ -5929,6 +5971,12 @@ export class PgReviewJobStore implements ReviewJobStore {
     if (cap <= 0) return [];
     const nowIso = now.toISOString();
     const serializeWorkers = leasesWorkerKinds(allowed);
+    const workerPriority = allowed.every((kind) => isWorkerKind(kind));
+    // Worker tiers (issue #1543): SQL twin of `workerPriorityTier` ($2 = now);
+    // the review-only branch below keeps plain oldest-first.
+    const orderBy = workerPriority
+      ? `ORDER BY CASE WHEN kind IN ('follow-up', 'conflict') OR (kind = 'implement' AND COALESCE(leased_until, created_at) <= $2::timestamptz - interval '24 hours') THEN 0 ELSE 1 END ASC, created_at ASC, id ASC`
+      : `ORDER BY created_at ASC, id ASC`;
     const valid = (exclude ?? []).filter(
       (entry) =>
         Number.isInteger(entry.id) &&
@@ -5966,7 +6014,7 @@ export class PgReviewJobStore implements ReviewJobStore {
                 AND held.issue_number IS NOT DISTINCT FROM review_jobs.issue_number
             )
             ${clause}
-          ORDER BY created_at ASC, id ASC
+          ${orderBy}
           LIMIT $4`,
           [pgTextArrayLiteral(allowed), nowIso, pgTextArrayLiteral([...WORKER_JOB_KINDS]), cap, ...params]
         )
