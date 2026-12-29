@@ -26,6 +26,18 @@ export function parsePositiveIntValue(name: string, value: string): number {
   return parsed;
 }
 
+export function parsePositiveNumberValue(name: string, value: string): number {
+  const trimmed = value.trim();
+  if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(trimmed)) {
+    throw new Error(`Invalid positive number for ${name}: ${value}`);
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new Error(`Invalid positive number for ${name}: ${value}`);
+  }
+  return parsed;
+}
+
 export function csvEnv(env: Env, name: string, fallback: string[] = []): string[] {
   const value = env[name];
   if (!value) return fallback;

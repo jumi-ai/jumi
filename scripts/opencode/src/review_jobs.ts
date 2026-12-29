@@ -1,3 +1,5 @@
+import { buildApiKeySpendView, renderApiKeySpendMetrics, resolveApiKeyUsdCap } from "./api_key_spend.ts";
+import * as apiKeySpendStore from "./api_key_spend_store.ts";
 import {
   AUTOMERGE_RECONCILE_SCHEMA_SQL,
   type AutomergeReconcileStore,
@@ -2908,6 +2910,10 @@ export class MemoryReviewJobStore implements ReviewJobStore {
 
   admitModelRun = (input: modelRunLimit.ModelRunAdmissionInput) => mrs.memoryAdmitModelRun(this, input);
   recordModelRun = (input: modelRunLimit.ModelRunRecordInput) => mrs.memoryRecordModelRun(this, input);
+  recordModelRunCost = (input: modelRunLimit.ModelRunCostInput) =>
+    apiKeySpendStore.memoryRecordModelRunCost(this, input);
+  releaseModelRun = (input: modelRunLimit.ModelRunReleaseInput) => apiKeySpendStore.memoryReleaseModelRun(this, input);
+  getApiKeyMonthlySpend = (now?: Date) => apiKeySpendStore.memoryGetApiKeyMonthlySpend(this, now);
   parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date) =>
     mrs.memoryParkModelRunWait(this, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}) });
   countModelRunsInWindow = (now?: Date) => mrs.memoryCountModelRunsInWindow(this, now);
@@ -5102,6 +5108,21 @@ export async function assertLedgerSchema(sql: SqlClient): Promise<void> {
       `ledger schema is outdated (pi_pool_holds missing columns: ${missingPoolColumns.join(", ")}); router must migrate first`
     );
   }
+  const modelRunColumns = asRows<{ name: unknown }>(
+    await sql.unsafe(
+      `SELECT column_name AS name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'jumi_model_runs' AND column_name = ANY($1::text[])`,
+      [pgTextArrayLiteral([...apiKeySpendStore.API_KEY_SPEND_COLUMNS])]
+    )
+  );
+  const presentModelRunColumns = new Set(modelRunColumns.map((row) => str(row.name)));
+  const missingModelRunColumns = apiKeySpendStore.API_KEY_SPEND_COLUMNS.filter(
+    (col) => !presentModelRunColumns.has(col)
+  );
+  if (missingModelRunColumns.length > 0) {
+    throw new Error(
+      `ledger schema is outdated (jumi_model_runs missing columns: ${missingModelRunColumns.join(", ")}); router must migrate first`
+    );
+  }
 }
 
 /**
@@ -5228,6 +5249,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(AUTOMERGE_RECONCILE_SCHEMA_SQL);
         await tx.unsafe(PUSH_CONFIRM_SCHEMA_SQL);
         await tx.unsafe(mrs.MODEL_RUNS_SCHEMA_SQL);
+        await tx.unsafe(apiKeySpendStore.API_KEY_SPEND_SCHEMA_SQL);
         await tx.unsafe(quotaLedger.RUNNER_QUOTA_READINGS_SCHEMA_SQL);
         await tx.unsafe(PI_POOL_HOLDS_SCHEMA_SQL);
         // Recovery-board repair suppressions share this ledger: create them
@@ -6920,6 +6942,10 @@ export class PgReviewJobStore implements ReviewJobStore {
 
   admitModelRun = (input: modelRunLimit.ModelRunAdmissionInput) => mrs.pgAdmitModelRun(this.sql, input);
   recordModelRun = (input: modelRunLimit.ModelRunRecordInput) => mrs.pgRecordModelRun(this.sql, input);
+  recordModelRunCost = (input: modelRunLimit.ModelRunCostInput) =>
+    apiKeySpendStore.pgRecordModelRunCost(this.sql, input);
+  releaseModelRun = (input: modelRunLimit.ModelRunReleaseInput) => apiKeySpendStore.pgReleaseModelRun(this.sql, input);
+  getApiKeyMonthlySpend = (now?: Date) => apiKeySpendStore.pgGetApiKeyMonthlySpend(this.sql, now);
   parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date) =>
     mrs.pgParkModelRunWait(this.sql, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}) });
   countModelRunsInWindow = (now?: Date) => mrs.pgCountModelRunsInWindow(this.sql, now);
@@ -8893,7 +8919,11 @@ export function isJobMode(env: Record<string, string | undefined> = process.env)
 export async function renderQueueMetrics(
   store: ReviewJobStore,
   now = new Date(),
-  opts?: { limit?: number | null; quotaLimits?: import("./subscription_quota.ts").QuotaPercentLimits }
+  opts?: {
+    limit?: number | null;
+    quotaLimits?: import("./subscription_quota.ts").QuotaPercentLimits;
+    apiKeyUsdCap?: number | null;
+  }
 ): Promise<string> {
   const counts = await store.countByKindState();
   const ages = await store.oldestQueuedAgeSeconds(now);
@@ -8935,5 +8965,17 @@ export async function renderQueueMetrics(
     now,
     opts?.quotaLimits ? { limits: opts.quotaLimits } : {}
   );
-  return `${lines.join("\n")}\n${await modelRunLimit.renderModelRunMetrics(store, now, opts)}${quotaMetrics}`;
+  const apiKeySpend = await store.getApiKeyMonthlySpend(now);
+  const apiKeyCap = opts?.apiKeyUsdCap !== undefined ? opts.apiKeyUsdCap : resolveApiKeyUsdCap({}, process.env);
+  const apiKeyView = buildApiKeySpendView({
+    monthStartMs: apiKeySpend.monthStartMs,
+    spentUsd: apiKeySpend.spentUsd,
+    capUsd: apiKeyCap,
+  });
+  const apiKeyMetrics = renderApiKeySpendMetrics({
+    monthSpendUsd: apiKeyView.monthSpendUsd,
+    capUsd: apiKeyView.capUsd,
+    resting: apiKeyView.resting,
+  });
+  return `${lines.join("\n")}\n${await modelRunLimit.renderModelRunMetrics(store, now, opts)}${apiKeyMetrics}${quotaMetrics}`;
 }

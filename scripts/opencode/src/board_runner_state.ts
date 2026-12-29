@@ -11,6 +11,12 @@
  * Kept out of `board.ts` so the board file-size ratchet stays green.
  */
 
+import {
+  type ApiKeySpendView,
+  buildApiKeySpendView,
+  resolveApiKeyUsdCap,
+  sanitizeApiKeySpendView,
+} from "./api_key_spend.ts";
 import { isCiLookupRetryMarker, isCiWaitMarker } from "./ci.ts";
 import { GITHUB_REQUIRED_APP_EVENTS } from "./github_app_events.ts";
 import {
@@ -82,6 +88,7 @@ export interface BoardRunnerState {
   cooldowns?: BoardRunnerCooldown[];
   quotaResets?: BoardRunnerQuotaReset[];
   quotaAccounts?: BoardQuotaAccount[];
+  apiKeySpend?: ApiKeySpendView;
   githubRateLimitWaits?: BoardGithubRateLimitSummary;
   githubAppWarnings?: string[];
   githubAppSubscriptions?: BoardGithubAppSubscriptionState;
@@ -288,11 +295,19 @@ function summarizeGithubRateLimits(snapshot: GithubRateLimitSnapshot): BoardGith
 
 export interface CollectBoardRunnerStateInput {
   store: Partial<
-    Pick<ReviewJobStore, "listInflight" | "listRunnerCooldowns" | "getRunnerQuotaResets" | "listRunnerQuotaReadings">
+    Pick<
+      ReviewJobStore,
+      | "listInflight"
+      | "listRunnerCooldowns"
+      | "getRunnerQuotaResets"
+      | "listRunnerQuotaReadings"
+      | "getApiKeyMonthlySpend"
+    >
   >;
   githubAppWarnings?: readonly string[];
   nowMs?: number;
   quotaLimits?: QuotaPercentLimits;
+  apiKeyUsdCap?: number | null;
 }
 
 /**
@@ -333,6 +348,17 @@ export async function collectBoardRunnerState(input: CollectBoardRunnerStateInpu
       input.quotaLimits ?? resolveQuotaLimits({}, process.env),
       nowMs
     );
+    const configuredCap = input.apiKeyUsdCap !== undefined ? input.apiKeyUsdCap : resolveApiKeyUsdCap({}, process.env);
+    const monthSpend =
+      typeof store.getApiKeyMonthlySpend === "function" ? await store.getApiKeyMonthlySpend(new Date(nowMs)) : null;
+    const apiKeySpend =
+      monthSpend === null
+        ? undefined
+        : buildApiKeySpendView({
+            monthStartMs: monthSpend.monthStartMs,
+            spentUsd: monthSpend.spentUsd,
+            capUsd: configuredCap,
+          });
 
     const snapshot = await loadGithubRateLimitSnapshot(store);
     const warnings = sanitizeGithubAppWarnings(input.githubAppWarnings);
@@ -343,6 +369,7 @@ export async function collectBoardRunnerState(input: CollectBoardRunnerStateInpu
       cooldowns,
       quotaResets,
       quotaAccounts,
+      ...(apiKeySpend ? { apiKeySpend } : {}),
       githubRateLimitWaits: summarizeGithubRateLimits(snapshot),
       githubAppWarnings: warnings,
       githubAppSubscriptions: subscriptionStatus(warnings, input.githubAppWarnings !== undefined),
@@ -408,6 +435,7 @@ export function sanitizeBoardRunnerState(value: unknown, nowMs = Date.now()): Bo
   }
   quotaResets.sort((a, b) => a.runner.localeCompare(b.runner));
   const quotaAccounts = sanitizeBoardQuotaAccounts(value.quotaAccounts, nowMs);
+  const apiKeySpend = sanitizeApiKeySpendView(value.apiKeySpend);
 
   const resetAtMs =
     typeof summary.resetAtMs === "number" && summary.resetAtMs > 0 ? Math.trunc(summary.resetAtMs) : null;
@@ -445,6 +473,7 @@ export function sanitizeBoardRunnerState(value: unknown, nowMs = Date.now()): Bo
     cooldowns,
     quotaResets,
     quotaAccounts,
+    ...(apiKeySpend ? { apiKeySpend } : {}),
     githubRateLimitWaits,
     githubAppWarnings: warnings,
     githubAppSubscriptions: { status, warnings },

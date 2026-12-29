@@ -6,6 +6,7 @@
  * 24-hour window source.
  */
 
+import { memoryAdmitApiKeyModelRun, pgAdmitApiKeyModelRun } from "./api_key_spend_store.ts";
 import {
   isLimitWaitMarker,
   MODEL_RUN_WINDOW_MS,
@@ -69,6 +70,7 @@ export function memoryAdmitModelRun(
   input: ModelRunAdmissionInput
 ): Promise<ModelRunAdmissionResult> {
   const nowMs = input.now?.getTime() ?? Date.now();
+  if (input.apiKey === true) return memoryAdmitApiKeyModelRun(host, input);
   const limit = input.limit != null && input.limit > 0 ? input.limit : null;
   if (limit == null) {
     host.modelRuns.push({
@@ -147,6 +149,7 @@ export async function pgAdmitModelRun(sql: SqlClient, input: ModelRunAdmissionIn
   const now = input.now ?? new Date();
   const nowIso = now.toISOString();
   try {
+    if (input.apiKey === true) return await pgAdmitApiKeyModelRun(sql, input);
     const limit = input.limit != null && input.limit > 0 ? input.limit : null;
     if (limit == null) {
       await sql.unsafe(

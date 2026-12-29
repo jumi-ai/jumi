@@ -1315,6 +1315,8 @@ export interface BoardHandlerDeps {
   maxFollowupRounds?: number;
   /** Configured subscription quota rest percentages for runner state. */
   quotaLimits?: import("./subscription_quota.ts").QuotaPercentLimits;
+  /** Configured monthly USD cap for legacy Claude API-key runners in runner state. */
+  apiKeyUsdCap?: number | null;
   /**
    * Deployment blocking-question authors (`REVIEW_BLOCKING_QUESTION_AUTHORS`):
    * the board round-cap recheck unions these with the repository lists,
@@ -2306,6 +2308,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
       store: deps.store,
       ...(githubAppWarnings !== undefined ? { githubAppWarnings } : {}),
       ...(deps.quotaLimits ? { quotaLimits: deps.quotaLimits } : {}),
+      ...(deps.apiKeyUsdCap !== undefined ? { apiKeyUsdCap: deps.apiKeyUsdCap } : {}),
     });
     return {
       runnerState,
@@ -2388,6 +2391,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
         ...(capIssueFor ? { capIssueFor } : {}),
         ...(githubAppWarnings !== undefined ? { githubAppWarnings: [...githubAppWarnings] } : {}),
         ...(deps.quotaLimits ? { quotaLimits: deps.quotaLimits } : {}),
+        ...(deps.apiKeyUsdCap !== undefined ? { apiKeyUsdCap: deps.apiKeyUsdCap } : {}),
         runKick: async (body: unknown, idempotencyKey: string) => {
           // Inner kick logs echo the refusal `why`, which can carry a
           // planted secret from the ledger: redact them with the same MCP

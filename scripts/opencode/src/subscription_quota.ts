@@ -11,6 +11,7 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
+import { type ApiKeySpendSnapshot, isApiKeyClaudeRunner, isApiKeySpendResting } from "./api_key_spend.ts";
 
 export const MAX_QUOTA_PERCENT_5H_ENV = "MAX_QUOTA_PERCENT_5H";
 export const MAX_QUOTA_PERCENT_WEEKLY_ENV = "MAX_QUOTA_PERCENT_WEEKLY";
@@ -275,13 +276,27 @@ function runnerQuotaStatus(
   return quotaAccountStatus(store, account, limits, nowMs);
 }
 
-export function runnerIsResting(
+function runnerIsResting(
   store: SubscriptionQuotaStore,
   limits: QuotaPercentLimits,
   runner: { type?: string | undefined; auth?: string | undefined },
   nowMs = Date.now()
 ): boolean {
   return runnerQuotaStatus(store, limits, runner, nowMs)?.resting === true;
+}
+
+/** Resting for either subscription quota windows or the monthly API-key spend cap. */
+export function runnerIsRestingInRuntime(
+  runtime: {
+    store: SubscriptionQuotaStore;
+    limits: QuotaPercentLimits;
+    apiKeySpend?: ApiKeySpendSnapshot | undefined;
+  },
+  runner: { type?: string | undefined; auth?: string | undefined },
+  nowMs = Date.now()
+): boolean {
+  if (isApiKeyClaudeRunner(runner)) return isApiKeySpendResting(runtime, nowMs);
+  return runnerIsResting(runtime.store, runtime.limits, runner, nowMs);
 }
 
 export function restingLimitForStatus(status: QuotaAccountStatus): { limitName: string; limit: number } | undefined {
@@ -303,6 +318,7 @@ export function restingLimitForStatus(status: QuotaAccountStatus): { limitName: 
 export interface QuotaRuntime {
   store: SubscriptionQuotaStore;
   limits: QuotaPercentLimits;
+  apiKeySpend?: ApiKeySpendSnapshot;
   now: () => number;
   persist?: (reading: QuotaReading) => Promise<void> | void;
   wakeWaiters?: (options: { limitNames: string[] }) => Promise<void> | void;
