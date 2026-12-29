@@ -653,6 +653,38 @@ describe("github pi first-pr resume after push", () => {
     });
   }, 30000);
 
+  test("issue opt-out with a 503 on the PR label copy resumes after push, posts the verification note and settles without scheduling", async () => {
+    const state = defaultState({ getIssueFailuresAfterPush: 1, issueLabels: ["jumi", "no-automerge"] });
+    await withHarness(state, async (h) => {
+      await h.tick();
+      expect(h.createCalls).toHaveLength(0);
+      expect(h.modelCalls()).toBe(1);
+      let failLabel = true;
+      (h.api as unknown as Record<string, unknown>)["addIssueLabel"] = async () => {
+        if (!failLabel) return undefined;
+        failLabel = false;
+        throw new Error("GitHub API POST /repos/kirmanak/demo/issues/21/labels → 503: unavailable");
+      };
+      h.releaseRow();
+      await h.tick();
+      const row = await h.row();
+      expect(row?.state).toBe("succeeded");
+      expect(row?.resultMarkdown ?? "").toContain("Fixes #12");
+      expect(h.createCalls).toHaveLength(1);
+      expect(h.modelCalls()).toBe(1);
+      expect(h.scheduleCalls).toHaveLength(0);
+      expect(h.notes).toHaveLength(1);
+      expect(h.notes[0]).toContain("could not be verified");
+      expect(h.notes[0]).toContain("check the PR");
+      expect(h.notes[0]).not.toContain("jumi-automerge:refused");
+      // A later recovery never replays the scheduling claim or creates again.
+      h.releaseRow();
+      await h.tick();
+      expect(h.createCalls).toHaveLength(1);
+      expect(h.scheduleCalls).toHaveLength(0);
+    });
+  }, 30000);
+
   test("label cancel and relabel after push cannot adopt or publish in the newer generation: record preserved for manual reconciliation", async () => {
     const state = defaultState({ getIssueFailuresAfterPush: 1 });
     await withHarness(state, async (h) => {

@@ -9,12 +9,20 @@ import {
   resolveLabelNames,
 } from "./automerge_decision.ts";
 import { shouldPreservePersonsGiteaNoAutomergeSchedule } from "./automerge_gitea_preserve.ts";
+import { excludedFilenames, isAutomergeLabelAdmitted, isAutomergeOptedIn } from "./automerge_label_admission.ts";
 import {
-  excludedFilenames,
-  findLabelAdder,
-  isAutomergeLabelAdmitted,
-  isAutomergeOptedIn,
-} from "./automerge_label_admission.ts";
+  classifyOpeningPreference,
+  copyIssueOverrideLabelsToPr,
+  namesFromPolicy,
+  type OpeningIssueContext,
+  type OpeningIssuePreference,
+  readIssueAutomergeTrust,
+  readOpeningIssueLabels,
+  resolveOpeningLabelNames,
+  sameOverrideNames,
+  unverifiedIssueOptOutNote,
+  unverifiedIssuePreferenceNote,
+} from "./automerge_open.ts";
 import { postReviewLastTurnNote, type ReviewLastSlotCarrying, reviewLastTurnBlocked } from "./automerge_review_last.ts";
 import { shouldPreservePersonsSettingsSchedule } from "./automerge_settings_preserve.ts";
 import { branchRequiresReviewCheck, JUMI_REVIEW_CONTEXT } from "./ci.ts";
@@ -30,7 +38,6 @@ import {
 } from "./owner_automerge.ts";
 import { type OwnerGateInput, ownerGateFields } from "./owner_gate.ts";
 import { effectiveTrustedSenderLoginsWithOwner, loadOwnerTrustedSenders } from "./owner_trust.ts";
-import { senderCanSteer } from "./permissions.ts";
 import type { Forge } from "./ports.ts";
 import { runRecordedPush } from "./push_confirm.ts";
 import { fallbackPolicyDeployment, resolveRepoPolicy } from "./repo_policy.ts";
@@ -211,12 +218,14 @@ async function postAutomergeNote(
   repo: string,
   prNumber: number,
   botUsername: string,
-  body: string
+  body: string,
+  log?: (message: string) => void
 ): Promise<void> {
   try {
     await upsertStickyComment(api, owner, repo, prNumber, botUsername, AUTOMERGE_NOTE_MARKER, body);
-  } catch {
+  } catch (err) {
     // A failed schedule must not fail the job, and neither may its note.
+    log?.(`automerge note failed for ${owner}/${repo}#${prNumber}: ${errorMessage(err)}`);
   }
 }
 
@@ -253,6 +262,8 @@ export interface ScheduleAutomergeInput extends OwnerGateInput, ReviewLastSlotCa
    * When set, the PR history lookup is skipped for the copied label.
    */
   copiedAutomergeTrusted?: boolean;
+  /** Opening decision read from the worked issue (absent for work without a forge issue). */
+  openingIssue?: OpeningIssueContext;
   log?: (message: string) => void;
 }
 
@@ -423,68 +434,57 @@ async function cancelAutomergeSchedule(
 }
 
 /**
- * Copy whichever per-PR override label is present on the worked issue onto
- * the freshly opened PR, then run the normal schedule path. The copy carries
- * the issue labeller's verdict so it is not re-judged as the bot. Never throws.
+ * Apply the working issue's merge preference when opening its PR: read the
+ * effective override names, read the issue's labels once, copy whichever
+ * override labels it carries onto the PR, and run the normal schedule path
+ * with that opening decision carried through. Never throws.
  */
 export async function scheduleAutomergeForNewPr(
   input: ScheduleAutomergeInput & { issueNumber: number }
 ): Promise<{ scheduled: boolean }> {
   const log = input.log ?? (() => undefined);
   const api = input.api as AutomergeApi;
-  let names = { automergeLabel: DEFAULT_AUTOMERGE_LABEL, noAutomergeLabel: DEFAULT_NO_AUTOMERGE_LABEL };
-  let effectiveTrusted = effectiveTrustedSenderLogins(input.trustedSenderLogins, { state: "missing" });
-  try {
-    const policy = await resolveRepoPolicy(
-      { api, owner: input.owner, repo: input.repo, ref: input.baseBranch },
-      fallbackPolicyDeployment({ trustedSenderLogins: input.trustedSenderLogins }),
-      { onUnreadable: "throw" }
-    );
-    if (policy.status === "ok") {
-      names = { automergeLabel: policy.automergeLabel, noAutomergeLabel: policy.noAutomergeLabel };
-    }
-    effectiveTrusted = policy.trustedSenderLogins;
-  } catch (err) {
-    log(`automerge settings unreadable for ${input.owner}/${input.repo}#${input.prNumber}: ${errorMessage(err)}`);
-    if (isOwnerFileUnreadableError(err)) {
-      effectiveTrusted = [];
-    } else {
-      try {
-        const ownerTrusted = await loadOwnerTrustedSenders(api as never, input.owner, log);
-        effectiveTrusted = effectiveTrustedSenderLoginsWithOwner(
-          input.trustedSenderLogins,
-          { state: "missing" },
-          ownerTrusted
-        );
-      } catch (innerErr) {
-        if (isOwnerFileUnreadableError(innerErr)) effectiveTrusted = [];
-        // Otherwise keep the deployment-only placeholder.
-      }
-    }
+  const resolved = await resolveOpeningLabelNames({
+    api,
+    owner: input.owner,
+    repo: input.repo,
+    baseBranch: input.baseBranch,
+    trustedSenderLogins: input.trustedSenderLogins,
+    log,
+    prNumber: input.prNumber,
+  });
+  const evidence = await readOpeningIssueLabels(api, input.owner, input.repo, input.issueNumber, log);
+  const preference = classifyOpeningPreference(evidence, resolved.names);
+  let trusted: boolean | undefined;
+  if (preference === "opt-in" && resolved.names) {
+    trusted = await readIssueAutomergeTrust({
+      api,
+      owner: input.owner,
+      repo: input.repo,
+      issueNumber: input.issueNumber,
+      automergeLabel: resolved.names.automergeLabel,
+      trustedSenderLogins: resolved.trustedSenderLogins,
+    });
   }
-  let copiedTrusted: boolean | undefined;
-  try {
-    const copied = await copyIssueAutomergeLabelsToPr({
+  if (resolved.names) {
+    await copyIssueOverrideLabelsToPr({
       api,
       owner: input.owner,
       repo: input.repo,
       issueNumber: input.issueNumber,
       prNumber: input.prNumber,
-      automergeLabel: names.automergeLabel,
-      noAutomergeLabel: names.noAutomergeLabel,
-      botUsername: input.botUsername,
-      trustedSenderLogins: effectiveTrusted,
+      names: resolved.names,
+      evidence,
       log,
     });
-    if (copied.copiedAutomerge && copied.copiedAutomergeTrusted !== undefined) {
-      copiedTrusted = copied.copiedAutomergeTrusted;
-    }
-  } catch {
-    // Copy failures only log inside; scheduling still runs on PR labels.
   }
   return scheduleAutomergeForPr({
     ...input,
-    ...(copiedTrusted !== undefined ? { copiedAutomergeTrusted: copiedTrusted } : {}),
+    openingIssue: {
+      ...(resolved.names ? { names: resolved.names } : {}),
+      preference,
+      ...(trusted !== undefined ? { trusted } : {}),
+    },
   });
 }
 
@@ -593,6 +593,7 @@ async function maybeNoteDeploymentBlocked(opts: {
   issueNumber?: number;
   copiedTrusted?: boolean;
   prLabelsPrefetch?: AutomergeLabelList | null;
+  openingIssue?: OpeningIssueContext;
   log: (message: string) => void;
   gate: "disabled" | "not-listed";
 }): Promise<{ posted: boolean }> {
@@ -603,10 +604,11 @@ async function maybeNoteDeploymentBlocked(opts: {
     { onUnreadable: "fallback" }
   ).catch(() => undefined);
   const settings: RepoSettingsLoad | undefined = policy?.load;
-  const names =
-    policy !== undefined && policy.status === "ok"
-      ? { automergeLabel: policy.automergeLabel, noAutomergeLabel: policy.noAutomergeLabel }
-      : { automergeLabel: DEFAULT_AUTOMERGE_LABEL, noAutomergeLabel: DEFAULT_NO_AUTOMERGE_LABEL };
+  const policyNames = policy ? namesFromPolicy(policy) : undefined;
+  const names = policyNames ?? {
+    automergeLabel: DEFAULT_AUTOMERGE_LABEL,
+    noAutomergeLabel: DEFAULT_NO_AUTOMERGE_LABEL,
+  };
   const labels = await loadPrLabels(api, owner, repo, prNumber, opts.prLabelsPrefetch, log);
   if (labels === undefined) {
     log(`automerge pull unreadable for ${owner}/${repo}#${prNumber}: failing closed`);
@@ -620,7 +622,18 @@ async function maybeNoteDeploymentBlocked(opts: {
     );
     return { posted: true };
   }
-  if (hasLabelCaseInsensitive(labels, names.noAutomergeLabel)) return { posted: false };
+  const opening = opts.openingIssue;
+  const openingNamesMatch = opening !== undefined && sameOverrideNames(opening.names, names);
+  const openingPreference: OpeningIssuePreference | undefined = opening
+    ? openingNamesMatch
+      ? opening.preference
+      : "unknown"
+    : undefined;
+  if (openingPreference === "opt-out" || openingPreference === "conflict") return { posted: false };
+  if (!policyNames) return { posted: false };
+  const decisionLabels: AutomergeLabelList =
+    openingPreference === "opt-in" ? [...labels, names.automergeLabel] : labels;
+  if (hasLabelCaseInsensitive(decisionLabels, names.noAutomergeLabel)) return { posted: false };
   if (settings?.state === "valid" && settings.automerge === true) {
     if (gate === "not-listed") {
       log(`automerge skipped for ${owner}/${repo}#${prNumber}: repository not in deployment allowlist`);
@@ -631,7 +644,7 @@ async function maybeNoteDeploymentBlocked(opts: {
     }
     return { posted: true };
   }
-  if (!hasLabelCaseInsensitive(labels, names.automergeLabel)) return { posted: false };
+  if (!hasLabelCaseInsensitive(decisionLabels, names.automergeLabel)) return { posted: false };
   let effectiveTrusted: readonly string[] | undefined =
     policy !== undefined
       ? policy.trustedSenderLogins
@@ -658,7 +671,7 @@ async function maybeNoteDeploymentBlocked(opts: {
     automergeLabel: names.automergeLabel,
     botUsername,
     trustedSenderLogins: effectiveTrusted,
-    copiedTrusted: opts.copiedTrusted,
+    copiedTrusted: openingPreference === "opt-in" ? (opening?.trusted ?? opts.copiedTrusted) : opts.copiedTrusted,
     log,
   });
   if (!verdict.admitted) return { posted: false };
@@ -681,6 +694,9 @@ async function maybeNoteDeploymentBlocked(opts: {
  * `no_automerge_label` (default `no-automerge`) opts one PR out whoever added
  * it, and an admitted `automerge_label` (default `automerge`) opts one PR in
  * even when the file says off. Both labels together never schedule.
+ * For an issue-based PR, `openingIssue` carries the working issue's preference
+ * read at open: an issue opt-out always vetoes, and an unverifiable preference
+ * or unconfirmed opt-out leaves one ordinary note asking a person to check the PR.
  * A missing file or `automerge: false` schedules nothing with no note. An invalid
  * file schedules nothing and the note names the parser's error. A pull
  * request that changes the settings file is never scheduled, and neither is
@@ -714,6 +730,7 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
       issueNumber: input.issueNumber,
       copiedTrusted: input.copiedAutomergeTrusted,
       prLabelsPrefetch: input.prLabels,
+      ...(input.openingIssue ? { openingIssue: input.openingIssue } : {}),
       log,
       gate,
     });
@@ -801,6 +818,17 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
     return { scheduled: false };
   }
   const names = resolveLabelNames(settings);
+  const opening = input.openingIssue;
+  const openingNamesMatch = opening !== undefined && sameOverrideNames(opening.names, names);
+  const openingPreference: OpeningIssuePreference | undefined = opening
+    ? openingNamesMatch
+      ? opening.preference
+      : "unknown"
+    : undefined;
+  const issueUnknown = openingPreference === "unknown";
+  const issueOptOut = openingPreference === "opt-out";
+  const issueConflict = openingPreference === "conflict";
+  const issueOptIn = openingPreference === "opt-in";
   const { labels: prLabels, baseRef: prBaseRef } = await loadPrLabelsAndBase(
     api,
     input.owner,
@@ -835,8 +863,12 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
     );
     return { scheduled: false };
   }
-  const hasNoAutomerge = hasLabelCaseInsensitive(prLabels, names.noAutomergeLabel);
-  const hasAutomerge = hasLabelCaseInsensitive(prLabels, names.automergeLabel);
+  const prHasNoAutomerge = hasLabelCaseInsensitive(prLabels, names.noAutomergeLabel);
+  const prHasAutomerge = hasLabelCaseInsensitive(prLabels, names.automergeLabel);
+  const issueHasNo = issueOptOut || issueConflict;
+  const issueHasYes = issueOptIn || issueConflict;
+  const hasNoAutomerge = prHasNoAutomerge || issueHasNo;
+  const hasAutomerge = prHasAutomerge || issueHasYes;
   if (hasNoAutomerge && hasAutomerge) {
     log(`automerge skipped for ${input.owner}/${input.repo}#${input.prNumber}: conflicting override labels`);
     await postAutomergeNote(
@@ -849,7 +881,8 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
     );
     return { scheduled: false };
   }
-  if (hasNoAutomerge) {
+  const unconfirmedIssueOptOut = issueOptOut && !prHasNoAutomerge;
+  if (hasNoAutomerge && !unconfirmedIssueOptOut) {
     log(
       `automerge skipped for ${input.owner}/${input.repo}#${input.prNumber}: ${names.noAutomergeLabel} label present`
     );
@@ -862,16 +895,20 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
     // caps the combination. The same settings read that named the labels
     // supplies the effective trust list.
     const effectiveTrusted = policyTrusted;
+    const issueOnlyPositive = issueOptIn && !prHasAutomerge;
+    const carriedTrusted = issueOptIn
+      ? (opening?.trusted ?? input.copiedAutomergeTrusted)
+      : input.copiedAutomergeTrusted;
     const verdict = await isAutomergeLabelAdmitted({
       api,
       owner: input.owner,
       repo: input.repo,
-      prNumber: input.prNumber,
-      issueNumber: input.issueNumber,
+      prNumber: issueOnlyPositive ? (input.issueNumber ?? input.prNumber) : input.prNumber,
+      issueNumber: issueOnlyPositive ? undefined : input.issueNumber,
       automergeLabel: names.automergeLabel,
       botUsername: input.botUsername,
       trustedSenderLogins: effectiveTrusted,
-      copiedTrusted: input.copiedAutomergeTrusted,
+      copiedTrusted: carriedTrusted,
       log,
     });
     if (!verdict.admitted) {
@@ -902,7 +939,31 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
     }
     forcedByLabel = true;
   }
-  if (!isAutomergeOptedIn(settings, prLabels, forcedByLabel)) {
+  const decisionLabels: AutomergeLabelList = opening
+    ? [
+        ...(prLabels ?? []),
+        ...(issueHasNo ? [names.noAutomergeLabel] : []),
+        ...(issueHasYes ? [names.automergeLabel] : []),
+      ]
+    : prLabels;
+  let openingBlockedNote: string | undefined;
+  if (unconfirmedIssueOptOut) {
+    if (!(settings.state === "valid" && settings.automerge === true)) {
+      log(
+        `automerge skipped for ${input.owner}/${input.repo}#${input.prNumber}: ${names.noAutomergeLabel} issue opt-out unconfirmed and repository does not opt in`
+      );
+      return { scheduled: false };
+    }
+    openingBlockedNote = unverifiedIssueOptOutNote(names.noAutomergeLabel);
+  } else if (issueUnknown) {
+    if (!isAutomergeOptedIn(settings, prLabels, forcedByLabel)) {
+      log(
+        `automerge skipped for ${input.owner}/${input.repo}#${input.prNumber}: no automerge label on PR and file does not opt in`
+      );
+      return { scheduled: false };
+    }
+    openingBlockedNote = unverifiedIssuePreferenceNote();
+  } else if (!isAutomergeOptedIn(settings, decisionLabels, forcedByLabel)) {
     log(
       `automerge skipped for ${input.owner}/${input.repo}#${input.prNumber}: no automerge label on PR and file does not opt in`
     );
@@ -964,6 +1025,11 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
   );
   if (!gate.ok) {
     await postAutomergeNote(api, input.owner, input.repo, input.prNumber, input.botUsername, gate.note);
+    return { scheduled: false };
+  }
+  if (openingBlockedNote !== undefined) {
+    log(`automerge skipped for ${input.owner}/${input.repo}#${input.prNumber}: issue merge preference unverified`);
+    await postAutomergeNote(api, input.owner, input.repo, input.prNumber, input.botUsername, openingBlockedNote, log);
     return { scheduled: false };
   }
 
@@ -1063,95 +1129,6 @@ async function checkAutomergeGates(
       note: `Jumi did not schedule auto-merge on this pull request: the repository merge settings could not be read. A person needs to merge once reviews and CI are green.`,
     };
   }
-}
-
-/**
- * Copy whichever per-PR override label is present on the worked issue onto
- * the freshly opened PR, so the decision is visible on the PR. From then on
- * the PR's labels decide. Returns which labels were copied and, for a copied
- * `automerge` label, whether its issue labeller passes the sender check (the
- * copy carries that verdict and must not be re-judged as the bot).
- *
- * Never throws: copy failures only log.
- */
-async function copyIssueAutomergeLabelsToPr(opts: {
-  api: AutomergeApi;
-  owner: string;
-  repo: string;
-  issueNumber: number;
-  prNumber: number;
-  automergeLabel: string;
-  noAutomergeLabel: string;
-  botUsername: string;
-  trustedSenderLogins?: readonly string[];
-  log?: (message: string) => void;
-}): Promise<{ copiedAutomerge: boolean; copiedNoAutomerge: boolean; copiedAutomergeTrusted?: boolean }> {
-  const log = opts.log ?? (() => undefined);
-  const getIssue = opts.api.getIssue;
-  const addLabel = opts.api.addIssueLabel;
-  if (typeof getIssue !== "function" || typeof addLabel !== "function")
-    return { copiedAutomerge: false, copiedNoAutomerge: false };
-  let issueLabels: AutomergeLabelList;
-  try {
-    const issue = await getIssue.call(opts.api, opts.owner, opts.repo, opts.issueNumber);
-    issueLabels = (issue.labels ?? []) as AutomergeLabelList;
-  } catch (err) {
-    log(`automerge issue labels unreadable for ${opts.owner}/${opts.repo}#${opts.issueNumber}: ${errorMessage(err)}`);
-    return { copiedAutomerge: false, copiedNoAutomerge: false };
-  }
-  const wantAutomerge = hasLabelCaseInsensitive(issueLabels, opts.automergeLabel);
-  const wantNoAutomerge = hasLabelCaseInsensitive(issueLabels, opts.noAutomergeLabel);
-  if (!wantAutomerge && !wantNoAutomerge) return { copiedAutomerge: false, copiedNoAutomerge: false };
-  let copiedAutomergeTrusted: boolean | undefined;
-  if (wantAutomerge) {
-    const found = await findLabelAdder(opts.api, opts.owner, opts.repo, opts.issueNumber, opts.automergeLabel);
-    if (!("unreadable" in found) && found.adder) {
-      try {
-        copiedAutomergeTrusted = await senderCanSteer(
-          opts.api as Partial<Pick<Forge, "getCollaboratorPermission">>,
-          opts.owner,
-          opts.repo,
-          found.adder,
-          opts.trustedSenderLogins
-        );
-      } catch {
-        copiedAutomergeTrusted = false;
-      }
-    } else {
-      // Unreadable issue history: the schedule path fails closed with its own
-      // note, so the copy still lands and the verdict stays undefined.
-      copiedAutomergeTrusted = undefined;
-    }
-  }
-  const copyOne = async (label: string): Promise<boolean> => {
-    try {
-      await addLabel.call(opts.api, opts.owner, opts.repo, opts.prNumber, label);
-      log(`automerge copied label \`${label}\` from issue #${opts.issueNumber} to PR #${opts.prNumber}`);
-      return true;
-    } catch (err) {
-      log(`automerge label copy failed for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${errorMessage(err)}`);
-      return false;
-    }
-  };
-  let copiedAutomerge = false;
-  let copiedNoAutomerge = false;
-  if (wantAutomerge) copiedAutomerge = await copyOne(opts.automergeLabel);
-  if (wantNoAutomerge) copiedNoAutomerge = await copyOne(opts.noAutomergeLabel);
-  if (wantAutomerge && !copiedAutomerge) {
-    log(
-      `automerge label copy incomplete for ${opts.owner}/${opts.repo}#${opts.prNumber}: issue #${opts.issueNumber} has \`${opts.automergeLabel}\` but the PR was not labeled`
-    );
-  }
-  if (wantNoAutomerge && !copiedNoAutomerge) {
-    log(
-      `automerge label copy incomplete for ${opts.owner}/${opts.repo}#${opts.prNumber}: issue #${opts.issueNumber} has \`${opts.noAutomergeLabel}\` but the PR was not labeled`
-    );
-  }
-  return {
-    copiedAutomerge,
-    copiedNoAutomerge,
-    ...(copiedAutomerge && copiedAutomergeTrusted !== undefined ? { copiedAutomergeTrusted } : {}),
-  };
 }
 
 export interface RestoreAutomergeInput extends OwnerGateInput, ReviewLastSlotCarrying {
