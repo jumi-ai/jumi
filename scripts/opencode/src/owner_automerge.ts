@@ -126,8 +126,10 @@ async function checkScheduleOwnerGate(opts: {
 
 /**
  * Restore-path gate: the owner file is always loaded (fail closed), then
- * the owner-config/rename policy half. Cancels a Jumi-owned schedule when
- * denied. Never throws.
+ * the owner-config repository rule. Settings renames are not intercepted
+ * here: the caller handles them exactly like settings edits (strict-
+ * refresh preserve, cancellation, and note). Cancels a Jumi-owned
+ * schedule when denied. Never throws.
  */
 async function checkRestoreOwnerGate(opts: {
   api: GateApi;
@@ -163,7 +165,7 @@ async function checkRestoreOwnerGate(opts: {
     }
     return { denied: true, policyDenied: true };
   }
-  if (isOwnerConfigRepo(opts.owner, opts.repo) || isRenameAway(opts.files)) {
+  if (isOwnerConfigRepo(opts.owner, opts.repo)) {
     await cancelOwnedScheduleForBlockedPull(opts.api, opts.owner, opts.repo, opts.prNumber, opts.log);
     return { denied: true, policyDenied: true };
   }

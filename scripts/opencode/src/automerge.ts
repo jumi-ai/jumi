@@ -8,6 +8,7 @@ import {
   prBaseRefOf,
   resolveLabelNames,
 } from "./automerge_decision.ts";
+import { classifyAutomergeFileEvidence } from "./automerge_file_evidence.ts";
 import { shouldPreservePersonsGiteaNoAutomergeSchedule } from "./automerge_gitea_preserve.ts";
 import { excludedFilenames, isAutomergeLabelAdmitted, isAutomergeOptedIn } from "./automerge_label_admission.ts";
 import {
@@ -36,7 +37,7 @@ import {
   applyScheduleOwnerGate,
   cancelForUnreadableFiles,
 } from "./owner_automerge.ts";
-import { type OwnerGateInput, ownerGateFields } from "./owner_gate.ts";
+import { cancelOwnedScheduleForBlockedPull, type OwnerGateInput, ownerGateFields } from "./owner_gate.ts";
 import { effectiveTrustedSenderLoginsWithOwner, loadOwnerTrustedSenders } from "./owner_trust.ts";
 import type { Forge } from "./ports.ts";
 import { runRecordedPush } from "./push_confirm.ts";
@@ -48,7 +49,6 @@ import {
   isOwnerFileUnreadableError,
   isRepoUnreadableMergedLoad,
   isReviewLastEnabled,
-  prTouchesRepoSettings,
   REPO_SETTINGS_PATH,
   type RepoSettingsLoad,
   repoMode,
@@ -740,7 +740,10 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
   }
 
   const files = await loadPrFiles(api, input.owner, input.repo, input.prNumber, log);
-  if (files === undefined) {
+  const evidence = files === undefined ? undefined : classifyAutomergeFileEvidence(files);
+  // Unresolved rename evidence is unreadable evidence: refuse, cancel once,
+  // and post the unreadable-files note exactly like a failed file read.
+  if (files === undefined || evidence?.unreadable) {
     await cancelForUnreadableFiles(api, input.owner, input.repo, input.prNumber, log);
     log(`automerge pull files unreadable for ${input.owner}/${input.repo}#${input.prNumber}: failing closed`);
     await postAutomergeNote(
@@ -753,13 +756,8 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
     );
     return { scheduled: false };
   }
-  if (prTouchesRepoSettings(files)) {
-    log(`automerge skipped for ${input.owner}/${input.repo}#${input.prNumber}: pull changes ${REPO_SETTINGS_PATH}`);
-    await postAutomergeNote(api, input.owner, input.repo, input.prNumber, input.botUsername, touchedSettingsNote());
-    return { scheduled: false };
-  }
-  if (
-    await applyScheduleOwnerGate({
+  const applyOwnerGate = () =>
+    applyScheduleOwnerGate({
       api,
       owner: input.owner,
       repo: input.repo,
@@ -769,9 +767,24 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
       gate: input,
       log,
       postAutoNote: (b) => postAutomergeNote(api, input.owner, input.repo, input.prNumber, input.botUsername, b),
-    })
-  )
+    });
+  // Readable settings renames go through the owner gate first (owner denial
+  // and the owner-config repository rule win), then refuse with an
+  // attempted cancellation and the settings-change note. Plain settings
+  // edits keep their existing early note with no cancellation.
+  if (evidence?.hasSettingsRename) {
+    if (await applyOwnerGate()) return { scheduled: false };
+    log(`automerge skipped for ${input.owner}/${input.repo}#${input.prNumber}: pull changes ${REPO_SETTINGS_PATH}`);
+    await cancelOwnedScheduleForBlockedPull(api, input.owner, input.repo, input.prNumber, log);
+    await postAutomergeNote(api, input.owner, input.repo, input.prNumber, input.botUsername, touchedSettingsNote());
     return { scheduled: false };
+  }
+  if (evidence?.hasPlainSettingsTouch) {
+    log(`automerge skipped for ${input.owner}/${input.repo}#${input.prNumber}: pull changes ${REPO_SETTINGS_PATH}`);
+    await postAutomergeNote(api, input.owner, input.repo, input.prNumber, input.botUsername, touchedSettingsNote());
+    return { scheduled: false };
+  }
+  if (await applyOwnerGate()) return { scheduled: false };
 
   let settings: RepoSettingsLoad;
   let policyTrusted: readonly string[] | undefined;
@@ -1296,6 +1309,15 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
   // further forge calls.
   if (forgeCapabilities(input.forgeKind).readableAutoMergeSchedule && !input.wasScheduled) return;
   const files = await loadPrFiles(noteApi, input.owner, input.repo, input.prNumber, log);
+  const evidence = files === undefined ? undefined : classifyAutomergeFileEvidence(files);
+  // Unresolved rename evidence takes the unreadable-files path inside
+  // `applyRestoreFileGates` (owner-denial note when applicable, otherwise
+  // silent, one cancellation, no strict-refresh exception). Fresh evidence
+  // is read on a later normal evaluation; nothing is latched here.
+  const readableFiles = files === undefined || evidence?.unreadable ? undefined : files;
+  if (evidence?.unreadable) {
+    log(`automerge pull files unreadable for ${input.owner}/${input.repo}#${input.prNumber}: failing closed`);
+  }
   if (
     await applyRestoreFileGates({
       api: noteApi,
@@ -1303,15 +1325,16 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
       repo: input.repo,
       prNumber: input.prNumber,
       botUsername: input.botUsername,
-      files: files as Array<{ filename: string; previous_filename?: string }> | undefined,
+      files: readableFiles as Array<{ filename: string; previous_filename?: string }> | undefined,
       gate: input,
       log,
     })
   )
     return;
   // `applyRestoreFileGates` above returns true for unreadable files, so
-  // `files` is defined from here on.
-  if (prTouchesRepoSettings(files as Array<{ filename: string; previous_filename?: string }>)) {
+  // `files` is defined from here on. Settings renames (to or from the root
+  // settings file) are handled exactly like plain settings edits below.
+  if (evidence?.touchesSettings) {
     if (forgeCapabilities(input.forgeKind).readableAutoMergeSchedule) {
       if (input.strictRefreshMergeOnly === true) {
         const preserve = await shouldPreservePersonsSettingsSchedule({

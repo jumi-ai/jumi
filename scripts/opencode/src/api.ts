@@ -152,8 +152,13 @@ function toComment(comment: GiteaComment): Comment {
 }
 
 function toPullFile(file: GiteaPRFile): PullFile {
+  const previous =
+    typeof file.previous_filename === "string" && file.previous_filename.trim() !== ""
+      ? file.previous_filename
+      : undefined;
   return {
     filename: file.filename,
+    ...(previous !== undefined ? { previous_filename: previous } : {}),
     status: file.status,
     additions: file.additions,
     deletions: file.deletions,

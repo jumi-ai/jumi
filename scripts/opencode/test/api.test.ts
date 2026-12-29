@@ -31,6 +31,37 @@ describe("GiteaAPI", () => {
     expect(urls[1]).toContain("&page=2");
   });
 
+  test("getPRFiles preserves previous_filename on a Gitea rename payload with all three fields", async () => {
+    globalThis.fetch = (async () =>
+      Response.json([
+        {
+          filename: "renamed.yml",
+          previous_filename: ".jumi.yml",
+          status: "renamed",
+          additions: 0,
+          deletions: 0,
+          changes: 0,
+        },
+        { filename: "dest.yml", status: "renamed", additions: 0, deletions: 0, changes: 0 },
+        { filename: "src/app.ts", status: "modified", additions: 1, deletions: 1, changes: 2 },
+        { filename: "blank.yml", previous_filename: " ", status: "renamed", additions: 0, deletions: 0, changes: 0 },
+        { filename: "num.yml", previous_filename: 42, status: "renamed", additions: 0, deletions: 0, changes: 0 },
+      ])) as unknown as typeof fetch;
+    const api = new GiteaAPI("https://gitea.example.test", "token-1");
+    const files = await api.getPRFiles("owner", "repo", 7);
+    expect(files[0]).toEqual(
+      expect.objectContaining({ filename: "renamed.yml", previous_filename: ".jumi.yml", status: "renamed" })
+    );
+    expect(files[1]?.previous_filename).toBeUndefined();
+    expect(files[1] && "previous_filename" in files[1]).toBe(false);
+    // Ordinary edits keep the review-list shape and need no source path.
+    expect(files[2]).toEqual(
+      expect.objectContaining({ filename: "src/app.ts", status: "modified", additions: 1, deletions: 1, changes: 2 })
+    );
+    expect(files[3]?.previous_filename).toBeUndefined();
+    expect(files[4]?.previous_filename).toBeUndefined();
+  });
+
   test("creates and updates issue comments", async () => {
     const requests: Array<{ url: string; method: string; body: string | undefined }> = [];
     globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
