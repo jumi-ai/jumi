@@ -1465,6 +1465,24 @@ describe("durable escalation handoff (issue #1497)", () => {
     expect(await cancelled.escalations.listCoverage({ owner: OWNER, repo: REPO, prNumber: PR, headSha: HEAD })).toEqual(
       []
     );
+
+    const cancelledHeld = new MemoryReviewJobStore();
+    const heldAdmitted = await seedClaim(cancelledHeld, { check: "build" });
+    if (heldAdmitted.status !== "admitted") throw new Error("expected admission");
+    await cancelledHeld.escalations.settleClaim({
+      owner: OWNER,
+      repo: REPO,
+      prNumber: PR,
+      headSha: HEAD,
+      reviewJobId: heldAdmitted.reviewJobId,
+      outcome: "hold",
+    });
+    await cancelledHeld.cancelQueuedForPull(OWNER, REPO, PR);
+    expect(
+      await cancelledHeld.escalations.listCoverage({ owner: OWNER, repo: REPO, prNumber: PR, headSha: HEAD })
+    ).toEqual([]);
+    const readmitted = await seedClaim(cancelledHeld, { check: "build", leaseToken: "seed-worker-2" });
+    expect(readmitted).toMatchObject({ status: "admitted", created: true });
   });
 
   test("live and recovered publication agree on pending-hold retention and failure release", async () => {

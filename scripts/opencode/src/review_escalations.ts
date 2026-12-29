@@ -763,6 +763,7 @@ export class PgEscalationClaimStore implements EscalationClaimStore {
            WHERE e.owner = $1 AND e.repo = $2 AND e.pr_number = $3 AND e.head_sha = $4 AND e.check_name = $5
              AND e.state IN ('active', 'held')
              AND COALESCE(l.generation, 0) = e.generation
+             AND r.state <> 'cancelled'
              AND (e.state = 'held' OR r.state IN ('queued', 'leased'))
            LIMIT 1`,
           [input.owner, input.repo, input.prNumber, input.headSha, check]

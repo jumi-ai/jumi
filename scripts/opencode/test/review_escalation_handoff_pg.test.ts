@@ -478,4 +478,50 @@ describePg("escalation claims against real postgres", () => {
     expect(coverage).toHaveLength(1);
     expect(coverage[0]?.reason).toBe("running evidence");
   });
+
+  test("a held claim on a cancelled row does not block a fresh admission", async () => {
+    const fence = await leaseClaimWorker();
+    const coverageInput = { owner: OWNER, repo: REPO, prNumber: PR, headSha: HEAD };
+    const admitted = await store.escalations.admitEscalationReview({
+      fence,
+      owner: OWNER,
+      repo: REPO,
+      prNumber: PR,
+      issueNumber: ISSUE,
+      headSha: HEAD,
+      check: "build",
+      reason: "held then cancelled",
+    });
+    if (admitted.status !== "admitted") throw new Error("expected admission");
+    await store.escalations.settleClaim({
+      ...coverageInput,
+      reviewJobId: admitted.reviewJobId,
+      outcome: "hold",
+    });
+    expect((await store.escalations.listCoverage(coverageInput))[0]?.state).toBe("held");
+    expect(await store.cancelQueuedForPull(OWNER, REPO, PR)).toBe(1);
+    expect((await rawReviewRow(admitted.reviewJobId)).state).toBe("cancelled");
+    expect(await store.escalations.listCoverage(coverageInput)).toEqual([]);
+
+    const fresh = await store.escalations.admitEscalationReview({
+      fence,
+      owner: OWNER,
+      repo: REPO,
+      prNumber: PR,
+      issueNumber: ISSUE,
+      headSha: HEAD,
+      check: "build",
+      reason: "fresh after cancelled held claim",
+    });
+    expect(fresh).toMatchObject({ status: "admitted", created: true });
+    if (fresh.status !== "admitted") throw new Error("expected fresh admission");
+    expect(fresh.reviewJobId).not.toBe(admitted.reviewJobId);
+    const coverage = await store.escalations.listCoverage(coverageInput);
+    expect(coverage).toHaveLength(1);
+    expect(coverage[0]).toMatchObject({
+      reviewJobId: fresh.reviewJobId,
+      reason: "fresh after cancelled held claim",
+      state: "active",
+    });
+  });
 });
