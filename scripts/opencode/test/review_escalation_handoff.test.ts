@@ -3,6 +3,7 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { implementFollowUp } from "../src/followup.ts";
 import { forgePreset, makeIssueApi, makeReviewApi } from "../src/forge_fake.ts";
+import { encodePiFinalRetryMarker } from "../src/pi_final_retry.ts";
 import type { PiJobSeams } from "../src/pi_jobs.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import type { IssueApi, ReviewApi } from "../src/ports.ts";
@@ -1650,6 +1651,90 @@ describe("durable escalation handoff (issue #1497)", () => {
     ).toEqual([]);
     const readmitted = await seedClaim(cancelledHeld, { check: "build", leaseToken: "seed-worker-2" });
     expect(readmitted).toMatchObject({ status: "admitted", created: true });
+  });
+
+  test("a parked final-retry body-only row with an active claim runs the reviewer on red CI", async () => {
+    await withTempDirs(
+      ["jumi-fr-home-", "jumi-fr-work-", "jumi-fr-bare-", "jumi-fr-seed-"],
+      async (home, work, bare, seed) => {
+        const store = new MemoryReviewJobStore();
+        HEAD = await seedBare(bare!, seed!);
+        git(process.cwd(), ["clone", "-q", bare!, work!]);
+        git(work!, ["checkout", "-qB", "feature", "origin/feature"]);
+        const reason = "upstream suite broken on base too; pin 2.4.21 or hold";
+        const admitted = await seedClaim(store, { check: "build", reason });
+        if (admitted.status !== "admitted") throw new Error("expected admission");
+        const reviewRow = store.rows.find((row) => row.id === admitted.reviewJobId);
+        if (!reviewRow) throw new Error("expected review row");
+        expect(reviewRow.delivery).toBe(`followup-body-${PR}-${HEAD}`);
+        const now = Date.now();
+        const leased = await store.lease("park-engine", 60_000, new Date(now), ["review"]);
+        expect(leased?.id).toBe(reviewRow.id);
+        const marker = encodePiFinalRetryMarker({
+          phase: "pending",
+          count: 8,
+          firstFailAt: now - 60_000,
+          dueAt: now - 1,
+          latestAt: now + 60_000,
+          status: 503,
+          cause: "provider HTTP 503",
+        });
+        expect(
+          await store.requeueInfra(reviewRow.id, "park-engine", 0, marker, new Date(now), null, {
+            harnessMode: "pi",
+          })
+        ).toBe(true);
+
+        // The due gate reads green sibling CI, then the review's own live
+        // inspection sees the same head red: the admitted claim must supply
+        // the body-only action so the delayed attempt runs instead of skipping.
+        const review = reviewApi("github");
+        const green = [{ id: 1, context: "build", state: "success", status: "success", description: "build passed" }];
+        let statusReads = 0;
+        review.api.listCommitStatuses = async () => {
+          statusReads++;
+          return (statusReads === 1 ? green : [redStatus("github")]) as never;
+        };
+        const result = await runPiReviewTick({
+          store,
+          home: home!,
+          work: work!,
+          api: review,
+          steps: [
+            {
+              tool: "jumi_add_finding",
+              args: {
+                path: "a.txt",
+                line: 1,
+                severity: "question",
+                title: "maintainer choice",
+                body: "Pin or hold the upstream failure?",
+                needs_maintainer: true,
+              },
+            },
+            { tool: "jumi_set_verdict", args: { state: "success" } },
+          ],
+        });
+        expect(result.tick).toBe("processed");
+        expect(statusReads).toBeGreaterThan(1);
+        expect(result.captured.length).toBeGreaterThan(0);
+        expect(result.captured[0]).toContain("build");
+        expect(result.captured[0]).toContain(reason);
+        expect(review.statuses.at(-1)).toMatchObject({
+          state: "pending",
+          description: "waiting on maintainer: 1 question",
+        });
+        expect(store.rows.find((row) => row.id === reviewRow.id)?.state).toBe("succeeded");
+        const held = await store.escalations.listCoverage({
+          owner: OWNER,
+          repo: REPO,
+          prNumber: PR,
+          headSha: HEAD,
+        });
+        expect(held).toHaveLength(1);
+        expect(held[0]?.state).toBe("held");
+      }
+    );
   });
 
   test("live and recovered publication agree on pending-hold retention and failure release", async () => {
