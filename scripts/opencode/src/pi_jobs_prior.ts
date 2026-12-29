@@ -1,3 +1,4 @@
+import { buildPiReviewRecentSummary } from "./pi_review_recent.ts";
 import type { ReviewApi } from "./ports.ts";
 import type {
   AttributablePrior,
@@ -18,8 +19,9 @@ function piMarkerFor(owner: string, repo: string, prNumber: number): string {
 /**
  * Load the previous Jumi review context for a Pi re-review: the latest
  * eligible findings (verified keys where the signed block verifies, else
- * free-text), the distinct completed model round count, and the recorded
- * worker answers attributed to one eligible prior each.
+ * free-text), the distinct completed model round count, the recorded
+ * worker answers attributed to one eligible prior each, and the optional
+ * bounded recent-changes summary built from local git history.
  *
  * All reads are fail-open: an unreadable forge list, an unverifiable block,
  * or an unavailable ledger read yields a review without that context, never
@@ -50,15 +52,18 @@ export async function loadPiReviewPriorContext(opts: {
   verified: boolean;
   reviewRound: number;
   previousReviewBody?: string;
+  recentChangesSummary?: string;
   prComments: import("./ports.ts").Comment[];
 }> {
   const log = opts.log ?? (() => undefined);
   const marker = piMarkerFor(opts.owner, opts.repo, opts.prNumber);
   let comments: import("./ports.ts").Comment[] = [];
+  let commentsRead = false;
   let reviews: import("./ports.ts").PullReview[] | undefined;
   let inlines: import("./ports.ts").InlineComment[] = [];
   try {
     comments = await opts.api.listIssueComments(opts.owner, opts.repo, opts.prNumber);
+    commentsRead = true;
   } catch (err) {
     log(`pi priors unavailable (comments): ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -177,12 +182,31 @@ export async function loadPiReviewPriorContext(opts: {
       // Unavailable response read: review without that context.
     }
   }
+  let recentChangesSummary: string | undefined;
+  if (commentsRead && reviews !== undefined) {
+    try {
+      recentChangesSummary = await buildPiReviewRecentSummary({
+        comments,
+        reviews,
+        botUsername: opts.botUsername,
+        marker,
+        prFilenames: opts.prFilenames,
+        git: opts.git,
+        cwd: opts.cwd,
+        env: opts.env,
+        log,
+      });
+    } catch (err) {
+      log(`pi recent changes summary unavailable: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
   return {
     keyedPriors,
     previousFindings,
     ...(previousSha ? { previousSha } : {}),
     verified,
     reviewRound,
+    ...(recentChangesSummary ? { recentChangesSummary } : {}),
     prComments: comments,
   };
 }

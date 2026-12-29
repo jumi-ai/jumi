@@ -1012,7 +1012,8 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       opts.headSha,
       files,
       noCiNote,
-      ciResultsForPrompt(opts.headSha, ciChecks, ciPendingOptional)
+      ciResultsForPrompt(opts.headSha, ciChecks, ciPendingOptional),
+      priorContext.recentChangesSummary
     )}${piScopeAddition}`;
     const role: PiAttemptRole = "review";
     const creditObservations: PiJobCreditExhaustedObservation[] = [];

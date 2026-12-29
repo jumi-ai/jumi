@@ -18,12 +18,15 @@ Do not raise an objection based solely on a preference, or on ambiguity in wordi
 Check each supplied, PR-verifiable acceptance item against the whole PR: a demonstrably missing required test still warrants an ordinary 🟡 quoting that item and explaining the omission, subject to the existing explicit-deferral and maintainer-only exceptions. When progress needs a genuine maintainer decision, present the options through the existing question tool with needs_maintainer: true.
 Apply this with whatever context is available. Missing PR body, unavailable working-issue scope, or absent base rules create no new error, retry, or inferred requirement; independently reachable defects can still qualify.`;
 
+const PI_REVIEW_RECENT_CHANGES_GUIDANCE = `First look at the diff summary of the whole pull request against its target in the checkout, then use the recent changes and earlier findings to decide where to look closely. Assess the entire pull request and its acceptance items before giving a verdict. Report real defects in earlier changes of the pull request under the same severity and proof rules; leave out existing behaviour the pull request does not change. Failures it exposes or makes worse, and unmet acceptance items, are still reported. Check a change against the pull request's own diff before attributing it to the pull request, especially after a base merge.`;
+
 export function piReviewPrompt(
   pr: Pull,
   headSha: string,
   files: readonly { filename: string }[],
   noCiNote?: string,
-  ciResults?: PROpenedPromptOptions["ciResults"]
+  ciResults?: PROpenedPromptOptions["ciResults"],
+  recentChangesSummary?: string
 ): string {
   const names = files.map((file) => file.filename).slice(0, 200);
   // The checks the job already inspected on this head, in the same
@@ -31,13 +34,18 @@ export function piReviewPrompt(
   // the legacy reviewer receives. No checks render no block; the no-CI
   // note above covers that case. Job logs never enter this prompt.
   const ciBlock = ciResults ? formatCiResults(ciResults.headSha, ciResults.checks, ciResults.pendingOptional) : "";
+  const recentBlock = recentChangesSummary
+    ? `\nRecent changes since the last Jumi review (optional hint; it may be incomplete and after a base merge may include base-branch edits):\n${recentChangesSummary}\n${PI_REVIEW_RECENT_CHANGES_GUIDANCE}\n`
+    : "";
   return (
     `Review pull request #${pr.number} "${pr.title}" at head ${headSha}.\n` +
     `Base: ${pr.base.ref}, head branch: ${pr.head.ref}.\n` +
     `PR body:\n${(pr.body ?? "").slice(0, 4000)}\n` +
     `Changed files (${names.length}):\n${names.join("\n")}\n` +
+    `The checkout holds the whole pull request against its target: start from the diff summary of the whole pull request against its target in the checkout (for example \`git diff --stat jumi/target...HEAD\`), and assess the entire pull request and its acceptance items before giving a verdict.\n` +
     (noCiNote ? `${noCiNote}\n` : "") +
     (ciBlock ? `${ciBlock}\n${CI_RESULTS_GUIDANCE}\n` : "") +
+    recentBlock +
     `Record one finding per issue through jumi_add_finding (path must be a changed file, line in the diff hunks) ` +
     `and exactly one verdict through jumi_set_verdict. Do not write files to record the verdict.\n` +
     `<review-rubric>\n${REVIEW_RUBRIC}\n</review-rubric>\n` +
