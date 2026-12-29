@@ -196,8 +196,10 @@ export async function prepareQuotaRuntime(input: PrepareQuotaRuntimeInput): Prom
           for (const reading of persisted) store.restore(reading);
         }
       : undefined);
+  // Without a cap the snapshot can never rest a runner, so skip the spend
+  // lookup (and its clock read) entirely.
   const refreshSpend =
-    typeof ledger.getApiKeyMonthlySpend === "function"
+    apiKeyCapUsd != null && typeof ledger.getApiKeyMonthlySpend === "function"
       ? async () => {
           const now = new Date(baseNow());
           const spent = await ledger.getApiKeyMonthlySpend?.(now);
