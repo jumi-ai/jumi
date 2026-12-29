@@ -22,10 +22,9 @@ type CarryEvaluation =
  *
  * Pi-only options extend the legacy gate without changing its defaults:
  * `targetTipSha` constrains the merge's second parent to the recorded target
- * tip, `pullRenamed`/`strictRenames`/`requirePullFiles`/`useNoRenames` add the
- * rename and proof guards, `label` prefixes the git-half log lines, and
- * `redeliverCarried` republishes an already-carried head instead of refusing
- * it as already reviewed.
+ * tip, `pullRenamed`/`strictRenames`/`useNoRenames` add the rename guards,
+ * `label` prefixes the git-half log lines, and `redeliverCarried` republishes
+ * an already-carried head instead of refusing it as already reviewed.
  */
 export async function evaluateCarry(opts: {
   comments: readonly Comment[];
@@ -48,8 +47,6 @@ export async function evaluateCarry(opts: {
   pullRenamed?: boolean;
   /** When true, a rename score in the merge diff declines as ambiguous (Pi path). */
   strictRenames?: boolean;
-  /** When true, an empty PR file list declines as incomplete proof (Pi path). */
-  requirePullFiles?: boolean;
   /** When true, the merge diff passes `--no-renames` (Pi path). */
   useNoRenames?: boolean;
   /** Log prefix for the git half of the gate (`carry`, `pi carry`). */
@@ -104,7 +101,6 @@ export async function evaluateCarry(opts: {
     pullFilenames: opts.pullFilenames,
     ...(opts.pullRenamed !== undefined ? { pullRenamed: opts.pullRenamed } : {}),
     ...(opts.strictRenames !== undefined ? { strictRenames: opts.strictRenames } : {}),
-    ...(opts.requirePullFiles !== undefined ? { requirePullFiles: opts.requirePullFiles } : {}),
     ...(opts.useNoRenames !== undefined ? { useNoRenames: opts.useNoRenames } : {}),
     ...(opts.targetTipSha !== undefined ? { targetTipSha: opts.targetTipSha } : {}),
     ...(opts.label !== undefined ? { label: opts.label } : {}),
@@ -178,8 +174,6 @@ export async function tryCarryReview<T>(opts: {
   pullRenamed?: boolean;
   /** When true, a rename score in the merge diff declines as ambiguous (Pi path). */
   strictRenames?: boolean;
-  /** When true, an empty PR file list declines as incomplete proof (Pi path). */
-  requirePullFiles?: boolean;
   /** When true, the merge diff passes `--no-renames` (Pi path). */
   useNoRenames?: boolean;
   /** Log prefix for the git half of the gate (`carry`, `pi carry`). */

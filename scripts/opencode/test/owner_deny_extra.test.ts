@@ -240,7 +240,7 @@ describe("owner failed publish, carry and hold", () => {
           return MERGE;
         }
         if (args[0] === "merge-tree") return TREE;
-        if (args[0] === "diff" && args.includes("--name-only")) return "src/target.ts";
+        if (args[0] === "diff" && args.includes("--name-only")) return "src/target.ts\0";
         if (args[0] === "merge-base") return "";
         if (args[0] === "log") return "";
         if (args[0] === "diff") return "";
