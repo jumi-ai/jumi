@@ -1685,15 +1685,14 @@ describe("durable escalation handoff (issue #1497)", () => {
           })
         ).toBe(true);
 
-        // The due gate reads green sibling CI, then the review's own live
-        // inspection sees the same head red: the admitted claim must supply
-        // the body-only action so the delayed attempt runs instead of skipping.
+        // The due gate's own CI read is red on the same head: the row's own
+        // admitted claim must let the body-only attempt run instead of deferring
+        // or expiring without the reviewer, and the bypass carries the reason.
         const review = reviewApi("github");
-        const green = [{ id: 1, context: "build", state: "success", status: "success", description: "build passed" }];
         let statusReads = 0;
         review.api.listCommitStatuses = async () => {
           statusReads++;
-          return (statusReads === 1 ? green : [redStatus("github")]) as never;
+          return [redStatus("github")] as never;
         };
         const result = await runPiReviewTick({
           store,

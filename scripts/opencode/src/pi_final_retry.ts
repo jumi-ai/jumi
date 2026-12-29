@@ -21,10 +21,13 @@
  *   below before spending a review. Gates use live GitHub reads only.
  * - Confirmed closure/merge/head-change, loss of eligibility or a newer
  *   review settles without stale publication. Lookup failures, pending/red
- *   CI, empty success or missing fields defer five minutes. At expiry the
- *   row fails with its saved cause (`needs_kick` via the terminal failed
- *   row) only for a verified open and current head with green sibling CI;
- *   an unverifiable head settles instead so expiry never publishes stale.
+ *   CI, empty success or missing fields defer five minutes. A red check the
+ *   row's own admitted escalation claim covers still proceeds (and runs its
+ *   attempt past `latestAt` instead of expiring), so the escalated review
+ *   reaches the maintainer question. At expiry the row fails with its saved
+ *   cause (`needs_kick` via the terminal failed row) only for a verified open
+ *   and current head with green sibling CI; an unverifiable head settles
+ *   instead so expiry never publishes stale.
  * - The final start is durably consumed before inference. A clean run
  *   publishes its own verdict. Another 5xx ends failed + failure status on
  *   the still-current head. No fresh ladder.
@@ -33,6 +36,7 @@
 import type { PiAttemptStamp } from "./pi_attempt.ts";
 import { parseEffectiveInfraMarker } from "./pi_pool_hold.ts";
 import type { ReviewApi } from "./ports.ts";
+import { filterEscalationCoveredChecks } from "./review_escalations.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -235,7 +239,7 @@ function isNotFoundError(err: unknown): boolean {
 }
 
 export interface FinalRetryGateDeps {
-  store: Pick<ReviewJobStore, "get" | "listRowsForNumber">;
+  store: Pick<ReviewJobStore, "get" | "listRowsForNumber" | "escalations">;
   api: Pick<
     ReviewApi,
     "getPR" | "listCommitStatuses" | "listCheckRuns" | "listActionJobs" | "getRepo" | "getRepoFile"
@@ -250,14 +254,19 @@ export interface FinalRetryGateDeps {
 
 /**
  * Gate a due final-retry row before spending a model call. Only reads the
- * target when due (callers lease first). Returns `proceed` only on positive
- * green sibling CI for the exact live head; every lookup failure, pending
- * or red state, empty success or missing field defers; closure, merge, head
- * change, ineligibility or a newer review settles without publication.
- * Past `latestAt` the same verification runs first: `expired` is returned
- * only for a verified open and current head with green sibling CI, while
- * every otherwise-deferring (unverifiable) outcome settles so expiry never
- * publishes for a stale or unverified head.
+ * target when due (callers lease first). Returns `proceed` on positive green
+ * sibling CI for the exact live head, or when every failed check is covered
+ * by this row's own admitted escalation claim (matched by repository, pull,
+ * head and check) and the covered check is the only check or a green sibling
+ * exists; every lookup failure, pending or uncovered red state, empty
+ * success or missing field defers; closure, merge, head change,
+ * ineligibility or a newer review settles without publication. Past
+ * `latestAt` the same verification runs first: `expired` is returned only
+ * for a verified open and current head with green sibling CI and no covered
+ * red failure, while every otherwise-deferring (unverifiable) outcome settles
+ * so expiry never publishes for a stale or unverified head. A covered red
+ * failure still proceeds past `latestAt` so the admitted escalation attempt
+ * is never settled without its reviewer run.
  */
 export async function checkPiFinalRetryGates(deps: FinalRetryGateDeps): Promise<FinalRetryGate> {
   const { store, api, row, leasedBy, marker, nowMs } = deps;
@@ -357,11 +366,12 @@ export async function checkPiFinalRetryGates(deps: FinalRetryGateDeps): Promise<
     return defer("final-retry owner lookup failed");
   }
   // Positive green sibling CI on the exact live head under the existing CI
-  // policy. Jumi's own check is excluded inside the inspection. One empty
-  // source is fine when successful reads establish green elsewhere; an
-  // empty overall success, missing fields, any lookup failure (including
-  // partial data), a thrown lookup/ambiguous 404, or pending/red gating CI
-  // authorizes zero model calls.
+  // policy, or every failed check covered by this row's own admitted
+  // escalation claim. Jumi's own check is excluded inside the inspection.
+  // One empty source is fine when successful reads establish green
+  // elsewhere; an empty overall success, missing fields, any lookup failure
+  // (including partial data), a thrown lookup/ambiguous 404, or pending or
+  // uncovered red gating CI authorizes zero model calls.
   try {
     const { resolveCiGate, inspectCi } = await import("./ci.ts");
     const gate = await resolveCiGate(api as never, {
@@ -383,7 +393,27 @@ export async function checkPiFinalRetryGates(deps: FinalRetryGateDeps): Promise<
     if (inspection.lookupFailed) return defer("final-retry CI lookup failed");
     if (inspection.empty) return defer("final-retry CI empty");
     if (inspection.pending) return defer("CI still pending");
-    if (inspection.failed.length > 0) return defer("CI failed");
+    let admittedClaimCheck: string | undefined;
+    if (inspection.failed.length > 0) {
+      let claim: import("./review_escalations.ts").EscalationClaimRecord | undefined;
+      try {
+        claim = await store.escalations.findAdmittedClaim({
+          owner: row.owner,
+          repo: row.repo,
+          prNumber: row.prNumber,
+          headSha: liveHead,
+          reviewJobId: row.id,
+          failedNames: inspection.failed.map((check) => check.name),
+        });
+      } catch (err) {
+        log(`final-retry escalation coverage read failed row ${row.id}: ${errorMessage(err)}`);
+        return defer("final-retry escalation coverage failed");
+      }
+      if (!claim) return defer("CI failed");
+      const { remaining } = filterEscalationCoveredChecks(inspection.failed, [claim]);
+      if (remaining.length > 0) return defer("CI failed");
+      admittedClaimCheck = claim.check;
+    }
     const checks = inspection.checks ?? [];
     if (checks.length === 0) return defer("final-retry CI empty");
     const green = checks.some((check) => {
@@ -391,11 +421,15 @@ export async function checkPiFinalRetryGates(deps: FinalRetryGateDeps): Promise<
       const state = ((check as { state?: unknown }).state as string | undefined)?.toLowerCase?.() ?? "";
       return conclusion === "success" || conclusion === "neutral" || state === "success";
     });
-    if (!green) return defer("final-retry CI empty");
+    const coveredCheckIsOnly =
+      admittedClaimCheck !== undefined &&
+      filterEscalationCoveredChecks(checks, [{ check: admittedClaimCheck }]).remaining.length === 0;
+    if (!green && !coveredCheckIsOnly) return defer("final-retry CI empty");
     void numField;
     // Past expiry the verified-green head still fails with its saved cause
-    // (the tick's `expired` branch publishes); anything else settled above.
-    if (expired) return { action: "expired" };
+    // (the tick's `expired` branch publishes); a covered red failure still
+    // runs its admitted attempt, while anything else settled above.
+    if (expired && admittedClaimCheck === undefined) return { action: "expired" };
     return { action: "proceed" };
   } catch (err) {
     if (isNotFoundError(err)) return defer("final-retry CI lookup ambiguous");
