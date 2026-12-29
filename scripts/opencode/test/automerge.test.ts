@@ -345,6 +345,80 @@ describe("deployment-blocked automerge note", () => {
     expect(logs.filter((m) => m.includes("not in deployment allowlist"))).toHaveLength(1);
   });
 
+  test("switch off + invalid file + admitted default label still posts the deployment note", async () => {
+    const api = automergeApi();
+    api.getRepoFile = async (_owner: string, repo: string) => {
+      api.calls.push("getRepoFile");
+      if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "automerge: false\n" };
+      return { found: true, content: "automerge: [not valid\n" };
+    };
+    withAdmittedLabel(api);
+    const logs: string[] = [];
+    const result = await scheduleAutomergeForPr(
+      baseInput(api, { automergeEnabled: false, trustedSenderLogins: ["alice"], log: (m: string) => logs.push(m) })
+    );
+    expect(result).toEqual({ scheduled: false });
+    expect(api.notes).toHaveLength(1);
+    expect(api.notes[0]).toContain("JUMI_AUTOMERGE_ENABLED");
+    expect(logs.filter((m) => m.includes("deployment switch off"))).toHaveLength(1);
+  });
+
+  test("switch off + unreadable repo file + admitted default label still posts the deployment note", async () => {
+    const api = automergeApi();
+    api.getRepoFile = async (_owner: string, repo: string) => {
+      api.calls.push("getRepoFile");
+      if (repo === ".jumi" || repo === "jumi-config") return { found: false };
+      throw new Error("Gitea API GET contents/.jumi.yml -> 503: unavailable");
+    };
+    withAdmittedLabel(api);
+    const logs: string[] = [];
+    const result = await scheduleAutomergeForPr(
+      baseInput(api, { automergeEnabled: false, trustedSenderLogins: ["alice"], log: (m: string) => logs.push(m) })
+    );
+    expect(result).toEqual({ scheduled: false });
+    expect(api.notes).toHaveLength(1);
+    expect(api.notes[0]).toContain("JUMI_AUTOMERGE_ENABLED");
+    expect(logs.filter((m) => m.includes("deployment switch off"))).toHaveLength(1);
+  });
+
+  test("switch off + issue-only opt-in checks the issue timeline for labeller admission", async () => {
+    const api = automergeApi();
+    api.getRepoFile = async (_owner: string, repo: string) => {
+      api.calls.push("getRepoFile");
+      if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "automerge: false\n" };
+      return { found: true, content: "automerge: false\n" };
+    };
+    api.getPR = async (_o: string, _r: string, index: number) => {
+      api.calls.push("getPR");
+      return makePR({ number: index, labels: [] as never });
+    };
+    (api as unknown as Record<string, unknown>)["listIssueTimeline"] = async (
+      _o: string,
+      _r: string,
+      index: number
+    ) => {
+      api.calls.push("listIssueTimeline");
+      return index === 12 ? [{ event: "labeled", label: "automerge", actor: { login: "alice" } }] : [];
+    };
+    const logs: string[] = [];
+    const result = await scheduleAutomergeForPr(
+      baseInput(api, {
+        automergeEnabled: false,
+        trustedSenderLogins: ["alice"],
+        issueNumber: 12,
+        openingIssue: {
+          names: { automergeLabel: "automerge", noAutomergeLabel: "no-automerge" },
+          preference: "opt-in",
+        },
+        log: (m: string) => logs.push(m),
+      })
+    );
+    expect(result).toEqual({ scheduled: false });
+    expect(api.notes).toHaveLength(1);
+    expect(api.notes[0]).toContain("JUMI_AUTOMERGE_ENABLED");
+    expect(logs.filter((m) => m.includes("deployment switch off"))).toHaveLength(1);
+  });
+
   test("no note when file missing", async () => {
     const api = automergeApi();
     api.getRepoFile = async () => {

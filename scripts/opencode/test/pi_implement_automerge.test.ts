@@ -484,6 +484,35 @@ describe("pi implement arms auto-merge", () => {
     );
   });
 
+  test("issue opt-out with a failing label copy still publishes with the verification note and no arm", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        const fake = eligibleApi({ preset: "gitea", issueLabels: ["no-automerge"], prLabels: [] });
+        (fake.api as unknown as Record<string, unknown>)["addIssueLabel"] = async () => {
+          throw new Error("Gitea API POST /repos/kirmanak/demo/issues/11/labels → 503: unavailable");
+        };
+        const { tick, row } = await runImplementPublication({
+          preset: "gitea",
+          api: fake.api,
+          home: home!,
+          work: work!,
+          bare: bare!,
+          seed: seed!,
+        });
+        expect(tick).toBe("processed");
+        expect(row?.state).toBe("succeeded");
+        expect(fake.createdPrNumbers).toEqual([11]);
+        expect(fake.scheduled).toHaveLength(0);
+        expect(fake.notes).toHaveLength(1);
+        expect(fake.notes[0]).toContain("could not be verified");
+        expect(fake.notes[0]).toContain("check the PR");
+        expect(fake.notes[0]).not.toContain("jumi-automerge:refused");
+      }
+    );
+  });
+
   test("inherited no-automerge still publishes but does not arm", async () => {
     restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
