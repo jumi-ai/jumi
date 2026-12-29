@@ -338,7 +338,7 @@ describe("API-key monthly spend ledger", () => {
     // Cumulative 4 replaces both assumed costs (killed A and resumed B) exactly once.
     expect((await store.getApiKeyMonthlySpend(new Date(T0))).spentUsd).toBe(4);
     const woken = (await store.get(1))!;
-    expect(woken.leasedUntil).toBeNull();
+    expect(woken.leasedUntil).toBe(T0);
     expect(woken.state).toBe("queued");
   });
 
