@@ -15,7 +15,6 @@ import {
   escalationReviewNote,
   escalationsForHead,
   maybeRevokeRejectedEscalation,
-  queueEscalationReview,
   recordEscalation,
   rejectedEscalationBypassCheck,
   revokeEscalationForRejectedReview,
@@ -26,7 +25,9 @@ import {
 import { tryHandleEscalatedRedCi } from "../src/followup_escalation.ts";
 import { handlePiRedCiNoChanges } from "../src/pi_red_ci.ts";
 import { BODY_ONLY_REVIEW_ACTION } from "../src/review.ts";
+import { MemoryReviewJobStore, WORKER_JOB_KINDS } from "../src/review_jobs.ts";
 import { skipLatchesFor } from "../src/skip_latches.ts";
+import { makeIssueJob } from "./fixtures.ts";
 import { withDirs } from "./harness/temp.ts";
 
 describe("red-CI body-only bypass needs a stored escalation", () => {
@@ -64,87 +65,112 @@ function failedCheck(name: string, jobId: number): FailedCheck {
   };
 }
 
+async function seedWorkerFence(store: MemoryReviewJobStore) {
+  await store.enqueueIssue(
+    makeIssueJob({
+      delivery: "worker-1",
+      owner: "o",
+      repo: "r",
+      issueNumber: 12,
+      prNumber: 127,
+      headSha: "headsha",
+      mode: "follow-up",
+    })
+  );
+  const worker = await store.lease("worker-1", 60_000, new Date(), WORKER_JOB_KINDS);
+  if (!worker) throw new Error("expected worker lease");
+  return { jobId: worker.id, leasedBy: "worker-1", generation: 0 };
+}
+
+function reviewRows(store: MemoryReviewJobStore) {
+  return store.rows.filter((row) => row.kind === "review");
+}
+
+function coverageFor(store: MemoryReviewJobStore) {
+  return store.escalations.listCoverage({ owner: "o", repo: "r", prNumber: 127, headSha: "headsha" });
+}
+
 describe("single-check escalation leaves other red checks on the rerun/stuck path", () => {
   test("legacy: matched check is recorded while the other check stays remaining", async () => {
-    await withDirs(async (home) => {
-      const redChecks = [failedCheck("build", 9), failedCheck("lint", 10)];
-      const queued: unknown[] = [];
-      const stickies: string[] = [];
-      let attempts = 0;
-      let destroyed = false;
-      const outcome = await tryHandleEscalatedRedCi({
-        redChecks,
-        escalation: { check: "build", reason: "upstream Koin crash; hold or pin 2.4.21" },
-        isCleanBaseMergeOnly: false,
-        home,
-        owner: "o",
-        repo: "r",
-        issueNumber: 12,
-        prNumber: 127,
-        headSha: "headsha",
-        sha: "headsha",
-        reviewQueue: { enqueue: async (job: unknown) => void queued.push(job) },
-        latches: skipLatchesFor({ home }),
-        redact: (value) => value,
-        log: () => undefined,
-        sticky: async (body) => void stickies.push(body),
-        recordAttempt: async () => void attempts++,
-        destroyWorkspace: async () => {
-          destroyed = true;
-        },
-        refreshBody: async () => undefined,
-        refreshTitle: async () => undefined,
-      });
-      // The escalation is recorded and the review queued, but the round is
-      // not finished: the non-escalated check still needs rerun/stuck.
-      expect(outcome.escalated).toBe(true);
-      expect(outcome.remaining.map((check) => check.name)).toEqual(["lint"]);
-      expect(outcome.escalationSticky).toContain("build");
-      expect(queued).toHaveLength(1);
-      expect(stickies).toHaveLength(0);
-      expect(attempts).toBe(0);
-      expect(destroyed).toBe(false);
+    const store = new MemoryReviewJobStore();
+    const fence = await seedWorkerFence(store);
+    const redChecks = [failedCheck("build", 9), failedCheck("lint", 10)];
+    const stickies: string[] = [];
+    let attempts = 0;
+    let destroyed = false;
+    const outcome = await tryHandleEscalatedRedCi({
+      redChecks,
+      escalation: { check: "build", reason: "upstream Koin crash; hold or pin 2.4.21" },
+      isCleanBaseMergeOnly: false,
+      owner: "o",
+      repo: "r",
+      issueNumber: 12,
+      prNumber: 127,
+      headSha: "headsha",
+      sha: "headsha",
+      reviewQueue: store,
+      fence,
+      redact: (value) => value,
+      log: () => undefined,
+      sticky: async (body) => void stickies.push(body),
+      recordAttempt: async () => void attempts++,
+      destroyWorkspace: async () => {
+        destroyed = true;
+      },
+      refreshBody: async () => undefined,
+      refreshTitle: async () => undefined,
     });
+    // The claim is admitted and the review queued, but the round is not
+    // finished: the non-escalated check still needs rerun/stuck.
+    expect(outcome.escalated).toBe(true);
+    expect(outcome.remaining.map((check) => check.name)).toEqual(["lint"]);
+    expect(outcome.escalationSticky).toContain("build");
+    expect(reviewRows(store)).toHaveLength(1);
+    expect(reviewRows(store)[0]?.delivery).toBe("followup-body-127-headsha");
+    expect(await coverageFor(store)).toHaveLength(1);
+    expect(stickies).toHaveLength(0);
+    expect(attempts).toBe(0);
+    expect(destroyed).toBe(false);
   });
 
   test("legacy: escalation covering every red check finishes the round", async () => {
-    await withDirs(async (home) => {
-      const queued: unknown[] = [];
-      const stickies: string[] = [];
-      const outcome = await tryHandleEscalatedRedCi({
-        redChecks: [failedCheck("build", 9)],
-        escalation: { check: "build", reason: "upstream Koin crash; hold or pin 2.4.21" },
-        isCleanBaseMergeOnly: false,
-        home,
-        owner: "o",
-        repo: "r",
-        issueNumber: 12,
-        prNumber: 127,
-        headSha: "headsha",
-        sha: "headsha",
-        reviewQueue: { enqueue: async (job: unknown) => void queued.push(job) },
-        latches: skipLatchesFor({ home }),
-        redact: (value) => value,
-        log: () => undefined,
-        sticky: async (body) => void stickies.push(body),
-        recordAttempt: async () => undefined,
-        destroyWorkspace: async () => undefined,
-        refreshBody: async () => undefined,
-        refreshTitle: async () => undefined,
-      });
-      expect(outcome.escalated).toBe(true);
-      expect(outcome.remaining).toHaveLength(0);
-      expect(queued).toHaveLength(1);
-      expect(stickies).toHaveLength(1);
-      expect(stickies[0]).toContain("build");
+    const store = new MemoryReviewJobStore();
+    const fence = await seedWorkerFence(store);
+    const stickies: string[] = [];
+    const outcome = await tryHandleEscalatedRedCi({
+      redChecks: [failedCheck("build", 9)],
+      escalation: { check: "build", reason: "upstream Koin crash; hold or pin 2.4.21" },
+      isCleanBaseMergeOnly: false,
+      owner: "o",
+      repo: "r",
+      issueNumber: 12,
+      prNumber: 127,
+      headSha: "headsha",
+      sha: "headsha",
+      reviewQueue: store,
+      fence,
+      redact: (value) => value,
+      log: () => undefined,
+      sticky: async (body) => void stickies.push(body),
+      recordAttempt: async () => undefined,
+      destroyWorkspace: async () => undefined,
+      refreshBody: async () => undefined,
+      refreshTitle: async () => undefined,
     });
+    expect(outcome.escalated).toBe(true);
+    expect(outcome.remaining).toHaveLength(0);
+    expect(reviewRows(store)).toHaveLength(1);
+    expect(await coverageFor(store)).toHaveLength(1);
+    expect(stickies).toHaveLength(1);
+    expect(stickies[0]).toContain("build");
   });
 
   test("pi: non-escalated check still gets its automatic rerun in the same round", async () => {
     await withDirs(async (home) => {
+      const store = new MemoryReviewJobStore();
+      const fence = await seedWorkerFence(store);
       const rerunCalls: number[] = [];
       const stickies: string[] = [];
-      const queued: unknown[] = [];
       const api = {
         findStickyIssueComment: async () => undefined,
         createIssueComment: async (_o: string, _r: string, _i: number, body: string) => void stickies.push(body),
@@ -172,7 +198,8 @@ describe("single-check escalation leaves other red checks on the rerun/stuck pat
         autoRerunEnabled: true,
         noChangesReason: "nothing to fix",
         escalation: { check: "build", reason: "upstream Koin crash; hold or pin 2.4.21" },
-        reviewQueue: { enqueue: async (job: unknown) => void queued.push(job) },
+        reviewQueue: store,
+        fence,
         runnerLabel: undefined,
         publishSecrets: [],
         log: () => undefined,
@@ -180,7 +207,9 @@ describe("single-check escalation leaves other red checks on the rerun/stuck pat
       expect(result).toEqual({ status: "no-changes" });
       // Only the non-escalated check reruns; the escalated one is exempt.
       expect(rerunCalls).toEqual([10]);
-      expect(queued).toHaveLength(1);
+      expect(reviewRows(store)).toHaveLength(1);
+      expect(reviewRows(store)[0]?.delivery).toBe("followup-body-127-headsha");
+      expect(await coverageFor(store)).toHaveLength(1);
       // The single sticky mentions both the escalation and the rerun.
       expect(stickies).toHaveLength(1);
       expect(stickies[0]).toContain("build");
@@ -189,100 +218,90 @@ describe("single-check escalation leaves other red checks on the rerun/stuck pat
   });
 });
 
-describe("escalation review enqueue is fail-closed", () => {
-  test("queueEscalationReview throws when the queue is unavailable", async () => {
-    let logged = "";
+describe("escalation admission is fail-closed", () => {
+  test("legacy: missing claim store throws and leaves the check unhandled", async () => {
+    const stickies: string[] = [];
     let threw: unknown;
     try {
-      await queueEscalationReview(
-        undefined,
-        { owner: "o", repo: "r", prNumber: 127, headSha: "headsha" },
-        (message) => {
-          logged = message;
-        }
-      );
+      await tryHandleEscalatedRedCi({
+        redChecks: [failedCheck("build", 9)],
+        escalation: { check: "build", reason: "upstream Koin crash; hold or pin 2.4.21" },
+        isCleanBaseMergeOnly: false,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 127,
+        headSha: "headsha",
+        sha: "headsha",
+        reviewQueue: { enqueue: async () => undefined },
+        redact: (value) => value,
+        log: () => undefined,
+        sticky: async (body) => void stickies.push(body),
+        recordAttempt: async () => undefined,
+        destroyWorkspace: async () => undefined,
+        refreshBody: async () => undefined,
+        refreshTitle: async () => undefined,
+      });
     } catch (err) {
       threw = err;
     }
     expect(threw).toBeInstanceOf(Error);
-    expect(logged).toContain("queue unavailable");
+    expect((threw as Error).message).toContain("escalation admission requires");
+    expect(stickies).toHaveLength(0);
   });
 
-  test("queueEscalationReview throws when enqueue fails", async () => {
-    let logged = "";
+  test("legacy: admission failure throws after bounded retries and leaves the check unhandled", async () => {
+    const store = new MemoryReviewJobStore();
+    const fence = await seedWorkerFence(store);
+    let attempts = 0;
+    store.escalations.admitEscalationReview = async () => {
+      attempts++;
+      throw new Error("ledger down");
+    };
+    const stickies: string[] = [];
     let threw: unknown;
     try {
-      await queueEscalationReview(
-        {
-          enqueue: async () => {
-            throw new Error("db down");
-          },
-        },
-        { owner: "o", repo: "r", prNumber: 127, headSha: "headsha" },
-        (message) => {
-          logged = message;
-        }
-      );
+      await tryHandleEscalatedRedCi({
+        redChecks: [failedCheck("build", 9)],
+        escalation: { check: "build", reason: "upstream Koin crash; hold or pin 2.4.21" },
+        isCleanBaseMergeOnly: false,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 127,
+        headSha: "headsha",
+        sha: "headsha",
+        reviewQueue: store,
+        fence,
+        redact: (value) => value,
+        log: () => undefined,
+        sticky: async (body) => void stickies.push(body),
+        recordAttempt: async () => undefined,
+        destroyWorkspace: async () => undefined,
+        refreshBody: async () => undefined,
+        refreshTitle: async () => undefined,
+      });
     } catch (err) {
       threw = err;
     }
+    // Fail closed: no success outcome, no sticky, no claim or review row,
+    // and no handled mark, so the next round retries instead of sitting.
     expect(threw).toBeInstanceOf(Error);
-    expect(logged).toContain("db down");
+    expect(attempts).toBe(3);
+    expect(stickies).toHaveLength(0);
+    expect(reviewRows(store)).toHaveLength(0);
+    expect(await coverageFor(store)).toEqual([]);
+    const state = await readCiLatch(store.skipLatches, { owner: "o", repo: "r", issueNumber: 12 });
+    expect(state.handled.filter((entry) => entry.checkName === "build")).toHaveLength(0);
   });
 
-  test("legacy: enqueue failure throws and leaves the check unhandled", async () => {
+  test("pi: missing claim store throws instead of a silent no-changes sit", async () => {
     await withDirs(async (home) => {
-      const latches = skipLatchesFor({ home });
       const stickies: string[] = [];
-      let threw: unknown;
-      try {
-        await tryHandleEscalatedRedCi({
-          redChecks: [failedCheck("build", 9)],
-          escalation: { check: "build", reason: "upstream Koin crash; hold or pin 2.4.21" },
-          isCleanBaseMergeOnly: false,
-          home,
-          owner: "o",
-          repo: "r",
-          issueNumber: 12,
-          prNumber: 127,
-          headSha: "headsha",
-          sha: "headsha",
-          reviewQueue: {
-            enqueue: async () => {
-              throw new Error("db down");
-            },
-          },
-          latches,
-          redact: (value) => value,
-          log: () => undefined,
-          sticky: async (body) => void stickies.push(body),
-          recordAttempt: async () => undefined,
-          destroyWorkspace: async () => undefined,
-          refreshBody: async () => undefined,
-          refreshTitle: async () => undefined,
-        });
-      } catch (err) {
-        threw = err;
-      }
-      // Fail closed: no success outcome, no sticky, and neither the
-      // handled mark nor the stored escalation survives, so the next round
-      // retries instead of sitting (the snapshot filters unhandled by
-      // stored escalations alone).
-      expect(threw).toBeInstanceOf(Error);
-      expect(stickies).toHaveLength(0);
-      const state = await readCiLatch(latches, { owner: "o", repo: "r", issueNumber: 12 });
-      expect(state.handled.filter((entry) => entry.checkName === "build")).toHaveLength(0);
-      const stored = await escalationsForHead(latches, { owner: "o", repo: "r", issueNumber: 12 }, "headsha");
-      expect(stored).toHaveLength(0);
-    });
-  });
-
-  test("pi: enqueue failure throws instead of a silent no-changes sit", async () => {
-    await withDirs(async (home) => {
       const api = {
         findStickyIssueComment: async () => undefined,
-        createIssueComment: async () => undefined,
-        updateIssueComment: async () => undefined,
+        createIssueComment: async (_o: string, _r: string, _i: number, body: string) => void stickies.push(body),
+        updateIssueComment: async (_o: string, _r: string, _id: number, body: string) => void stickies.push(body),
       };
       let threw: unknown;
       try {
@@ -307,11 +326,7 @@ describe("escalation review enqueue is fail-closed", () => {
           autoRerunEnabled: true,
           noChangesReason: "nothing to fix",
           escalation: { check: "build", reason: "upstream Koin crash; hold or pin 2.4.21" },
-          reviewQueue: {
-            enqueue: async () => {
-              throw new Error("db down");
-            },
-          },
+          reviewQueue: { enqueue: async () => undefined },
           runnerLabel: undefined,
           publishSecrets: [],
           log: () => undefined,
@@ -320,14 +335,65 @@ describe("escalation review enqueue is fail-closed", () => {
         threw = err;
       }
       expect(threw).toBeInstanceOf(Error);
-      // The orphan escalation must not survive: it alone would filter the
-      // check out of unhandled in the next snapshot and sit silently.
-      const stored = await escalationsForHead(
-        skipLatchesFor({ home }),
-        { owner: "o", repo: "r", issueNumber: 12 },
-        "headsha"
-      );
-      expect(stored).toHaveLength(0);
+      expect((threw as Error).message).toContain("escalation admission requires");
+      expect(stickies).toHaveLength(0);
+    });
+  });
+
+  test("pi: admission failure throws after bounded retries instead of a silent no-changes sit", async () => {
+    await withDirs(async (home) => {
+      const store = new MemoryReviewJobStore();
+      const fence = await seedWorkerFence(store);
+      let attempts = 0;
+      store.escalations.admitEscalationReview = async () => {
+        attempts++;
+        throw new Error("ledger down");
+      };
+      const stickies: string[] = [];
+      const api = {
+        findStickyIssueComment: async () => undefined,
+        createIssueComment: async (_o: string, _r: string, _i: number, body: string) => void stickies.push(body),
+        updateIssueComment: async (_o: string, _r: string, _id: number, body: string) => void stickies.push(body),
+      };
+      let threw: unknown;
+      try {
+        await handlePiRedCiNoChanges({
+          api: api as never,
+          owner: "o",
+          repo: "r",
+          issueNumber: 12,
+          prNumber: 127,
+          headSha: "headsha",
+          home,
+          botUsername: "jumi",
+          ci: {
+            sha: "headsha",
+            pending: false,
+            failed: [failedCheck("build", 9)],
+            unhandled: [failedCheck("build", 9)],
+            empty: false,
+            checks: [],
+            pendingOptional: [],
+          },
+          autoRerunEnabled: true,
+          noChangesReason: "nothing to fix",
+          escalation: { check: "build", reason: "upstream Koin crash; hold or pin 2.4.21" },
+          reviewQueue: store,
+          fence,
+          runnerLabel: undefined,
+          publishSecrets: [],
+          log: () => undefined,
+        });
+      } catch (err) {
+        threw = err;
+      }
+      expect(threw).toBeInstanceOf(Error);
+      expect(attempts).toBe(3);
+      expect(stickies).toHaveLength(0);
+      expect(reviewRows(store)).toHaveLength(0);
+      expect(await coverageFor(store)).toEqual([]);
+      const state = await readCiLatch(store.skipLatches, { owner: "o", repo: "r", issueNumber: 12 });
+      expect(state.handled.filter((entry) => entry.checkName === "build")).toHaveLength(0);
     });
   });
 });

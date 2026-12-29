@@ -9,23 +9,18 @@
 // through to today's rerun/stuck handling, and a refused admission adds no
 // coverage or announcement and leaves every red check on that normal path.
 
-import { type FailedCheck, recordCiHandled } from "./ci.ts";
+import type { FailedCheck } from "./ci.ts";
+import { buildEscalationSticky, type EscalationReviewQueue, normalizeEscalationCheckName } from "./ci_escalation.ts";
 import {
-  buildEscalationSticky,
-  type EscalationReviewQueue,
-  normalizeEscalationCheckName,
-  queueEscalationReview,
-  recordEscalation,
-  removeEscalation,
-} from "./ci_escalation.ts";
-import { admitEscalationWithRetry, type WorkerEscalationFence } from "./review_escalations.ts";
-import type { SkipLatchStore } from "./skip_latches.ts";
+  admitEscalationWithRetry,
+  requireEscalationAdmission,
+  type WorkerEscalationFence,
+} from "./review_escalations.ts";
 
 export interface FollowupEscalationInput {
   redChecks: readonly FailedCheck[];
   escalation: { check: string; reason: string } | null | undefined;
   isCleanBaseMergeOnly: boolean;
-  home: string;
   owner: string;
   repo: string;
   issueNumber: number;
@@ -36,7 +31,6 @@ export interface FollowupEscalationInput {
   reviewQueue: EscalationReviewQueue | undefined;
   fence?: WorkerEscalationFence | undefined;
   excludedHandledChecks?: Set<string> | undefined;
-  latches: SkipLatchStore;
   redact: (value: string) => string;
   log: (message: string) => void;
   sticky: (body: string, index: number) => Promise<unknown>;
@@ -83,110 +77,37 @@ export async function tryHandleEscalatedRedCi(input: FollowupEscalationInput): P
   }
   input.log(`worker result: escalate from tool for ${escalation.check}`);
   const redactedEscalation = input.redact(escalation.reason);
-  const claimStore = input.reviewQueue?.escalations;
-  if (claimStore) {
-    if (!input.fence) throw new Error("escalation admission requires the current worker lease fence");
-    const admission = await admitEscalationWithRetry(
-      claimStore,
-      {
-        fence: input.fence,
-        owner: input.owner,
-        repo: input.repo,
-        prNumber: input.prNumber,
-        issueNumber: input.issueNumber,
-        headSha: input.headSha,
-        check: escalation.check,
-        reason: redactedEscalation,
-        ...(input.prUpdatedAt ? { prUpdatedAt: input.prUpdatedAt } : {}),
-      },
-      input.log
-    );
-    if (admission.status === "refused") {
-      input.log(
-        `escalation for \`${escalation.check}\` refused (${admission.why}): ${admission.message}; using normal red-CI handling`
-      );
-      return { escalated: false, remaining: [...redChecks] };
-    }
-    input.excludedHandledChecks?.add(admission.check.trim());
-    await input.refreshBody();
-    await input.refreshTitle();
-    const escalationSticky = buildEscalationSticky(admission.check, admission.reason);
-    const remaining = redChecks.filter((check) => !matched.includes(check));
-    if (remaining.length > 0) {
-      const rest = remaining.map((check) => `\`${check.name}\``).join(", ");
-      input.log(
-        `escalation covers \`${admission.check}\`; ${remaining.length} other red check(s) (${rest}) still need rerun/stuck handling`
-      );
-      return { escalated: true, remaining, escalationSticky };
-    }
-    await input.sticky(escalationSticky, input.prNumber);
-    await input.recordAttempt(input.sha);
-    await input.destroyWorkspace();
-    return { escalated: true, remaining: [] as FailedCheck[], escalationSticky };
-  }
-  const refreshedUpdatedAt = await input.refreshBody();
-  await input.refreshTitle();
-  const prUpdatedAt = refreshedUpdatedAt ?? input.prUpdatedAt;
-  await recordEscalation({
-    home: input.home,
-    owner: input.owner,
-    repo: input.repo,
-    issueNumber: input.issueNumber,
-    prNumber: input.prNumber,
-    sha: input.headSha,
-    check: escalation.check,
-    reason: redactedEscalation,
-    skipLatches: input.latches,
-  });
-  try {
-    await queueEscalationReview(
-      input.reviewQueue,
-      {
-        owner: input.owner,
-        repo: input.repo,
-        prNumber: input.prNumber,
-        headSha: input.headSha,
-        ...(prUpdatedAt ? { prUpdatedAt } : {}),
-      },
-      input.log
-    );
-  } catch (err) {
-    try {
-      await removeEscalation({
-        home: input.home,
-        owner: input.owner,
-        repo: input.repo,
-        issueNumber: input.issueNumber,
-        prNumber: input.prNumber,
-        sha: input.headSha,
-        check: escalation.check,
-        skipLatches: input.latches,
-      });
-    } catch {
-      /* Best effort: the enqueue error below is what the caller sees. */
-    }
-    throw err;
-  }
-  try {
-    await recordCiHandled({
-      home: input.home,
+  const { claimStore, fence } = requireEscalationAdmission(input.reviewQueue?.escalations, input.fence);
+  const admission = await admitEscalationWithRetry(
+    claimStore,
+    {
+      fence,
       owner: input.owner,
       repo: input.repo,
-      issueNumber: input.issueNumber,
       prNumber: input.prNumber,
-      sha: input.headSha,
-      checks: matched,
-      skipLatches: input.latches,
-    });
-  } catch {
-    /* Fail open: escalation still queues the review. */
+      issueNumber: input.issueNumber,
+      headSha: input.headSha,
+      check: escalation.check,
+      reason: redactedEscalation,
+      ...(input.prUpdatedAt ? { prUpdatedAt: input.prUpdatedAt } : {}),
+    },
+    input.log
+  );
+  if (admission.status === "refused") {
+    input.log(
+      `escalation for \`${escalation.check}\` refused (${admission.why}): ${admission.message}; using normal red-CI handling`
+    );
+    return { escalated: false, remaining: [...redChecks] };
   }
-  const escalationSticky = buildEscalationSticky(escalation.check, redactedEscalation);
+  input.excludedHandledChecks?.add(admission.check.trim());
+  await input.refreshBody();
+  await input.refreshTitle();
+  const escalationSticky = buildEscalationSticky(admission.check, admission.reason);
   const remaining = redChecks.filter((check) => !matched.includes(check));
   if (remaining.length > 0) {
     const rest = remaining.map((check) => `\`${check.name}\``).join(", ");
     input.log(
-      `escalation covers \`${escalation.check}\`; ${remaining.length} other red check(s) (${rest}) still need rerun/stuck handling`
+      `escalation covers \`${admission.check}\`; ${remaining.length} other red check(s) (${rest}) still need rerun/stuck handling`
     );
     return { escalated: true, remaining, escalationSticky };
   }

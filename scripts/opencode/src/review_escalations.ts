@@ -915,6 +915,20 @@ export class PgEscalationClaimStore implements EscalationClaimStore {
 }
 
 /**
+ * Require the shared escalation claim store and the current worker lease
+ * fence before attempting admission. Missing wiring fails closed rather than
+ * writing latch coverage that reviewers ignore.
+ */
+export function requireEscalationAdmission(
+  claimStore: EscalationClaimStore | undefined,
+  fence: WorkerEscalationFence | undefined
+): { claimStore: EscalationClaimStore; fence: WorkerEscalationFence } {
+  if (!claimStore) throw new Error("escalation admission requires the shared escalation claim store");
+  if (!fence) throw new Error("escalation admission requires the current worker lease fence");
+  return { claimStore, fence };
+}
+
+/**
  * Admit a worker escalation with bounded retry for an uncertain (non-fence)
  * failure. Fence rejections are never retried and report through the worker's
  * fence failure recorder; a refusal is returned immediately. The admission is

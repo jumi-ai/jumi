@@ -103,29 +103,6 @@ export async function recordEscalation(opts: {
   void opts.now;
 }
 
-export async function removeEscalation(opts: {
-  home: string;
-  owner: string;
-  repo: string;
-  issueNumber: number;
-  prNumber: number;
-  sha: string;
-  check: string;
-  skipLatches?: SkipLatchStore;
-}): Promise<void> {
-  const store = skipLatchesFor({ home: opts.home, ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}) });
-  const keys: SkipLatchKey[] = [{ owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber }];
-  if (opts.prNumber !== opts.issueNumber) keys.push({ owner: opts.owner, repo: opts.repo, issueNumber: opts.prNumber });
-  for (const key of keys) {
-    const raw = (await store.get(key)).ci;
-    const state = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-    const existing = escalationsFromCi(state);
-    const next = existing.filter((entry) => !(entry.sha === opts.sha.toLowerCase() && entry.check === opts.check));
-    if (next.length === existing.length) continue;
-    await store.put(key, { ci: { ...state, escalations: next } });
-  }
-}
-
 export function normalizeEscalationCheckName(name: string): string {
   return name.trim();
 }
@@ -344,41 +321,6 @@ export function shouldBypassCiFailedForReview(
 export interface EscalationReviewQueue {
   enqueue(job: ReviewJob): Promise<unknown> | unknown;
   escalations?: EscalationClaimStore;
-}
-
-/**
- * Queue one same-head followup-body review even when no Jumi review exists yet.
- * Fail-closed: a missing queue or an enqueue failure throws so callers never
- * record the check handled or report success with no review queued.
- */
-export async function queueEscalationReview(
-  reviewQueue: EscalationReviewQueue | undefined,
-  opts: { owner: string; repo: string; prNumber: number; headSha: string; prUpdatedAt?: string },
-  log: (message: string) => void
-): Promise<void> {
-  if (!reviewQueue) {
-    const message = `escalation review queue unavailable for ${opts.owner}/${opts.repo}#${opts.prNumber}`;
-    log(message);
-    throw new Error(message);
-  }
-  const job: ReviewJob = {
-    delivery: `followup-body-${opts.prNumber}-${opts.headSha}`,
-    owner: opts.owner,
-    repo: opts.repo,
-    prNumber: opts.prNumber,
-    action: BODY_ONLY_REVIEW_ACTION,
-    headSha: opts.headSha,
-    receivedAt: new Date().toISOString(),
-    ...(opts.prUpdatedAt ? { prUpdatedAt: opts.prUpdatedAt } : {}),
-  };
-  try {
-    await reviewQueue.enqueue(job);
-  } catch (err) {
-    const detail = (err as Error)?.message ?? String(err);
-    const message = `escalation review enqueue failed for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${detail}`;
-    log(message);
-    throw err instanceof Error ? err : new Error(message);
-  }
 }
 
 export function buildEscalationSticky(check: string, reason: string): string {
