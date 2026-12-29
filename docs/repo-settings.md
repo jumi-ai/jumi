@@ -445,6 +445,30 @@ Jumi pushes bring the file into the pull, or a rename to or from it), and a pull
 `jumi/opencode-review` status naming the error — the head copy is only ever checked,
 never applied.
 
+A Pi follow-up or conflict push runs only the cancellation half of those post-push
+file checks after its guarded Git publication lands, before later bookkeeping. It
+never enables, restores, or retries a schedule and stores no new state: the next
+eligible push reads fresh pull files, owner settings, and default-branch policy again.
+The check is skipped when deployment auto-merge is off or its repository allowlist
+excludes the repository, and it covers the pull request regardless of who authored it
+or enabled the schedule. On GitHub it evaluates only while the live pull reported by
+the publication guard has a pending request (`auto_merge` non-null maps to armed; a
+missing or null value returns silently); Gitea exposes no equivalent PR flag, so it
+evaluates regardless. Cancellation is attempted once, in this priority, for owner
+denial (whose owner note is still posted once, whether or not a schedule was removed),
+the owner settings repository, a missing or failed pull file list (including throws),
+unresolved rename evidence, a root `.jumi.yml` touch (a plain edit or a rename to or
+from it), or a default-branch `review_exclude` match. Successful empty file lists and
+ordinary files carry no file veto, and missing settings supply no patterns. When the
+pull file list is nonempty, an unknown default branch, invalid or unreadable settings
+(including throws and the marked owner fallback after an owner lookup failure) logs
+and attempts cancellation. Only a confirmed removal (`cancelAutoMerge` resolving true)
+for a known file veto earns a reason-specific sticky — the owner-settings-repository,
+settings-file, or excluded-files cancellation note, without claims about review
+coverage; false (absent, including a Gitea `DELETE /pulls/{index}/merge` 404) or a
+failed cancellation is logged and posts no such sticky, and unknown evidence alone
+gets no note. A check, cancellation, or note failure never fails publication.
+
 ## Before you set
 
 - Do not set `mode: off` on a repository where `jumi/opencode-review` is a required

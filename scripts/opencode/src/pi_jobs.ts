@@ -127,7 +127,7 @@ import {
 export { loadPiDeployment } from "./pi_runtime.ts";
 export type { PiDeployment };
 
-import { scheduleAutomergeForNewPr } from "./automerge.ts";
+import { cancelAutomergeAfterPiPush, scheduleAutomergeForNewPr } from "./automerge.ts";
 import {
   buildCiMarkdown,
   CI_ABSENT_NOTE,
@@ -2834,6 +2834,7 @@ async function publishPiWorkerRelease(
     return { status: "skipped", reason };
   }
   if (opts.kind !== "implement") {
+    let livePr: { autoMergeEnabled?: boolean } | undefined;
     const published = await guardAndPushPiWorkerBranch({
       getPR: (
         opts.api as unknown as { getPR: (o: string, r: string, n: number) => Promise<import("./ports.ts").Pull> }
@@ -2844,6 +2845,9 @@ async function publishPiWorkerRelease(
       kind: opts.kind,
       ...(opts.headSha !== undefined ? { jobHeadSha: opts.headSha } : {}),
       ...(release.headSha !== undefined ? { checkoutHeadSha: release.headSha } : {}),
+      onLivePr: (pr) => {
+        livePr = pr;
+      },
       log: opts.log,
       run,
       workdir,
@@ -2854,6 +2858,30 @@ async function publishPiWorkerRelease(
     if (published.status === "skipped") {
       await opts.savePi({ kind: "skip", reason: published.reason, piAttempt: opts.stamp });
       return { status: "skipped", reason: published.reason };
+    }
+    // Cancellation-only post-push auto-merge file check (jumi#1596): after
+    // the guarded Git publication landed, before later bookkeeping. Skipped
+    // publications, failed pushes and `skipPush` never reach this recheck.
+    if (opts.seams?.skipPush !== true && opts.prNumber !== undefined) {
+      await cancelAutomergeAfterPiPush({
+        api: opts.api as never,
+        forgeKind: opts.forgeKind ?? "gitea",
+        owner: opts.owner,
+        repo: opts.repo,
+        prNumber: opts.prNumber,
+        automergeRepos: opts.automergeRepos,
+        ...(opts.automergeEnabled !== undefined ? { automergeEnabled: opts.automergeEnabled } : {}),
+        ...(opts.trustedSenderLogins !== undefined ? { trustedSenderLogins: opts.trustedSenderLogins } : {}),
+        ...(opts.config.ownerRequired !== undefined ? { ownerRequired: opts.config.ownerRequired } : {}),
+        ...(opts.config.ownerPolicy !== undefined ? { ownerPolicy: opts.config.ownerPolicy } : {}),
+        ...(livePr !== undefined ? { livePr } : {}),
+        botUsername: opts.config.botUsername,
+        log: opts.log,
+      }).catch((err) => {
+        opts.log(
+          `pi ${opts.kind} automerge check failed for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${errorMessage(err)}`
+        );
+      });
     }
   } else if (!opts.seams?.skipPush) {
     if (isPiFirstPrRecoveryApplicable(opts)) {

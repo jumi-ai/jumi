@@ -24,6 +24,7 @@ import {
   unverifiedIssueOptOutNote,
   unverifiedIssuePreferenceNote,
 } from "./automerge_open.ts";
+import { type CancelAutomergeAfterPiPushInput, cancelAutomergeForPiPush } from "./automerge_pi_cancel.ts";
 import { postReviewLastTurnNote, type ReviewLastSlotCarrying, reviewLastTurnBlocked } from "./automerge_review_last.ts";
 import { shouldPreservePersonsSettingsSchedule } from "./automerge_settings_preserve.ts";
 import { branchRequiresReviewCheck, JUMI_REVIEW_CONTEXT } from "./ci.ts";
@@ -1745,6 +1746,43 @@ export async function readAutomergeScheduled(
   } catch {
     return false;
   }
+}
+
+function cancelledOwnerConfigForPushNote(): string {
+  return (
+    `Jumi cancelled the auto-merge schedule on this pull request because it is in the owner settings repository. ` +
+    `A person needs to merge.`
+  );
+}
+
+function cancelledExcludedFilesForPushNote(excludedFiles: readonly string[]): string {
+  const names = [...new Set(excludedFiles)];
+  const tail = formatExcludedFileList(names);
+  const filesWord = names.length === 1 ? "file" : "files";
+  const verb = names.length === 1 ? "matches" : "match";
+  return (
+    `Jumi cancelled the auto-merge schedule on this pull request because ${names.length} changed ${filesWord} ${verb} ` +
+    `\`.jumi.yml\` \`review_exclude\`: ${tail}. A person needs to merge.`
+  );
+}
+
+/**
+ * Cancellation-only post-push file-policy check for Pi follow-up and conflict
+ * publication (jumi#1596): never schedules or restores, and posts a
+ * reason-specific sticky only for a known file veto the forge confirmed removed.
+ */
+export async function cancelAutomergeAfterPiPush(input: CancelAutomergeAfterPiPushInput): Promise<void> {
+  await cancelAutomergeForPiPush(input, {
+    postFileVetoNote: async (veto) => {
+      const body =
+        veto.kind === "owner-config"
+          ? cancelledOwnerConfigForPushNote()
+          : veto.kind === "settings"
+            ? cancelledSettingsNote()
+            : cancelledExcludedFilesForPushNote(veto.files);
+      await postAutomergeNote(input.api, input.owner, input.repo, input.prNumber, input.botUsername, body, input.log);
+    },
+  });
 }
 
 export interface PushWithAutomergeRestoreInput extends ReviewLastSlotCarrying {
