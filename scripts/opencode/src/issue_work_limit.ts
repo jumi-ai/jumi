@@ -7,7 +7,7 @@
  * follow-ups, conflicts and closer work) is never limited.
  */
 
-import { extractWorkingIssueNumber, pullRequestClosesIssue, pullRequestWorkingOnIssue } from "./gitea_issues.ts";
+import { extractWorkingIssueNumber, isWipOrDraft, jumiIssueBranchNumber } from "./gitea_issues.ts";
 import type { Pull } from "./ports.ts";
 import type { RepoSettingsLoad } from "./repo_settings.ts";
 import { parseNonNegativeIntValue } from "./util/env.ts";
@@ -124,6 +124,8 @@ export interface OpenPullSummaryInput {
   botUsername: string;
   issueNumber: number | null;
   branchPrefix?: string;
+  owner?: string;
+  repo?: string;
 }
 
 export interface OpenPullSummary {
@@ -150,20 +152,22 @@ export function summarizeOpenPulls(pulls: readonly unknown[], input: OpenPullSum
     const title = typeof raw.title === "string" ? raw.title : "";
     const body = typeof raw.body === "string" || raw.body === null || raw.body === undefined ? raw.body : "";
     const head = isRecord(raw.head) && typeof raw.head.ref === "string" ? { ref: raw.head.ref } : undefined;
+    const headRepo =
+      isRecord(raw.head) && isRecord(raw.head.repo) && typeof raw.head.repo.full_name === "string"
+        ? raw.head.repo.full_name
+        : undefined;
+    const branchIssue = jumiIssueBranchNumber(head?.ref, input.branchPrefix);
+    if (branchIssue !== undefined) openJumiPullIssues.add(branchIssue);
+    const draft = raw.draft === true;
+    const inScope =
+      !isWipOrDraft({ title, draft }) &&
+      (input.owner && input.repo ? headRepo === `${input.owner}/${input.repo}` : true);
     const pr = { title, body, state: "open" as const, ...(head ? { head } : {}) };
-    if (title) {
+    if (inScope && input.issueNumber != null && input.issueNumber > 0 && !existingIssueWork) {
       const workingIssue = input.branchPrefix
-        ? extractWorkingIssueNumber({ title, body, ...(head ? { head } : {}) }, input.branchPrefix)
-        : extractWorkingIssueNumber({ title, body, ...(head ? { head } : {}) });
-      if (workingIssue !== undefined) openJumiPullIssues.add(workingIssue);
-      if (input.issueNumber != null && input.issueNumber > 0 && !existingIssueWork) {
-        if (
-          pullRequestClosesIssue(pr, input.issueNumber) ||
-          pullRequestWorkingOnIssue(pr, input.issueNumber, input.branchPrefix)
-        ) {
-          existingIssueWork = true;
-        }
-      }
+        ? extractWorkingIssueNumber(pr, input.branchPrefix)
+        : extractWorkingIssueNumber(pr);
+      if (workingIssue === input.issueNumber) existingIssueWork = true;
     }
   }
   return {

@@ -171,6 +171,9 @@ async function beginModelRun(input?: {
         jobKey: lease.jobKey,
         kind: lease.kind,
         now,
+        ...(issueWork
+          ? { issueWork: { owner: issueWork.owner, repo: issueWork.repo, issueNumber: issueWork.issueNumber } }
+          : {}),
       });
     } catch (err) {
       if (state.limit != null) throw new ModelRunLimitRecordError(errorMessage(err));

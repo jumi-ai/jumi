@@ -347,6 +347,7 @@ function memoryWakeQueuedLocked(
 }
 
 interface IssueStartRunLike {
+  id?: number;
   jobId: number | null;
   jobKey: string;
   kind?: string;
@@ -366,10 +367,11 @@ function runRepoOf(row: IssueStartRunLike): string | undefined {
 }
 
 /**
- * New issues are first implementations that started a model in the rolling
- * window: one entry per job, with an explicit tracked non-new row (existing
- * pull-request work or a later retry) excluded, while untracked #1554 run
- * records still count by their `implement:owner/repo#issue` job key.
+ * New issues are first implementations whose first model run falls in the
+ * rolling window: one entry per job (later hops/retries never add a start,
+ * even after the first run leaves the window), with an explicit tracked
+ * non-new first row (existing pull-request work) excluded, while untracked
+ * #1554 run records still count by their `implement:owner/repo#issue` key.
  */
 function deriveNewIssueStartTimes(
   modelRuns: readonly IssueStartRunLike[],
@@ -379,28 +381,47 @@ function deriveNewIssueStartTimes(
 ): number[] {
   const targetRepo = repoKey(owner, repo);
   const windowStart = nowMs - ISSUE_WORK_WINDOW_MS;
-  const jobs = new Map<string, { trueTime?: number; earliest?: number; trackedNonNew: boolean }>();
-  for (const row of modelRuns) {
-    if (row.kind !== undefined && row.kind !== "implement") continue;
-    if (!(row.startedAt > windowStart)) continue;
-    if (runRepoOf(row) !== targetRepo) continue;
-    const job = row.jobId != null ? `job:${row.jobId}` : `key:${row.jobKey}`;
-    const entry = jobs.get(job) ?? { trackedNonNew: false };
-    if (row.newIssueStart === true) {
-      entry.trueTime = entry.trueTime === undefined ? row.startedAt : Math.min(entry.trueTime, row.startedAt);
-    } else if (typeof row.owner === "string" && row.owner && typeof row.repo === "string" && row.repo) {
-      entry.trackedNonNew = true;
-    } else {
-      entry.earliest = entry.earliest === undefined ? row.startedAt : Math.min(entry.earliest, row.startedAt);
+  const jobs = new Map<string, { startedAt: number; id: number; row: IssueStartRunLike }>();
+  for (const run of modelRuns) {
+    if (run.kind !== undefined && run.kind !== "implement") continue;
+    if (runRepoOf(run) !== targetRepo) continue;
+    const job = run.jobId != null ? `job:${run.jobId}` : `key:${run.jobKey}`;
+    const id = typeof run.id === "number" ? run.id : 0;
+    const current = jobs.get(job);
+    if (!current || run.startedAt < current.startedAt || (run.startedAt === current.startedAt && id < current.id)) {
+      jobs.set(job, { startedAt: run.startedAt, id, row: run });
     }
-    jobs.set(job, entry);
   }
   const starts: number[] = [];
-  for (const entry of jobs.values()) {
-    if (entry.trueTime !== undefined) starts.push(entry.trueTime);
-    else if (!entry.trackedNonNew && entry.earliest !== undefined) starts.push(entry.earliest);
+  for (const { startedAt, row } of jobs.values()) {
+    if (!(startedAt > windowStart)) continue;
+    if (row.newIssueStart === true) {
+      starts.push(startedAt);
+    } else if (!(typeof row.owner === "string" && row.owner && typeof row.repo === "string" && row.repo)) {
+      starts.push(startedAt);
+    }
   }
   return starts.sort((a, b) => a - b);
+}
+
+/** Fresh jobs holding a place before their first model run are pending starts, counted once per job. */
+function pendingPlaceStartTimes(
+  places: readonly IssueWorkPlaceRow[],
+  modelRuns: readonly IssueStartRunLike[],
+  owner: string,
+  repo: string,
+  nowMs: number
+): number[] {
+  const targetRepo = repoKey(owner, repo);
+  const windowStart = nowMs - ISSUE_WORK_WINDOW_MS;
+  return places
+    .filter(
+      (place) =>
+        repoKey(place.owner, place.repo) === targetRepo &&
+        place.createdAt > windowStart &&
+        !modelRuns.some((run) => (place.jobId != null ? run.jobId === place.jobId : run.jobKey === place.jobKey))
+    )
+    .map((place) => place.createdAt);
 }
 
 function windowDueAt(starts: readonly number[], limit: number, nowMs: number, fallbackMs: number): number | undefined {
@@ -512,7 +533,10 @@ export async function memoryAdmitIssueWork(
         (p) => repoKey(p.owner, p.repo) === targetRepo && (p.issueNumber == null || !openIssues.has(p.issueNumber))
       ).length;
       const openPrCount = summary.openJumiPullCount + placeCount;
-      const starts = deriveNewIssueStartTimes(host.modelRuns, input.owner, input.repo, nowMs);
+      const starts = [
+        ...deriveNewIssueStartTimes(host.modelRuns, input.owner, input.repo, nowMs),
+        ...pendingPlaceStartTimes(host.issueWorkPlaces, host.modelRuns, input.owner, input.repo, nowMs),
+      ].sort((a, b) => a - b);
       const newIssueCount = starts.length;
       const openLimit = input.limits.maxOpenPrs;
       const newLimit = input.limits.maxNewIssuesPerDay;
@@ -634,12 +658,15 @@ export async function memoryReleaseIssueWorkPlace(
   return runExclusive(() => memoryReleaseLocked(host, input, false));
 }
 
-/** Caller already holds the memory store lock (cancel transitions). */
-export async function memoryReleaseIssueWorkPlaceInline(
+/** Release an implement row's place once it reaches a terminal state. Caller holds the store lock. */
+export async function memoryReleaseTerminalIssueWork(
   host: IssueWorkMemoryHost,
-  input: { jobId: number | null; jobKey: string; now?: IssueWorkNow }
-): Promise<IssueWorkReleaseResult> {
-  return memoryReleaseLocked(host, input, false);
+  row: { id: number; jobKey: string; kind?: string; state: string },
+  nowMs: number
+): Promise<void> {
+  if ((row.kind ?? "review") !== "implement") return;
+  if (row.state === "queued" || row.state === "leased") return;
+  await memoryReleaseLocked(host, { jobId: row.id, jobKey: row.jobKey, now: new Date(nowMs) }, false);
 }
 
 export async function memoryReleaseIssueWorkPlaceIfNoModelStart(
@@ -718,6 +745,83 @@ async function pgLockIssueWorkDeployment(tx: SqlClient): Promise<void> {
 
 async function pgLockIssueWorkRepo(tx: SqlClient, owner: string, repo: string): Promise<void> {
   await tx.unsafe(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, [`jumi_issue_work:${repoKey(owner, repo)}`]);
+}
+
+export async function pgLockTerminalIssueWorkByIdTx(tx: SqlClient, id: number): Promise<void> {
+  const rows = asPgRows<{ kind: unknown; owner: unknown; repo: unknown }>(
+    await tx.unsafe(`SELECT kind, owner, repo FROM review_jobs WHERE id = $1`, [id])
+  );
+  const row = rows[0];
+  if (row && String(row.kind) === "implement") {
+    await pgLockIssueWorkRepo(tx, String(row.owner), String(row.repo));
+  }
+}
+
+export async function pgLockTerminalIssueWorkByKeyTx(tx: SqlClient, key: string): Promise<void> {
+  const rows = asPgRows<{ kind: unknown; owner: unknown; repo: unknown }>(
+    await tx.unsafe(`SELECT kind, owner, repo FROM review_jobs WHERE job_key = $1 AND state = 'queued' LIMIT 1`, [key])
+  );
+  const row = rows[0];
+  if (row && String(row.kind) === "implement") {
+    await pgLockIssueWorkRepo(tx, String(row.owner), String(row.repo));
+  }
+}
+
+export async function pgLockTerminalIssueWorkCandidatesTx(
+  tx: SqlClient,
+  candidates: ReadonlyArray<{ kind?: unknown; owner?: unknown; repo?: unknown }>
+): Promise<void> {
+  await pgLockIssueWorkReposTx(
+    tx,
+    candidates
+      .filter((row) => String(row.kind) === "implement")
+      .map((row) => ({ owner: String(row.owner ?? ""), repo: String(row.repo ?? "") }))
+  );
+}
+
+export async function pgReleaseTerminalIssueWorkRowTx(
+  tx: SqlClient,
+  row: {
+    id?: unknown;
+    jobId?: unknown;
+    jobKey?: unknown;
+    job_key?: unknown;
+    kind?: unknown;
+    owner?: unknown;
+    repo?: unknown;
+    state?: unknown;
+  },
+  now?: Date
+): Promise<void> {
+  if (String(row.kind ?? "") !== "implement") return;
+  const state = String(row.state ?? "cancelled");
+  if (state === "queued" || state === "leased") return;
+  const jobIdRaw = row.jobId ?? row.id;
+  const jobId = typeof jobIdRaw === "number" ? jobIdRaw : Number(jobIdRaw);
+  const jobKey = String(row.jobKey ?? row.job_key ?? "");
+  const owner = String(row.owner ?? "");
+  const repo = String(row.repo ?? "");
+  if (!Number.isFinite(jobId) || !owner || !repo) return;
+  await pgReleaseTerminalImplementPlacesTx(tx, {
+    rows: [{ jobId, jobKey, owner, repo }],
+    ...(now ? { now } : {}),
+  });
+}
+
+async function pgLockIssueWorkReposTx(
+  tx: SqlClient,
+  repos: ReadonlyArray<{ owner: string; repo: string }>
+): Promise<void> {
+  const unique = new Map<string, { owner: string; repo: string }>();
+  for (const item of repos) {
+    if (!item.owner || !item.repo) continue;
+    const key = repoKey(item.owner, item.repo);
+    if (!unique.has(key)) unique.set(key, item);
+  }
+  for (const key of [...unique.keys()].sort()) {
+    const item = unique.get(key)!;
+    await pgLockIssueWorkRepo(tx, item.owner, item.repo);
+  }
 }
 
 async function pgBumpRepoRevision(tx: SqlClient, owner: string, repo: string): Promise<number> {
@@ -856,6 +960,7 @@ export async function pgAdmitIssueWork(
         const openPrCount = summary.openJumiPullCount + placeCount;
         const windowStartIso = new Date(nowMs - ISSUE_WORK_WINDOW_MS).toISOString();
         const startRows = asPgRows<{
+          id: unknown;
           job_id: unknown;
           job_key: unknown;
           started_at: unknown;
@@ -864,16 +969,25 @@ export async function pgAdmitIssueWork(
           new_issue_start: unknown;
         }>(
           await tx.unsafe(
-            `SELECT job_id, job_key, started_at, owner, repo, new_issue_start FROM jumi_model_runs
-             WHERE kind = 'implement' AND started_at > $3::timestamptz
-               AND ((lower(owner) = lower($1) AND lower(repo) = lower($2))
-                 OR (owner IS NULL AND repo IS NULL
-                   AND lower(job_key) LIKE lower('implement:' || $1 || '/' || $2 || '#%')))`,
+            `SELECT r.id, r.job_id, r.job_key, r.started_at, r.owner, r.repo, r.new_issue_start
+             FROM jumi_model_runs r
+             WHERE r.kind = 'implement' AND r.started_at > $3::timestamptz
+               AND ((lower(r.owner) = lower($1) AND lower(r.repo) = lower($2))
+                 OR (r.owner IS NULL AND r.repo IS NULL
+                   AND lower(r.job_key) LIKE lower('implement:' || $1 || '/' || $2 || '#%')))
+               AND NOT EXISTS (
+                 SELECT 1 FROM jumi_model_runs e
+                 WHERE e.kind = 'implement'
+                   AND ((r.job_id IS NOT NULL AND e.job_id = r.job_id)
+                     OR (r.job_id IS NULL AND e.job_id IS NULL AND e.job_key = r.job_key))
+                   AND (e.started_at < r.started_at OR (e.started_at = r.started_at AND e.id < r.id))
+               )`,
             [input.owner, input.repo, windowStartIso]
           )
         );
-        const starts = deriveNewIssueStartTimes(
+        const derivedStarts = deriveNewIssueStartTimes(
           startRows.map((row) => ({
+            id: Number(row.id),
             jobId: row.job_id == null ? null : Number(row.job_id),
             jobKey: String(row.job_key),
             kind: "implement",
@@ -886,6 +1000,23 @@ export async function pgAdmitIssueWork(
           input.repo,
           nowMs
         );
+        const pendingRows = asPgRows<{ created_at: unknown }>(
+          await tx.unsafe(
+            `SELECT p.created_at FROM jumi_issue_work_places p
+             WHERE p.owner = $1 AND p.repo = $2
+               AND p.created_at > $3::timestamptz
+               AND NOT EXISTS (
+                 SELECT 1 FROM jumi_model_runs r
+                 WHERE (p.job_id IS NOT NULL AND r.job_id = p.job_id)
+                    OR (p.job_id IS NULL AND r.job_key = p.job_key)
+               )`,
+            [input.owner, input.repo, windowStartIso]
+          )
+        );
+        const starts = [
+          ...derivedStarts,
+          ...pendingRows.map((row) => pgTimeMs(row.created_at)).filter((time) => Number.isFinite(time)),
+        ].sort((a, b) => a - b);
         const newIssueCount = starts.length;
         const openLimit = input.limits.maxOpenPrs;
         const newLimit = input.limits.maxNewIssuesPerDay;
@@ -1016,6 +1147,43 @@ export async function pgLockIssueWorkBeforeCancelTx(
   affected: ReadonlyArray<{ kind: unknown }>
 ): Promise<void> {
   if (affected.some((row) => String(row.kind) === "implement")) await pgLockIssueWorkRepo(tx, owner, repo);
+}
+
+/** Release terminal implement rows' places under the repo lock and wake waiters once per repository. */
+async function pgReleaseTerminalImplementPlacesTx(
+  tx: SqlClient,
+  input: {
+    rows: ReadonlyArray<{ jobId: number | null; jobKey: string; owner: string; repo: string }>;
+    now?: IssueWorkNow;
+  }
+): Promise<IssueWorkReleaseResult> {
+  const groups = new Map<
+    string,
+    { owner: string; repo: string; jobs: Array<{ jobId: number | null; jobKey: string }> }
+  >();
+  for (const row of input.rows) {
+    if (!row.owner || !row.repo) continue;
+    const key = repoKey(row.owner, row.repo);
+    const group = groups.get(key) ?? { owner: row.owner, repo: row.repo, jobs: [] };
+    group.jobs.push({ jobId: row.jobId, jobKey: row.jobKey });
+    groups.set(key, group);
+  }
+  const resolvedNow = input.now !== undefined ? resolveIssueWorkNow(input.now) : undefined;
+  let released = false;
+  let woken = 0;
+  for (const key of [...groups.keys()].sort()) {
+    const group = groups.get(key)!;
+    await pgLockIssueWorkRepo(tx, group.owner, group.repo);
+    const result = await pgReleaseIssueWorkPlacesForJobsTx(tx, {
+      owner: group.owner,
+      repo: group.repo,
+      jobs: group.jobs,
+      ...(resolvedNow ? { now: resolvedNow } : {}),
+    });
+    if (result.released) released = true;
+    woken += result.woken;
+  }
+  return { released, woken };
 }
 
 /** Release each job's place (if any) under the repo lock and wake its waiters once when anything released. */

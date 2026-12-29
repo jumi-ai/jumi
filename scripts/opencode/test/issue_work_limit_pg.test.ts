@@ -721,4 +721,185 @@ describePg("Pg issue-work limits against real postgres", () => {
     expect(woken.state).toBe("queued");
     expect(woken.leasedUntil).toBeLessThanOrEqual(Date.now());
   });
+
+  test("a fresh place without a model run counts once toward max_new_issues_per_day", async () => {
+    const first = await leaseIssue(1, "worker-1");
+    const admitted = await store.admitIssueWork({
+      jobId: first.id,
+      jobKey: first.jobKey,
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 1,
+      limits: { maxOpenPrs: null, maxNewIssuesPerDay: 1 },
+      modelRunLimit: null,
+      now: new Date(T0),
+      readOpenPulls: async () => ({ openJumiPullCount: 0, existingIssueWork: false }),
+    });
+    expect(admitted.status).toBe("admitted");
+    const second = await leaseIssue(2, "worker-2");
+    const refused = await store.admitIssueWork({
+      jobId: second.id,
+      jobKey: second.jobKey,
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 2,
+      limits: { maxOpenPrs: null, maxNewIssuesPerDay: 1 },
+      modelRunLimit: null,
+      now: new Date(T0 + 1),
+      readOpenPulls: async () => ({ openJumiPullCount: 0, existingIssueWork: false }),
+    });
+    expect(refused).toMatchObject({
+      status: "wait",
+      limitName: "MAX_NEW_ISSUES_PER_DAY",
+      newIssueCount: 1,
+      dueAtMs: T0 + MODEL_RUN_WINDOW_MS,
+    });
+    expect(await placeCount()).toBe(1);
+  });
+
+  test("a later hop keeps issue metadata and does not extend the job's new-issue start", async () => {
+    const first = await leaseIssue(1, "worker-1");
+    await store.admitModelRun({
+      jobId: first.id,
+      jobKey: first.jobKey,
+      kind: "implement",
+      limit: null,
+      issueWork: { owner: "kirmanak", repo: "demo", issueNumber: 1, countsAsNewIssue: true },
+      now: new Date(T0),
+    });
+    await store.recordModelRun({
+      jobId: first.id,
+      jobKey: first.jobKey,
+      kind: "implement",
+      issueWork: { owner: "kirmanak", repo: "demo", issueNumber: 1 },
+      now: new Date(T0 + 10 * 60 * 1000),
+    });
+    const rows = asRows<{ owner: unknown; repo: unknown; issue_number: unknown; new_issue_start: unknown }>(
+      await sql.unsafe(
+        `SELECT owner, repo, issue_number, new_issue_start FROM jumi_model_runs WHERE job_id = $1 ORDER BY id`,
+        [first.id]
+      )
+    );
+    expect(rows.map((r) => [r.owner, r.repo, Number(r.issue_number), r.new_issue_start])).toEqual([
+      ["kirmanak", "demo", 1, true],
+      ["kirmanak", "demo", 1, false],
+    ]);
+    const second = await leaseIssue(2, "worker-2");
+    const limits = { maxOpenPrs: null, maxNewIssuesPerDay: 1 };
+    const readOpenPulls = async () => ({ openJumiPullCount: 0, existingIssueWork: false });
+    const refused = await store.admitIssueWork({
+      jobId: second.id,
+      jobKey: second.jobKey,
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 2,
+      limits,
+      modelRunLimit: null,
+      now: new Date(T0 + MODEL_RUN_WINDOW_MS - 1),
+      readOpenPulls,
+    });
+    expect(refused).toMatchObject({
+      status: "wait",
+      limitName: "MAX_NEW_ISSUES_PER_DAY",
+      newIssueCount: 1,
+      dueAtMs: T0 + MODEL_RUN_WINDOW_MS,
+    });
+    const admitted = await store.admitIssueWork({
+      jobId: second.id,
+      jobKey: second.jobKey,
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 2,
+      limits,
+      modelRunLimit: null,
+      now: new Date(T0 + MODEL_RUN_WINDOW_MS),
+      readOpenPulls,
+    });
+    expect(admitted).toMatchObject({ status: "admitted", newPlace: true });
+  });
+
+  test("markCancelled and reclaim cancel both release a place and wake waiters", async () => {
+    const base = Date.now() - 1_000;
+    const holder = await leaseIssue(12, "worker-1", base);
+    const admitted = await store.admitIssueWork({
+      jobId: holder.id,
+      jobKey: holder.jobKey,
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 12,
+      limits: { maxOpenPrs: 1, maxNewIssuesPerDay: null },
+      modelRunLimit: null,
+      now: new Date(base),
+      readOpenPulls: async () => ({ openJumiPullCount: 0, existingIssueWork: false }),
+    });
+    expect(admitted.status).toBe("admitted");
+    const waiter = await leaseIssue(13, "worker-2", base);
+    const refused = await store.admitIssueWork({
+      jobId: waiter.id,
+      jobKey: waiter.jobKey,
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 13,
+      limits: { maxOpenPrs: 1, maxNewIssuesPerDay: null },
+      modelRunLimit: null,
+      now: new Date(base),
+      readOpenPulls: async () => ({ openJumiPullCount: 0, existingIssueWork: false }),
+    });
+    expect(refused.status).toBe("wait");
+    if (refused.status !== "wait" || !refused.wakeToken) return;
+    await store.parkModelRunWait(
+      waiter.id,
+      "worker-2",
+      limitWaitMarker("MAX_OPEN_PRS_PER_REPO", base + MODEL_RUN_WINDOW_MS, base),
+      new Date(base + MODEL_RUN_WINDOW_MS),
+      new Date(base),
+      { issueWorkWakeToken: refused.wakeToken }
+    );
+    const cancelledAt = base + 500;
+    await store.markCancelled(holder.id, "worker-1", new Date(cancelledAt));
+    expect(await placeCount()).toBe(0);
+    expect((await store.get(waiter.id))?.leasedUntil).toBe(cancelledAt);
+
+    const holder2 = await leaseIssue(14, "worker-3", T0);
+    const admitted2 = await store.admitIssueWork({
+      jobId: holder2.id,
+      jobKey: holder2.jobKey,
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 14,
+      limits: { maxOpenPrs: 1, maxNewIssuesPerDay: null },
+      modelRunLimit: null,
+      now: new Date(T0),
+      readOpenPulls: async () => ({ openJumiPullCount: 0, existingIssueWork: false }),
+    });
+    expect(admitted2.status).toBe("admitted");
+    const waiter2 = await leaseIssue(15, "worker-4", T0);
+    const refused2 = await store.admitIssueWork({
+      jobId: waiter2.id,
+      jobKey: waiter2.jobKey,
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 15,
+      limits: { maxOpenPrs: 1, maxNewIssuesPerDay: null },
+      modelRunLimit: null,
+      now: new Date(T0),
+      readOpenPulls: async () => ({ openJumiPullCount: 0, existingIssueWork: false }),
+    });
+    expect(refused2.status).toBe("wait");
+    if (refused2.status !== "wait" || !refused2.wakeToken) return;
+    await store.parkModelRunWait(
+      waiter2.id,
+      "worker-4",
+      limitWaitMarker("MAX_OPEN_PRS_PER_REPO", T0 + MODEL_RUN_WINDOW_MS, T0),
+      new Date(T0 + MODEL_RUN_WINDOW_MS),
+      new Date(T0),
+      { issueWorkWakeToken: refused2.wakeToken }
+    );
+    const reapedAt = new Date(T0 + 120_000);
+    expect(await store.cancelQueuedForIssue("kirmanak", "demo", 14)).toBe(0);
+    await store.reclaimExpired(2, reapedAt, 60_000, WORKER_JOB_KINDS);
+    expect((await store.get(holder2.id))?.state).toBe("cancelled");
+    expect(await placeCount()).toBe(0);
+    expect((await store.get(waiter2.id))?.leasedUntil).toBe(reapedAt.getTime());
+  });
 });

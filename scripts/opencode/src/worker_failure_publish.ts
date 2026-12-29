@@ -29,7 +29,8 @@ export async function publishWorkerFailureRow(
   api: WorkerFailureApi | undefined,
   config: { botUsername: string },
   row: ReviewJobRecord,
-  logger: (message: string) => void
+  logger: (message: string) => void,
+  now: Date = new Date()
 ): Promise<WorkerFailurePublishResult> {
   if (row.leasedBy == null) throw new Error(`cannot mark published for job ${row.id}`);
   const token = row.leasedBy;
@@ -59,8 +60,8 @@ export async function publishWorkerFailureRow(
       });
     }
   }
-  const published = await store.markPublished(row.id, token, { state: "failed", reason });
-  await settleIssueWorkTerminal({ store, row, nowMs: Date.now(), logger });
+  const published = await store.markPublished(row.id, token, { state: "failed", reason }, now);
+  await settleIssueWorkTerminal({ store, row, nowMs: now.getTime(), logger });
   if (published.cancelled && row.issueNumber != null && api) {
     await upsertWorkerComment(api, row.owner, row.repo, row.issueNumber, config.botUsername, "stopped");
   }

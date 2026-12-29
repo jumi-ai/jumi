@@ -64,6 +64,8 @@ async function readOpenPullSummary(ctx: IssueWorkAdmissionContext) {
     return summarizeOpenPulls(pulls, {
       botUsername: ctx.botUsername,
       issueNumber: ctx.issueNumber,
+      owner: ctx.owner,
+      repo: ctx.repo,
       ...(ctx.branchPrefix !== undefined ? { branchPrefix: ctx.branchPrefix } : {}),
     });
   } catch (err) {

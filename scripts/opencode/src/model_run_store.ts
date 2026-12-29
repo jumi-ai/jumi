@@ -112,12 +112,14 @@ export function memoryAdmitModelRun(
 
 export function memoryRecordModelRun(host: MemoryModelRunHost, input: ModelRunRecordInput): Promise<void> {
   const nowMs = input.now?.getTime() ?? Date.now();
+  const iw = input.issueWork;
   host.modelRuns.push({
     id: nextModelRunId(host),
     jobId: input.jobId,
     jobKey: input.jobKey,
     kind: input.kind,
     startedAt: nowMs,
+    ...(iw ? { owner: iw.owner, repo: iw.repo, issueNumber: iw.issueNumber, newIssueStart: false } : {}),
   });
   return Promise.resolve();
 }
@@ -215,10 +217,21 @@ export async function pgAdmitModelRun(sql: SqlClient, input: ModelRunAdmissionIn
 
 export async function pgRecordModelRun(sql: SqlClient, input: ModelRunRecordInput): Promise<void> {
   const now = input.now ?? new Date();
+  const iw = input.issueWork;
   try {
     await sql.unsafe(
-      `INSERT INTO jumi_model_runs (job_id, job_key, kind, started_at) VALUES ($1, $2, $3, $4::timestamptz)`,
-      [input.jobId, input.jobKey, input.kind, now.toISOString()]
+      `INSERT INTO jumi_model_runs
+         (job_id, job_key, kind, started_at, owner, repo, issue_number, new_issue_start)
+       VALUES ($1, $2, $3, $4::timestamptz, $5, $6, $7, FALSE)`,
+      [
+        input.jobId,
+        input.jobKey,
+        input.kind,
+        now.toISOString(),
+        iw?.owner ?? null,
+        iw?.repo ?? null,
+        iw?.issueNumber ?? null,
+      ]
     );
   } catch (err) {
     wrapSqlError(err);

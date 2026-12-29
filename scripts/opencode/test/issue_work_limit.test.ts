@@ -21,7 +21,7 @@ import { processWorkerTick } from "../src/worker.ts";
 import { loadWorkerConfig } from "../src/worker_config.ts";
 import { handleWorkerWebhookEvent } from "../src/worker_webhook.ts";
 import { makeIssueApi } from "./fakes/forge.ts";
-import { makeIssueJob, makePR, makePushPayload, makeRepo, makeUser, makeWorkerConfig } from "./fixtures.ts";
+import { makeConfig, makeIssueJob, makePR, makePushPayload, makeRepo, makeUser, makeWorkerConfig } from "./fixtures.ts";
 import { withWorkspace } from "./harness/temp.ts";
 
 const REQUIRED_CONFIG = {
@@ -1035,5 +1035,372 @@ describe("wake races, failure release and catch-up", () => {
       await tick(T0 + 1_100, 0);
       expect(implemented).toEqual([11, 12]);
     });
+  });
+});
+
+describe("follow-up issue work limit cases", () => {
+  test("two fresh issues cannot pass max_new_issues_per_day before either records a model run", async () => {
+    const store = new MemoryReviewJobStore();
+    const base = {
+      owner: "kirmanak",
+      repo: "demo",
+      limits: { maxOpenPrs: null, maxNewIssuesPerDay: 1 },
+      modelRunLimit: null,
+      now: new Date(T0),
+      readOpenPulls: async () => ({ openJumiPullCount: 0, existingIssueWork: false }),
+    };
+    const first = await store.admitIssueWork({
+      ...base,
+      jobId: 1,
+      jobKey: "implement:kirmanak/demo#1",
+      issueNumber: 1,
+    });
+    expect(first.status).toBe("admitted");
+    const second = await store.admitIssueWork({
+      ...base,
+      jobId: 2,
+      jobKey: "implement:kirmanak/demo#2",
+      issueNumber: 2,
+    });
+    expect(second).toMatchObject({
+      status: "wait",
+      limitName: "MAX_NEW_ISSUES_PER_DAY",
+      newIssueCount: 1,
+      dueAtMs: T0 + MODEL_RUN_WINDOW_MS,
+    });
+    expect(store.issueWorkPlaces).toHaveLength(1);
+  });
+
+  test("a later hop of the same job does not count as a new start once its first run leaves the window", async () => {
+    await withWorkspace(async (home) => {
+      const store = new MemoryReviewJobStore();
+      const api = workerApi({ pulls: async () => [] });
+      let current = T0;
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 1, delivery: "d1" }));
+      await processWorkerTick(
+        store,
+        makeWorkerConfig({ home, maxNewIssuesPerDay: 1 }),
+        api,
+        "worker-1",
+        {
+          now: () => current,
+          implement: (async () => {
+            await beforeModelRun();
+            current = T0 + 10 * 60 * 1000;
+            await beforeModelRun();
+            return { status: "skipped", reason: "done" };
+          }) as never,
+        },
+        () => {}
+      );
+      expect(store.modelRuns).toHaveLength(2);
+      expect(store.modelRuns[1]?.newIssueStart).toBe(false);
+
+      let starts = 0;
+      current = T0 + MODEL_RUN_WINDOW_MS;
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 2, delivery: "d2" }));
+      await processWorkerTick(
+        store,
+        makeWorkerConfig({ home, maxNewIssuesPerDay: 1 }),
+        api,
+        "worker-2",
+        {
+          now: () => current,
+          implement: (async () => {
+            await beforeModelRun();
+            starts++;
+            return { status: "skipped", reason: "done" };
+          }) as never,
+        },
+        () => {}
+      );
+      expect(starts).toBe(1);
+      expect((await store.get(2))?.state).toBe("skipped");
+    });
+  });
+
+  test("a Refs mention on another branch does not hide a held place from max_open_prs", async () => {
+    await withWorkspace(async (home) => {
+      const store = new MemoryReviewJobStore();
+      let pulls: unknown[] = [];
+      const api = workerApi({ pulls: async () => pulls });
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let started1 = false;
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 1, delivery: "d1" }));
+      const tick1 = processWorkerTick(
+        store,
+        makeWorkerConfig({ home, maxOpenPrsPerRepo: 2 }),
+        api,
+        "worker-1",
+        {
+          now: () => T0,
+          implement: (async () => {
+            await beforeModelRun();
+            started1 = true;
+            await gate;
+            return { status: "skipped", reason: "done" };
+          }) as never,
+        },
+        () => {}
+      );
+      while (!started1) await new Promise((r) => setTimeout(r, 1));
+      expect(store.issueWorkPlaces).toHaveLength(1);
+
+      pulls = [jumiPr(9, { title: "Unrelated work", body: "Refs #1" })];
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 2, delivery: "d2" }));
+      let started2 = false;
+      await processWorkerTick(
+        store,
+        makeWorkerConfig({ home, maxOpenPrsPerRepo: 2 }),
+        api,
+        "worker-2",
+        {
+          now: () => T0 + 100,
+          implement: (async () => {
+            await beforeModelRun();
+            started2 = true;
+            return { status: "skipped", reason: "done" };
+          }) as never,
+        },
+        () => {}
+      );
+      expect(started2).toBe(false);
+      const row2 = store.rows.find((r) => r.issueNumber === 2)!;
+      expect(row2.state).toBe("queued");
+      expect(parseLimitWaitMarker(row2.error)?.limitName).toBe("MAX_OPEN_PRS_PER_REPO");
+      release();
+      await tick1;
+    });
+  });
+
+  test("a Refs mention in a pull request working on another issue does not skip admission", async () => {
+    await withWorkspace(async (home) => {
+      const store = new MemoryReviewJobStore();
+      const pulls = [
+        jumiPr(5, {
+          title: "Fix",
+          body: "Refs #12",
+          head: {
+            label: "kirmanak:jumi/issue-77-other",
+            ref: "jumi/issue-77-other",
+            sha: "headsha",
+            repo: makeRepo(),
+            repo_id: 10,
+          },
+        }),
+      ];
+      const api = workerApi({ pulls: async () => pulls });
+      let starts = 0;
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d12" }));
+      await processWorkerTick(
+        store,
+        makeWorkerConfig({ home, maxOpenPrsPerRepo: 1 }),
+        api,
+        "worker-1",
+        {
+          now: () => T0,
+          implement: (async () => {
+            await beforeModelRun();
+            starts++;
+            return { status: "skipped", reason: "done" };
+          }) as never,
+        },
+        () => {}
+      );
+      expect(starts).toBe(0);
+      const held = (await store.get(1))!;
+      expect(held.state).toBe("queued");
+      expect(parseLimitWaitMarker(held.error)?.limitName).toBe("MAX_OPEN_PRS_PER_REPO");
+      expect(store.issueWorkPlaces).toHaveLength(0);
+      expect(summarizeOpenPulls(pulls, { botUsername: "jumi", issueNumber: 12 }).existingIssueWork).toBe(false);
+      expect(summarizeOpenPulls(pulls, { botUsername: "jumi", issueNumber: 77 }).existingIssueWork).toBe(true);
+    });
+  });
+
+  test("a retry that holds a place and finds the repository off or review-only releases it and wakes waiters", async () => {
+    for (const mode of ["off", "review-only"]) {
+      await withWorkspace(async (home) => {
+        const store = new MemoryReviewJobStore();
+        const api = workerApi({ pulls: async () => [] });
+        await store.enqueueIssue(makeIssueJob({ issueNumber: 1, delivery: "d1" }));
+        const first = (await store.lease("worker-1", 60_000, new Date(T0), WORKER_JOB_KINDS))!;
+        const admitted = await store.admitIssueWork({
+          jobId: first.id,
+          jobKey: first.jobKey,
+          owner: "kirmanak",
+          repo: "demo",
+          issueNumber: 1,
+          limits: { maxOpenPrs: 1, maxNewIssuesPerDay: null },
+          modelRunLimit: null,
+          now: new Date(T0),
+          readOpenPulls: async () => ({ openJumiPullCount: 0, existingIssueWork: false }),
+        });
+        expect(admitted.status).toBe("admitted");
+        await store.admitModelRun({
+          jobId: first.id,
+          jobKey: first.jobKey,
+          kind: "implement",
+          limit: null,
+          issueWork: { owner: "kirmanak", repo: "demo", issueNumber: 1, countsAsNewIssue: true },
+          now: new Date(T0),
+        });
+        const marker = encodeLimitWaitMarker({
+          limitName: "MAX_MODEL_RUNS_PER_24H",
+          dueAtMs: T0 + 5_000,
+          parkedAtMs: T0,
+          carriedError: null,
+        });
+        await store.parkModelRunWait(first.id, "worker-1", marker, new Date(T0 + 5_000), new Date(T0));
+
+        await store.enqueueIssue(makeIssueJob({ issueNumber: 2, delivery: "d2" }));
+        let starts2 = 0;
+        await processWorkerTick(
+          store,
+          makeWorkerConfig({ home, maxOpenPrsPerRepo: 1 }),
+          api,
+          "worker-2",
+          {
+            now: () => T0 + 100,
+            implement: (async () => {
+              await beforeModelRun();
+              starts2++;
+              return { status: "skipped", reason: "done" };
+            }) as never,
+          },
+          () => {}
+        );
+        expect(starts2).toBe(0);
+        const waiter = store.rows.find((r) => r.issueNumber === 2)!;
+        expect(waiter.state).toBe("queued");
+        expect(parseLimitWaitMarker(waiter.error)?.limitName).toBe("MAX_OPEN_PRS_PER_REPO");
+
+        const restrictedApi = workerApi({ pulls: async () => [], settings: `mode: ${mode}\n` });
+        await processWorkerTick(
+          store,
+          makeWorkerConfig({ home, maxOpenPrsPerRepo: 1 }),
+          restrictedApi,
+          "worker-3",
+          {
+            now: () => T0 + 6_000,
+            implement: (async () => {
+              throw new Error("must not run under a restricted mode");
+            }) as never,
+          },
+          () => {}
+        );
+        expect((await store.get(first.id))?.state).toBe("skipped");
+        expect(store.issueWorkPlaces).toHaveLength(0);
+        const woken = (await store.get(waiter.id))!;
+        expect(woken.leasedUntil).toBeLessThanOrEqual(T0 + 6_000);
+
+        await processWorkerTick(
+          store,
+          makeWorkerConfig({ home, maxOpenPrsPerRepo: 1 }),
+          api,
+          "worker-4",
+          {
+            now: () => T0 + 6_100,
+            implement: (async () => {
+              await beforeModelRun();
+              starts2++;
+              return { status: "skipped", reason: "done" };
+            }) as never,
+          },
+          () => {}
+        );
+        expect(starts2).toBe(1);
+      });
+    }
+  });
+
+  test("reclaim cancelling an expired job releases its place and wakes a waiter", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueueIssue(makeIssueJob({ issueNumber: 1, delivery: "d1" }));
+    const holder = (await store.lease("worker-1", 60_000, new Date(T0), WORKER_JOB_KINDS))!;
+    const admitted = await store.admitIssueWork({
+      jobId: holder.id,
+      jobKey: holder.jobKey,
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 1,
+      limits: { maxOpenPrs: 1, maxNewIssuesPerDay: null },
+      modelRunLimit: null,
+      now: new Date(T0),
+      readOpenPulls: async () => ({ openJumiPullCount: 0, existingIssueWork: false }),
+    });
+    expect(admitted.status).toBe("admitted");
+    await store.enqueueIssue(makeIssueJob({ issueNumber: 2, delivery: "d2" }));
+    const waiter = (await store.lease("worker-2", 60_000, new Date(T0), WORKER_JOB_KINDS))!;
+    const refused = await store.admitIssueWork({
+      jobId: waiter.id,
+      jobKey: waiter.jobKey,
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 2,
+      limits: { maxOpenPrs: 1, maxNewIssuesPerDay: null },
+      modelRunLimit: null,
+      now: new Date(T0),
+      readOpenPulls: async () => ({ openJumiPullCount: 0, existingIssueWork: false }),
+    });
+    expect(refused.status).toBe("wait");
+    if (refused.status !== "wait") return;
+    const marker = encodeLimitWaitMarker({
+      limitName: "MAX_OPEN_PRS_PER_REPO",
+      dueAtMs: T0 + MODEL_RUN_WINDOW_MS,
+      parkedAtMs: T0,
+      carriedError: null,
+    });
+    await store.parkModelRunWait(waiter.id, "worker-2", marker, new Date(T0 + MODEL_RUN_WINDOW_MS), new Date(T0), {
+      ...(refused.wakeToken ? { issueWorkWakeToken: refused.wakeToken } : {}),
+    });
+    expect(await store.cancelQueuedForIssue("kirmanak", "demo", 1)).toBe(0);
+    await store.reclaimExpired(2, new Date(T0 + 120_000), 60_000, WORKER_JOB_KINDS);
+    expect((await store.get(holder.id))?.state).toBe("cancelled");
+    expect(store.issueWorkPlaces).toHaveLength(0);
+    const woken = (await store.get(waiter.id))!;
+    expect(woken.leasedUntil).toBeLessThanOrEqual(T0 + 120_000);
+  });
+
+  test("router startup syncs changed deployment limits and wakes held issues", async () => {
+    const store = new MemoryReviewJobStore();
+    const base = Date.now() - 1_000;
+    await store.syncIssueWorkDeploymentLimits({ maxOpenPrsPerRepo: 1, maxNewIssuesPerDay: null }, () => new Date(base));
+    await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d12" }));
+    const row = (await store.lease("worker-1", 60_000, new Date(base), WORKER_JOB_KINDS))!;
+    const refused = await store.admitIssueWork({
+      jobId: row.id,
+      jobKey: row.jobKey,
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 12,
+      limits: { maxOpenPrs: 1, maxNewIssuesPerDay: null },
+      modelRunLimit: null,
+      now: new Date(base),
+      readOpenPulls: async () => ({ openJumiPullCount: 1, existingIssueWork: false }),
+    });
+    expect(refused.status).toBe("wait");
+    if (refused.status !== "wait" || !refused.wakeToken) return;
+    const marker = encodeLimitWaitMarker({
+      limitName: "MAX_OPEN_PRS_PER_REPO",
+      dueAtMs: base + MODEL_RUN_WINDOW_MS,
+      parkedAtMs: base,
+      carriedError: null,
+    });
+    await store.parkModelRunWait(row.id, "worker-1", marker, new Date(base + MODEL_RUN_WINDOW_MS), new Date(base), {
+      issueWorkWakeToken: refused.wakeToken,
+    });
+    expect((await store.get(row.id))?.leasedUntil).toBeGreaterThan(Date.now());
+    const { startReviewer } = await import("../src/server.ts");
+    await startReviewer(makeConfig({ role: "router", databaseUrl: "postgres://unused", maxOpenPrsPerRepo: 2 }), {
+      store,
+      listen: false,
+      logger: () => {},
+    });
+    const woken = (await store.get(row.id))!;
+    expect(woken.state).toBe("queued");
+    expect(woken.leasedUntil).toBeLessThanOrEqual(Date.now());
   });
 });

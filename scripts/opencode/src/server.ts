@@ -2416,6 +2416,10 @@ export async function startReviewer(config: ServiceConfig, deps: StartReviewerDe
   deps = { ...deps, store };
 
   if (config.role === "router") {
+    // Record changed deployment limits once after the startup migration so
+    // held issues wake even when workers run as one-shot Jobs (no tick runs
+    // for a held row until it becomes runnable).
+    await syncIssueWorkDeploymentForTick(store, config, () => Date.now(), logger);
     // GitHub App subscription check: once at router start, fail-open. Reads
     // the App's own subscribed events (`GET /app` with the App JWT) and logs
     // one line per missing required event. Never blocks startup or any job:

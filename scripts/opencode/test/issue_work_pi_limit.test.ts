@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { makeIssueApi } from "../src/forge_fake.ts";
-import { parseLimitWaitMarker } from "../src/model_run_limit.ts";
+import { encodeLimitWaitMarker, parseLimitWaitMarker } from "../src/model_run_limit.ts";
+import { settlePiCreditFailure } from "../src/pi_credit_flow.ts";
 import type { PiJobSeams } from "../src/pi_jobs.ts";
 import { PI_GO_MODEL_ID, PI_GO_PROVIDER_ID } from "../src/pi_opencode_go.ts";
+import { encodePiCreditDeferMarker, PiCreditDeferError } from "../src/pi_pool_hold.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
-import { MemoryReviewJobStore, PI_FRESH_PR_LOOKUP_PREFIX } from "../src/review_jobs.ts";
+import { MemoryReviewJobStore, PI_FRESH_PR_LOOKUP_PREFIX, WORKER_JOB_KINDS } from "../src/review_jobs.ts";
 import { processWorkerTick } from "../src/worker.ts";
 import { makeIssueJob, makePR, makeRepo, makeUser, makeWorkerConfig } from "./fixtures.ts";
 import { withDirs } from "./harness/temp.ts";
@@ -163,5 +165,69 @@ describe("Pi issue-work admission at repository limits", () => {
       expect(counters).toEqual({ sessions: 0, checkouts: 0 });
       expect(store.issueWorkPlaces).toHaveLength(0);
     });
+  });
+
+  test("a Pi credit deferral before the first model run releases the fresh place and wakes a waiter", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueueIssue(makeIssueJob({ issueNumber: 1, delivery: "d1" }));
+    const holder = (await store.lease("worker-1", 60_000, new Date(T0), WORKER_JOB_KINDS))!;
+    const admitted = await store.admitIssueWork({
+      jobId: holder.id,
+      jobKey: holder.jobKey,
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 1,
+      limits: { maxOpenPrs: 1, maxNewIssuesPerDay: null },
+      modelRunLimit: null,
+      now: new Date(T0),
+      readOpenPulls: async () => ({ openJumiPullCount: 0, existingIssueWork: false }),
+    });
+    expect(admitted.status).toBe("admitted");
+    await store.enqueueIssue(makeIssueJob({ issueNumber: 2, delivery: "d2" }));
+    const waiter = (await store.lease("worker-2", 60_000, new Date(T0), WORKER_JOB_KINDS))!;
+    const refused = await store.admitIssueWork({
+      jobId: waiter.id,
+      jobKey: waiter.jobKey,
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 2,
+      limits: { maxOpenPrs: 1, maxNewIssuesPerDay: null },
+      modelRunLimit: null,
+      now: new Date(T0),
+      readOpenPulls: async () => ({ openJumiPullCount: 0, existingIssueWork: false }),
+    });
+    expect(refused.status).toBe("wait");
+    if (refused.status !== "wait") return;
+    const waitMarker = encodeLimitWaitMarker({
+      limitName: "MAX_OPEN_PRS_PER_REPO",
+      dueAtMs: T0 + 24 * 60 * 60 * 1000,
+      parkedAtMs: T0,
+      carriedError: null,
+    });
+    await store.parkModelRunWait(waiter.id, "worker-2", waitMarker, new Date(T0 + 24 * 60 * 60 * 1000), new Date(T0), {
+      ...(refused.wakeToken ? { issueWorkWakeToken: refused.wakeToken } : {}),
+    });
+    const untilMs = T0 + 10_000;
+    const err = new PiCreditDeferError({
+      kind: "hold",
+      untilMs,
+      pool: "go-pool",
+      marker: encodePiCreditDeferMarker({ untilMs, pool: "go-pool" }),
+      attempted: false,
+      generation: 0,
+    });
+    const outcome = await settlePiCreditFailure({
+      store: store as never,
+      row: holder,
+      leasedBy: "worker-1",
+      err,
+      nowMs: T0,
+      logger: () => {},
+      role: "worker",
+    });
+    expect(outcome).toBe("handled");
+    expect((await store.get(holder.id))?.state).toBe("queued");
+    expect(store.issueWorkPlaces).toHaveLength(0);
+    expect((await store.get(waiter.id))?.leasedUntil).toBeLessThanOrEqual(T0);
   });
 });

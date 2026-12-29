@@ -80,6 +80,8 @@ export interface ModelRunRecordInput {
   jobKey: string;
   kind: JobKind;
   now?: Date;
+  /** Fresh-issue metadata carried on later runs of the same implement job (never a new start). */
+  issueWork?: { owner: string; repo: string; issueNumber: number | null };
 }
 
 export interface ModelRunCostInput {

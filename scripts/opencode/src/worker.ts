@@ -790,7 +790,12 @@ async function processWorkerTickLeased(
   const mode = await checkWorkerMode(api, row.owner, row.repo, row.issueNumber, config.botUsername, row.jobKey, logger);
   if (mode === "off" || mode === "review-only") {
     const reason = mode === "off" ? REPO_MODE_OFF_REASON : REPO_MODE_REVIEW_ONLY_REASON;
-    await store.markPublished(row.id, leasedBy, { state: "skipped", reason });
+    await store.markPublished(
+      row.id,
+      leasedBy,
+      { state: "skipped", reason },
+      new Date(extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now())
+    );
     if (row.kind === "follow-up" && row.issueNumber != null) {
       await resolveWorkerHeld(
         api,
@@ -1075,7 +1080,11 @@ async function processWorkerTickLeased(
     if (!row) return true;
     let cleanupRow: ReviewJobRecord | undefined;
     try {
-      const ack = (await store.markCancelled(rowId, leasedBy)) as unknown;
+      const ack = (await store.markCancelled(
+        rowId,
+        leasedBy,
+        new Date(extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now())
+      )) as unknown;
       if (ack === false) {
         // Proven fence refusal: this worker committed nothing, so a later
         // cancelled reread belongs to another actor and gets no cleanup.
@@ -1608,7 +1617,8 @@ async function processWorkerTickLeased(
     const published = await store.markPublished(
       row.id,
       leasedBy,
-      parkWakesReason ? { state, reason, parkWakesReason } : { state, reason }
+      parkWakesReason ? { state, reason, parkWakesReason } : { state, reason },
+      new Date(extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now())
     );
     if (published.promoted > 0) {
       logger(`promoted ${published.promoted} pending wake(s) for ${issueJobKey(job)}`);
@@ -1778,10 +1788,15 @@ async function processWorkerTickLeased(
             if (current.resultMarkdown || current.resultReason) {
               const state = current.resultMarkdown ? "succeeded" : "skipped";
               const reason = current.resultMarkdown ? undefined : (current.resultReason ?? undefined);
-              const published = await store.markPublished(current.id, leasedBy, {
-                state,
-                ...(reason ? { reason } : {}),
-              });
+              const published = await store.markPublished(
+                current.id,
+                leasedBy,
+                {
+                  state,
+                  ...(reason ? { reason } : {}),
+                },
+                new Date(extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now())
+              );
               if (!published.cancelled) recordJobCompleted(current.kind, state);
             } else {
               const published = await publishWorkerFailureRow(store, api, config, current, logger);
