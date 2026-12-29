@@ -18,7 +18,13 @@ import {
   ensureProvenanceIntent,
   noteProvenanceRunners,
 } from "./implement.ts";
-import { piParentGitConfigArgs, piParentGitReadOnlyEnv, piParentGitRepoArgs, runPiParentGit } from "./pi_parent_git.ts";
+import {
+  piParentGitConfigArgs,
+  piParentGitPlanEnv,
+  piParentGitReadOnlyEnv,
+  piParentGitRepoPlan,
+  runPiParentGit,
+} from "./pi_parent_git.ts";
 import type { PiResolvedRoute } from "./pi_profiles.ts";
 import { normalizeForge, ProvenanceCollector, type ProvenanceStore } from "./provenance.ts";
 import type { RunnerStamp } from "./runners.ts";
@@ -71,12 +77,13 @@ export async function piSnapshotWorktreeStatus(workdir: string): Promise<string 
     // Parent-observed snapshot over an agent-writable checkout: minimal env
     // with no provider/forge credential, no repository-configured command
     // execution (jumi#1143). Best-effort like before: unreadable stays unknown.
-    const repoArgs = await piParentGitRepoArgs(workdir);
-    const proc = Bun.spawn(["git", "--no-pager", ...repoArgs, ...piParentGitConfigArgs(), "status", "--porcelain"], {
+    const plan = await piParentGitRepoPlan(workdir);
+    const env = piParentGitPlanEnv(piParentGitReadOnlyEnv(), plan);
+    const proc = Bun.spawn(["git", "--no-pager", ...plan.args, ...piParentGitConfigArgs(), "status", "--porcelain"], {
       cwd: workdir,
       stdout: "pipe",
       stderr: "pipe",
-      env: piParentGitReadOnlyEnv(),
+      env,
     });
     const [stdout, , exitCode] = await Promise.all([
       new Response(proc.stdout).text(),

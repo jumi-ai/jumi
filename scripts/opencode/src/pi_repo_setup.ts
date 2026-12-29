@@ -5,7 +5,10 @@
  * once per admitted implement, ordinary follow-up or conflict, after the existing
  * skip gates and before the first Pi session, independently of `verify`.
  * Same default-branch selection, kind filtering, timeout/cap, worktree
- * cleanup, prompt block and failure policy as legacy (`runRepoSetupForKind`).
+ * cleanup, prompt block and failure policy as legacy (`runRepoSetupForKind`),
+ * except that cleanup unable to establish a safe checkout fails under either
+ * policy. Parent status/reset/clean/recheck use the shared credential-free
+ * parent Git policy (`runPiParentGit`).
  *
  * The command runs via the helper's `runScript` seam using the existing Pi
  * verify-child confinement and credential-free environment
@@ -23,10 +26,11 @@ import { CI_LOG_FILE } from "./ci.ts";
 import { EngineFailedError } from "./engine.ts";
 import { PR_DESCRIPTION_FILE } from "./implement.ts";
 import { preparePiVerifyChild } from "./pi_build_env.ts";
+import { piParentGitReadOnlyEnv, runPiParentGit } from "./pi_parent_git.ts";
 import { assertPiWorkerSandboxAvailable, type PiWorkerSandboxProbe } from "./pi_worker.ts";
 import { type RepoSetupRunScript, runRepoSetupForKind } from "./repo_setup.ts";
 import { ensureSandboxedShellHome } from "./review_sandbox.ts";
-import { type GitRunner, gitConfigArgs, runGit } from "./workspace.ts";
+import type { GitRunner } from "./workspace.ts";
 
 export interface PiRepoSetupOptions {
   api: { getRepoFile?: unknown; getRepo?: unknown };
@@ -38,13 +42,15 @@ export interface PiRepoSetupOptions {
   giteaUrl: string;
   botUsername: string;
   log: (message: string) => void;
-  /** Authenticated parent env for the helper's git reset/clean/status. */
-  gitEnv: Record<string, string | undefined>;
+  /** Kept for caller compatibility; cleanup always uses the credential-free parent Git env. */
+  gitEnv?: Record<string, string | undefined>;
   /** Deployer maximum for `setup` runs. Unset falls back to the env default. */
   timeoutMaxMs?: number;
   sandboxProbe: PiWorkerSandboxProbe;
   /** Injectable setup script runner (tests stub the shell). Receives the credential-free Pi env. */
   runScript?: RepoSetupRunScript;
+  /** Injectable parent Git runner (tests record/fail status/reset/clean). */
+  git?: GitRunner;
 }
 
 /** Parent-staged files setup must not see as dirty; restored afterwards. */
@@ -107,12 +113,15 @@ export async function runPiRepoSetupForWorker(
   const effectiveRunScript: RepoSetupRunScript = async ({ workdir, run, timeoutMs }) =>
     (opts.runScript ?? productionRun)({ workdir, run, timeoutMs, env: verifyEnv });
 
-  const git: GitRunner = (args, runOpts) =>
-    runGit([...gitConfigArgs(), ...args], {
-      cwd: runOpts.cwd,
-      env: opts.gitEnv,
-      ...(runOpts.signal ? { signal: runOpts.signal } : {}),
-    });
+  const localGitEnv = piParentGitReadOnlyEnv({ ...process.env, ...(opts.gitEnv ?? {}) });
+  const git: GitRunner =
+    opts.git ??
+    ((args, runOpts) =>
+      runPiParentGit(args, {
+        cwd: runOpts.cwd,
+        env: localGitEnv,
+        ...(runOpts.signal ? { signal: runOpts.signal } : {}),
+      }));
 
   const stashed = await stashParentStaged(opts.workdir);
   try {
@@ -134,8 +143,9 @@ export async function runPiRepoSetupForWorker(
       ...(opts.timeoutMaxMs !== undefined ? { timeoutMaxMs: opts.timeoutMaxMs } : {}),
       log: opts.log,
       git,
-      gitEnv: opts.gitEnv,
+      gitEnv: localGitEnv,
       runScript: effectiveRunScript,
+      failOnUnsafeCleanup: true,
     });
   } finally {
     await restoreParentStaged(stashed);
