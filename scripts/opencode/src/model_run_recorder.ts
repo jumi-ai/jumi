@@ -115,7 +115,8 @@ async function beginModelRun(input?: {
   }
   // Without a limit or API-key accounting the record only timestamps the run;
   // skip the injected seam clock so existing flows keep their clock budget.
-  const needsClock = state.limit != null || apiKey || issueWork?.useInjectedClock === true;
+  const issueWorkLimited = issueWork?.useInjectedClock === true;
+  const needsClock = state.limit != null || apiKey || issueWorkLimited;
   const nowMs = needsClock ? state.now() : Date.now();
   const now = new Date(nowMs);
   let runId: number | null = null;
@@ -158,7 +159,7 @@ async function beginModelRun(input?: {
       runId = result.runId ?? null;
     } catch (err) {
       if (isModelRunLimitWaitError(err)) throw err;
-      if (state.limit != null || (apiKey && state.usdCap != null)) {
+      if (state.limit != null || (apiKey && state.usdCap != null) || issueWorkLimited) {
         throw new ModelRunLimitRecordError(errorMessage(err));
       }
       lease.admitted = true;
@@ -176,7 +177,7 @@ async function beginModelRun(input?: {
           : {}),
       });
     } catch (err) {
-      if (state.limit != null) throw new ModelRunLimitRecordError(errorMessage(err));
+      if (state.limit != null || issueWorkLimited) throw new ModelRunLimitRecordError(errorMessage(err));
     }
   }
   const settle = async (

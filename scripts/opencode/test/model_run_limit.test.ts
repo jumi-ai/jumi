@@ -20,6 +20,7 @@ import {
   shiftElapsedTimestamps,
   withModelRunAdmission,
 } from "../src/model_run_limit.ts";
+import { bindActiveIssueWork } from "../src/model_run_recorder.ts";
 import { settleModelRunLimitWait } from "../src/model_run_wait.ts";
 import { runPiHop } from "../src/pi_hop.ts";
 import { type PiProfileCatalog, piAdapterQuota } from "../src/pi_profiles.ts";
@@ -249,6 +250,83 @@ describe("model run ledger admission", () => {
       expect(caught).toMatchObject({ name: "ModelRunLimitRecordError", infra: true });
     });
     expect(ran).toBe(0);
+  });
+
+  test("with an issue-work limit and no model-run limit a failed first-run record blocks the run", async () => {
+    let ran = 0;
+    const failingStore = new Proxy(new MemoryReviewJobStore(), {
+      get(target, prop, receiver) {
+        if (prop === "admitModelRun")
+          return async () => {
+            throw new Error("ledger down");
+          };
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const store = failingStore as unknown as MemoryReviewJobStore;
+    const engine = withModelRunAdmission(async () => {
+      ran++;
+      return { status: "ok" as const };
+    });
+    await runWithModelRunRecorder({ limit: null, now: () => 5_000 }, async () => {
+      bindActiveModelRunLease({ jobId: 1, jobKey: "implement:o/r#1", kind: "implement", store });
+      bindActiveIssueWork({
+        owner: "o",
+        repo: "r",
+        issueNumber: 1,
+        useInjectedClock: true,
+        ensure: async () => ({ countsAsNewIssue: true }),
+      });
+      let caught: unknown;
+      try {
+        await engine({ model: "openai/gpt-5.5", workdir: "/work/x" });
+      } catch (err) {
+        caught = err;
+      }
+      expect(isModelRunLimitRecordError(caught)).toBe(true);
+      expect(caught).toMatchObject({ name: "ModelRunLimitRecordError", infra: true });
+    });
+    expect(ran).toBe(0);
+  });
+
+  test("with an issue-work limit and no model-run limit a failed later-run record blocks the run", async () => {
+    let ran = 0;
+    const failingStore = new Proxy(new MemoryReviewJobStore(), {
+      get(target, prop, receiver) {
+        if (prop === "recordModelRun")
+          return async () => {
+            throw new Error("ledger down");
+          };
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const store = failingStore as unknown as MemoryReviewJobStore;
+    const engine = withModelRunAdmission(async () => {
+      ran++;
+      return { status: "ok" as const };
+    });
+    await runWithModelRunRecorder({ limit: null, now: () => 5_000 }, async () => {
+      bindActiveModelRunLease({ jobId: 1, jobKey: "implement:o/r#1", kind: "implement", store });
+      bindActiveIssueWork({
+        owner: "o",
+        repo: "r",
+        issueNumber: 1,
+        useInjectedClock: true,
+        ensure: async () => ({ countsAsNewIssue: true }),
+      });
+      await engine({ model: "openai/gpt-5.5", workdir: "/work/x" });
+      let caught: unknown;
+      try {
+        await engine({ model: "openai/gpt-5.5", workdir: "/work/x" });
+      } catch (err) {
+        caught = err;
+      }
+      expect(isModelRunLimitRecordError(caught)).toBe(true);
+      expect(caught).toMatchObject({ name: "ModelRunLimitRecordError", infra: true });
+    });
+    expect(ran).toBe(1);
   });
 });
 

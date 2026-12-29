@@ -216,7 +216,7 @@ function commitTouchesSettings(commit: unknown): boolean | "unknown" {
   return sawList ? false : "unknown";
 }
 
-/** Explicit commit file lists prove a `.jumi.yml` change yes or no; undefined when the payload carries no file lists. */
+/** Explicit commit file lists are positive evidence of a `.jumi.yml` change; missing settings fall through to before/after reading. */
 function pushCommitListsChangeRepoSettings(payload: PushPayloadLike): boolean | undefined {
   let inspected = false;
   let sawList = false;
@@ -233,9 +233,10 @@ function pushCommitListsChangeRepoSettings(payload: PushPayloadLike): boolean | 
 }
 
 /**
- * Whether a default-branch push changed `.jumi.yml`. Uses push commit file
- * lists when present, otherwise compares the settings file at `before` and
- * `after` when a file reader is available.
+ * Whether a default-branch push changed `.jumi.yml`. Treats push commit file
+ * lists as positive evidence only (the payload may list only some commits),
+ * then compares the settings file at `before` and `after` when a file reader
+ * is available.
  */
 export async function pushChangesRepoSettings(
   payload: PushPayloadLike,
@@ -248,8 +249,7 @@ export async function pushChangesRepoSettings(
 ): Promise<boolean> {
   const target = isDefaultBranchPush(payload);
   if (!target) return false;
-  const fromCommits = pushCommitListsChangeRepoSettings(payload);
-  if (fromCommits !== undefined) return fromCommits;
+  if (pushCommitListsChangeRepoSettings(payload) === true) return true;
   if (!readFileAtRef) return false;
   const before = typeof payload.before === "string" && !isZeroRef(payload.before) ? payload.before : undefined;
   const after = typeof payload.after === "string" && !isZeroRef(payload.after) ? payload.after : undefined;

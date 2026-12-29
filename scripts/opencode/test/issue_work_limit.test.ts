@@ -799,6 +799,66 @@ describe("wake races, failure release and catch-up", () => {
     });
   });
 
+  test("a GitHub push wakes held issues when the changed .jumi.yml is missing from the payload commit lists", async () => {
+    await withWorkspace(async (home) => {
+      const base = Date.now() - 5_000;
+      const store = new MemoryReviewJobStore();
+      const beforeRef = "1111111111111111111111111111111111111111";
+      const afterRef = "2222222222222222222222222222222222222222";
+      const api = makeIssueApi({
+        getRepo: async () => makeRepo(),
+        listOpenPulls: async () => [jumiPr(1)] as never,
+        getRepoFile: async (_owner, _repo, path, ref) => {
+          if (path !== ".jumi.yml") return { found: false as const };
+          if (ref === beforeRef) return { found: true as const, content: "max_open_prs: 1\n" };
+          if (ref === afterRef) return { found: true as const, content: "max_open_prs: 2\n" };
+          return { found: false as const };
+        },
+      });
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d12" }));
+      await processWorkerTick(
+        store,
+        makeWorkerConfig({ home, maxOpenPrsPerRepo: 1 }),
+        api,
+        "worker-1",
+        {
+          now: () => base,
+          implement: (async () => {
+            await beforeModelRun();
+            return { status: "skipped", reason: "done" };
+          }) as never,
+        },
+        () => {}
+      );
+      expect((await store.get(1))?.leasedUntil).toBeGreaterThan(Date.now());
+      const response = await handleGithubWebhookEvent(
+        new TextEncoder().encode(
+          JSON.stringify(
+            makePushPayload({
+              before: beforeRef,
+              after: afterRef,
+              commits: [{ modified: ["src/other.ts"] }],
+              repository: makeRepo({
+                html_url: "https://github.com/kirmanak/demo",
+                clone_url: "https://github.com/kirmanak/demo.git",
+              }),
+            })
+          )
+        ),
+        "push",
+        "d-gh-push-settings-unlisted",
+        { giteaUrl: "https://github.com", allowedOrgs: ["kirmanak"], allowedRepos: [], botUsername: "jumi" },
+        {
+          review: store,
+          worker: { queue: { enqueue: () => ({ key: "k", queued: false }) }, api: api as never },
+          logger: () => {},
+        } as never
+      );
+      expect(response.status).toBe(202);
+      expect((await store.get(1))?.leasedUntil).toBeLessThanOrEqual(Date.now());
+    });
+  });
+
   test("a GitHub pull_request closed/merged event wakes a held issue through the GitHub handler", async () => {
     await withWorkspace(async (home) => {
       const base = Date.now() - 5_000;
