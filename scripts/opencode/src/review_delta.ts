@@ -150,15 +150,23 @@ export function findPreviousReview(opts: {
   return { sha: latest.sha, findings: dedupe(findings) };
 }
 
-function parseNumstat(output: string): Array<{ path: string; additions: number; deletions: number }> {
-  const out: Array<{ path: string; additions: number; deletions: number }> = [];
+export interface NumstatEntry {
+  path: string;
+  binary: boolean;
+  additions: number;
+  deletions: number;
+}
+
+export function parseNumstat(output: string): NumstatEntry[] {
+  const out: NumstatEntry[] = [];
   for (const record of output.split("\0")) {
     const match = /^(\d+|-)\t(\d+|-)\t(.+)$/s.exec(record.replace(/^\n+/, ""));
     if (!match) continue;
     out.push({
-      path: match[3],
-      additions: match[1] === "-" ? 0 : Number.parseInt(match[1], 10),
-      deletions: match[2] === "-" ? 0 : Number.parseInt(match[2], 10),
+      path: match[3]!,
+      binary: match[1] === "-" || match[2] === "-",
+      additions: match[1] === "-" ? 0 : Number.parseInt(match[1]!, 10),
+      deletions: match[2] === "-" ? 0 : Number.parseInt(match[2]!, 10),
     });
   }
   return out;
