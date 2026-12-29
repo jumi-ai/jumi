@@ -1452,17 +1452,19 @@ describe("GithubAPI", () => {
     expect(message).not.toContain(otherPat);
   });
 
-  test("same-host attachment still sends the bearer token", async () => {
-    let authorization: string | undefined;
+  test("same-host attachment is anonymous even when listed", async () => {
+    let authorization: string | undefined = "unset";
     globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
       authorization = (init?.headers as Record<string, string> | undefined)?.Authorization;
       return new Response(new Uint8Array([1]));
     }) as unknown as typeof fetch;
 
     const bytes = await new GithubAPI({ token: "token-1", apiUrl: "https://api.github.com" }).downloadAttachmentBytes(
-      "https://api.github.com/attachments/1"
+      "https://api.github.com/attachments/1",
+      undefined,
+      { listed: true }
     );
-    expect(authorization).toBe("Bearer token-1");
+    expect(authorization).toBeUndefined();
     expect(bytes).toEqual(new Uint8Array([1]));
   });
 

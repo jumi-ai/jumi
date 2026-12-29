@@ -1,3 +1,4 @@
+import { type AttachmentDownloadOptions, fetchAttachment } from "./attachment_download.ts";
 import { readBoundedAttachmentBytes, readBoundedErrorText } from "./attachment_transfer.ts";
 import { FORGE_CAPABILITIES, type ForgeCapabilities } from "./forge_capabilities.ts";
 import { forgeRequestError, isForbiddenError, isNotFoundError } from "./forge_errors.ts";
@@ -1477,8 +1478,8 @@ export class GithubAPI {
   /**
    * GitHub has no issue-asset list API: attachments only appear as
    * `user-attachments` URLs in the issue/PR body. The parent extracts those
-   * URLs from the body (see `attachments.ts`) instead of listing here.
-   * Documented as not supported for listing; download is attempted below.
+   * URLs from the body (see `attachments.ts`) instead of listing here, and
+   * these empty listings never grant a listed-asset decision.
    */
   async listIssueAttachments(): Promise<never[]> {
     return [];
@@ -1488,25 +1489,23 @@ export class GithubAPI {
     return [];
   }
 
-  /** Parent-side download of a `user-attachments` URL with the parent's token. */
-  async downloadAttachmentBytes(url: string, maxBytes?: number): Promise<Uint8Array> {
-    // Only attach the parent token when the target lives on the configured
-    // forge host. Body-extracted URLs are untrusted input: sending
-    // `Authorization` to an arbitrary host would exfiltrate the token.
-    let sameHost = false;
-    try {
-      sameHost = new URL(url).host.toLowerCase() === new URL(this.base).host.toLowerCase();
-    } catch {
-      sameHost = false;
-    }
-    // Do not mint or send a token for an off-host URL. A configured static token is still scrubbed.
-    const token = sameHost ? await this.accessToken() : undefined;
-    const res = await this.fetchGithub(url, url, {
-      headers: {
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        Accept: "application/octet-stream",
-        "User-Agent": "jumi",
-      },
+  /**
+   * Parent-side anonymous download of a `user-attachments` URL.
+   *
+   * GitHub has no attachment listing (its listing methods return empty), so
+   * no listed-asset decision can ever authorize a download. The downloader
+   * never sends Authorization, never mints or looks up an installation
+   * token, and keeps the configured static token scrubbed from errors. Any
+   * `listed` option is ignored.
+   */
+  async downloadAttachmentBytes(
+    url: string,
+    maxBytes?: number,
+    _options?: AttachmentDownloadOptions
+  ): Promise<Uint8Array> {
+    const res = await fetchAttachment(url, {
+      headers: { Accept: "application/octet-stream", "User-Agent": "jumi" },
+      fetch: (hopUrl, init) => this.fetchGithub(hopUrl, hopUrl, init),
     });
     if (!res.ok) {
       const text = await readBoundedErrorText(res).catch(() => "");
@@ -1521,7 +1520,7 @@ export class GithubAPI {
         url,
         status: res.status,
         body: text,
-        secrets: [token, this.staticToken],
+        secrets: [this.staticToken],
       });
       throw attachGithubRateLimitInfo(attachmentErr, attachmentInfo);
     }
