@@ -250,6 +250,8 @@ export interface PiJobSeams {
   verifyRunScript?: import("./repo_verify.ts").RepoVerifyRunScript;
   /** Injectable setup script runner (tests stub the shell; receives the credential-free Pi env). */
   setupRunScript?: import("./repo_setup.ts").RepoSetupRunScript;
+  /** Injectable setup parent Git runner (tests record/fail status/reset/clean). */
+  setupGit?: import("./workspace.ts").GitRunner;
   /** Injectable clock. */
   nowMs?: () => number;
   /** Injectable review prompt timer (tests drive expiry with fake time). */
@@ -2007,6 +2009,7 @@ export async function runPiWorkerJob(
       ...(opts.setupTimeoutMaxMs !== undefined ? { timeoutMaxMs: opts.setupTimeoutMaxMs } : {}),
       sandboxProbe: sandboxProbeOf(opts.seams),
       ...(opts.seams?.setupRunScript ? { runScript: opts.seams.setupRunScript } : {}),
+      ...(opts.seams?.setupGit ? { git: opts.seams.setupGit } : {}),
     });
     if (setup.ran) {
       piRepoSetupBlock = setup.promptBlock;

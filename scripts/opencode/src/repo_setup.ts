@@ -56,6 +56,8 @@ interface RepoSetupOutcome {
   promptBlock: string;
   /** Human reason naming the setup error (for the `fail` policy). */
   failureReason?: string;
+  /** True when cleanup could not establish a clean, verified checkout. */
+  cleanupFailed?: boolean;
 }
 
 export type RepoSetupResult = { ran: false } | RepoSetupOutcome;
@@ -308,7 +310,7 @@ export async function runRepoSetupForJob(opts: RunRepoSetupOpts): Promise<RepoSe
     const runScript = opts.runScript ?? runRepoChildScript;
     const result = await runScript({ workdir: opts.workdir, run, timeoutMs, env });
     const tail = tailBytes(result.output, REPO_SCRIPT_OUTPUT_TAIL_BYTES);
-    const reportFailed = (failureReason: string): RepoSetupOutcome => {
+    const reportFailed = (failureReason: string, cleanupFailed = false): RepoSetupOutcome => {
       logDiagnostic(log, "repo_setup", {
         kind: opts.kind,
         state: "failed",
@@ -323,7 +325,8 @@ export async function runRepoSetupForJob(opts: RunRepoSetupOpts): Promise<RepoSe
         durationMs: result.durationMs,
         tail,
         promptBlock: formatRepoSetupPromptBlock("failed", { exitCode: result.exitCode, tail }),
-        failureReason,
+        failureReason: redactRepoScriptOutput(failureReason),
+        ...(cleanupFailed ? { cleanupFailed: true } : {}),
       };
     };
     // Restore the pre-setup tree and re-check it. Every git error is
@@ -361,7 +364,7 @@ export async function runRepoSetupForJob(opts: RunRepoSetupOpts): Promise<RepoSe
         const recheck = await checkPorcelain();
         if (restoreError !== undefined || recheck.error !== undefined || recheck.porcelain) {
           const detail = restoreError ?? recheck.error ?? "worktree still dirty after restore";
-          return reportFailed(`repository setup failed: cannot restore worktree (${detail})`);
+          return reportFailed(`repository setup failed: cannot restore worktree (${detail})`, true);
         }
         if (check.porcelain) {
           const failureReason = setupFailureReason("dirty");
@@ -413,7 +416,7 @@ export async function runRepoSetupForJob(opts: RunRepoSetupOpts): Promise<RepoSe
       const recheck = await checkPorcelain();
       if (restoreError !== undefined || recheck.error !== undefined || recheck.porcelain) {
         const detail = restoreError ?? recheck.error ?? "worktree still dirty after restore";
-        return reportFailed(`repository setup failed: cannot restore worktree (${detail})`);
+        return reportFailed(`repository setup failed: cannot restore worktree (${detail})`, true);
       }
       if (check.porcelain) {
         const failureReason = setupFailureReason("dirty");
@@ -475,6 +478,8 @@ export interface RepoSetupForKindOpts {
   gitEnv: Record<string, string | undefined>;
   /** Injectable script runner (tests stub the shell). */
   runScript?: RepoSetupRunScript;
+  /** When true, unsafe cleanup fails under either policy (Pi workers). */
+  failOnUnsafeCleanup?: boolean;
 }
 
 export interface RepoSetupForKindResult {
@@ -516,7 +521,9 @@ export async function runRepoSetupForKind(opts: RepoSetupForKindOpts): Promise<R
   if (!result.ran || result.state === "ok") {
     return result.ran ? { ran: true, promptBlock: result.promptBlock } : { ran: false };
   }
-  if ((setupForKind(load, opts.kind)?.onFailure ?? "continue") !== "fail") {
+  const onFailure = setupForKind(load, opts.kind)?.onFailure ?? "continue";
+  const unsafeCleanup = result.cleanupFailed === true && opts.failOnUnsafeCleanup === true;
+  if (!unsafeCleanup && onFailure !== "fail") {
     return { ran: true, promptBlock: result.promptBlock };
   }
   return {

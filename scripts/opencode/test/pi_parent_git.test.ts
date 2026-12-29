@@ -28,7 +28,7 @@ import {
   piParentGitConfigArgs,
   piParentGitReadOnlyEnv,
   piParentGitReleaseEnv,
-  piParentGitRepoArgs,
+  piParentGitRepoPlan,
   runPiParentGit,
 } from "../src/pi_parent_git.ts";
 import { piSnapshotWorktreeStatus } from "../src/pi_provenance.ts";
@@ -279,7 +279,7 @@ describe("pi parent git hardening", () => {
       const markersDir = await mkdtemp(join(tmpdir(), "jumi-pi-markers-"));
       try {
         await plantWorkerPayloads(workdir, markersDir);
-        const flat = (await piParentGitRepoArgs(workdir)).join("\n");
+        const flat = (await piParentGitRepoPlan(workdir)).args.join("\n");
         expect(flat).toContain("filter.evil.clean=cat");
         expect(flat).toContain("filter.evil.smudge=cat");
         expect(flat).toContain("filter.evil.required=false");
@@ -292,7 +292,7 @@ describe("pi parent git hardening", () => {
         expect(flat).toContain("alias.push=");
         expect(flat).toContain("http.https://forge.example.proxy=");
         // Discovered resets precede the baseline proxy helper so the proxy stays last.
-        const combined = [...(await piParentGitRepoArgs(workdir)), ...piParentGitConfigArgs()].join("\n");
+        const combined = [...(await piParentGitRepoPlan(workdir)).args, ...piParentGitConfigArgs()].join("\n");
         const firstReset = combined.indexOf("credential.helper=");
         expect(firstReset).toBeGreaterThanOrEqual(0);
         const lastHelper = combined.lastIndexOf("credential.helper=");
