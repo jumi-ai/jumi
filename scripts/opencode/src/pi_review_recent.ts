@@ -11,33 +11,20 @@
  */
 
 import { byteLength } from "./diagnostics.ts";
-import { isJumiWorkerBody } from "./followup_webhook.ts";
+import { parseReviewedCommitShas } from "./followup.ts";
 import type { Comment, PullReview } from "./ports.ts";
-import { loginEquals } from "./util/login.ts";
+import { type NumstatEntry, parseNumstat, selectEligibleReviewCandidates } from "./review_delta.ts";
 
 const PI_RECENT_SUMMARY_MAX_BYTES = 4096;
 const MAX_COMMIT_RECORDS = 200;
-const REVIEWED_COMMIT_RE = /Reviewed commit:\s*`([^`]*)`/gi;
 const HEX_COMMIT_ID_RE = /^[0-9a-fA-F]{4,64}$/;
 const FULL_COMMIT_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 type GitLike = (args: string[], opts: { cwd: string; env: Record<string, string | undefined> }) => Promise<string>;
 
-interface ReviewCandidate {
-  at: number;
-  ids: string[];
-}
-
 interface CommitChange {
   sha: string;
   subject: string;
-}
-
-interface FileChange {
-  path: string;
-  binary: boolean;
-  additions: number;
-  deletions: number;
 }
 
 function parseTime(value: string | undefined): number {
@@ -51,56 +38,28 @@ function isPendingReview(review: PullReview): boolean {
   return blob.includes("pending");
 }
 
-function reviewIdsFromBody(body: string): string[] {
-  const ids: string[] = [];
-  for (const match of body.matchAll(REVIEWED_COMMIT_RE)) {
-    ids.push(match[1] ?? "");
-  }
-  return ids;
-}
-
-function reviewIdsFromPullReview(review: PullReview, body: string): string[] {
-  const ids = reviewIdsFromBody(body);
-  if (typeof review.commit_id === "string" && review.commit_id.trim() !== "") {
-    ids.push(review.commit_id);
-  }
-  return ids;
-}
-
-/** Latest bot-authored Jumi review artifact(s) carrying this pull's marker. */
+/** Commit ID candidates carried by the latest eligible Jumi review artifact(s). */
 function latestJumiReviewIdLists(opts: {
   comments: readonly Comment[];
   reviews: readonly PullReview[];
   botUsername: string;
   marker: string;
 }): string[][] | undefined {
-  const candidates: ReviewCandidate[] = [];
-  const consider = (at: number, ids: string[]) => {
-    candidates.push({ at, ids });
-  };
-  for (const comment of opts.comments) {
-    const body = comment.body ?? "";
-    if (!body.includes(opts.marker)) continue;
-    if (!loginEquals(comment.user?.login, opts.botUsername)) continue;
-    if (isJumiWorkerBody(body)) continue;
-    consider(parseTime(comment.updated_at || comment.created_at), reviewIdsFromBody(body));
-  }
-  for (const review of opts.reviews) {
-    if (review.dismissed || isPendingReview(review)) continue;
-    const body = typeof review.body === "string" ? review.body : (review.content ?? "");
-    if (!body.includes(opts.marker)) continue;
-    if (!loginEquals(review.user?.login, opts.botUsername)) continue;
-    if (isJumiWorkerBody(body)) continue;
-    consider(
-      parseTime(review.submitted_at ?? review.updated_at ?? review.created_at ?? ""),
-      reviewIdsFromPullReview(review, body)
-    );
-  }
+  const candidates = selectEligibleReviewCandidates(opts).filter(
+    (candidate) => !(candidate.review && isPendingReview(candidate.review))
+  );
   if (candidates.length === 0) return undefined;
-  const latestAt = Math.max(...candidates.map((candidate) => candidate.at));
+  const latestAt = Math.max(...candidates.map((candidate) => parseTime(candidate.at)));
   // Equal-time artifacts (for example a sticky and review of the same result)
   // all describe the latest review; their IDs must agree.
-  return candidates.filter((candidate) => candidate.at === latestAt).map((candidate) => candidate.ids);
+  return candidates
+    .filter((candidate) => parseTime(candidate.at) === latestAt)
+    .map((candidate) => {
+      const ids = parseReviewedCommitShas(candidate.body);
+      const commitId = candidate.review?.commit_id;
+      if (typeof commitId === "string" && commitId.trim() !== "") ids.push(commitId);
+      return ids;
+    });
 }
 
 async function resolveCommitId(
@@ -118,32 +77,6 @@ async function resolveCommitId(
   } catch {
     return undefined;
   }
-}
-
-function parseNumstat(output: string): FileChange[] {
-  const files: FileChange[] = [];
-  for (const rawRecord of output.split("\0")) {
-    const record = rawRecord.replace(/^\n+/, "");
-    if (!record) continue;
-    const firstTab = record.indexOf("\t");
-    if (firstTab < 0) continue;
-    const secondTab = record.indexOf("\t", firstTab + 1);
-    if (secondTab < 0) continue;
-    const addRaw = record.slice(0, firstTab);
-    const delRaw = record.slice(firstTab + 1, secondTab);
-    const path = record.slice(secondTab + 1);
-    if (!path) continue;
-    if (!/^(?:\d+|-)$/.test(addRaw) || !/^(?:\d+|-)$/.test(delRaw)) continue;
-    if (addRaw === "-" || delRaw === "-") {
-      files.push({ path, binary: true, additions: 0, deletions: 0 });
-      continue;
-    }
-    const additions = Number.parseInt(addRaw, 10);
-    const deletions = Number.parseInt(delRaw, 10);
-    if (!Number.isFinite(additions) || !Number.isFinite(deletions)) continue;
-    files.push({ path, binary: false, additions, deletions });
-  }
-  return files;
 }
 
 function parseCommits(output: string, limit: number): { commits: CommitChange[]; truncated: boolean } {
@@ -241,7 +174,7 @@ function formatCommits(commits: readonly CommitChange[]): string[] {
   return commits.map((commit) => `    <commit sha="${commit.sha}">${escapeData(commit.subject)}</commit>`);
 }
 
-function formatFiles(files: readonly FileChange[]): string[] {
+function formatFiles(files: readonly NumstatEntry[]): string[] {
   return files.map((file) =>
     file.binary
       ? `    <file name="${escapeData(file.path)}" binary="true" />`

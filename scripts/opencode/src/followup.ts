@@ -528,12 +528,17 @@ export function lastCheckTrailer(body: string): { state: "success" | "failure"; 
   return parseLastCheckTrailer(body);
 }
 
-export function parseReviewedCommitSha(body: string): string | undefined {
+export function parseReviewedCommitShas(body: string): string[] {
+  const shas: string[] = [];
   for (const line of body.split(/\r?\n/)) {
     const match = REVIEWED_COMMIT_RE.exec(line.trim());
-    if (match) return match[1];
+    if (match?.[1]) shas.push(match[1]);
   }
-  return undefined;
+  return shas;
+}
+
+export function parseReviewedCommitSha(body: string): string | undefined {
+  return parseReviewedCommitShas(body)[0];
 }
 
 export function commitMatchesHead(stickySha: string, headSha: string): boolean {

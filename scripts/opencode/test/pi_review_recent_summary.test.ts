@@ -423,6 +423,7 @@ describe("Pi recent changes summary builder", () => {
       const reviewed = git(dir, ["rev-parse", "HEAD"]);
       await writeFile(join(dir, "src/img.bin"), Buffer.from([0, 1, 2, 3, 4, 5, 6, 7]));
       await writeFileIn(dir, "src/a.ts", 'a changed <tag> & "quoted"\n');
+      await writeFileIn(dir, 'src/a"><b.ts', "x\n");
       git(dir, ["add", "-A"]);
       git(dir, ["commit", "-qm", 'subject <img src=x onerror=bad> & "quote" INS-1495']);
       const gitRun = (args: string[], opts: { cwd: string; env: Record<string, string | undefined> }) =>
@@ -430,7 +431,7 @@ describe("Pi recent changes summary builder", () => {
       const env = gitTestEnv();
       const comment = (body: string): Comment => ({
         id: 1,
-        body,
+        body: `${body}\n\n<!-- jumi-check: failure -->`,
         user: { login: "jumi" },
         created_at: "2026-05-23T00:00:00Z",
         updated_at: "2026-05-23T00:00:00Z",
@@ -439,7 +440,7 @@ describe("Pi recent changes summary builder", () => {
       const baseOpts = {
         botUsername: "jumi",
         marker,
-        prFilenames: ["src/a.ts", "src/img.bin"],
+        prFilenames: ["src/a.ts", "src/img.bin", 'src/a"><b.ts'],
         git: gitRun,
         cwd: dir,
         env,
@@ -456,6 +457,8 @@ describe("Pi recent changes summary builder", () => {
       expect(ok ?? "").not.toMatch(/src\/img\.bin[^>]*additions="0"/);
       expect(ok ?? "").toContain("&lt;img src=x onerror=bad&gt;");
       expect(ok ?? "").not.toContain("<img src=x");
+      expect(ok ?? "").toContain('name="src/a&quot;&gt;&lt;b.ts"');
+      expect(ok ?? "").not.toContain('src/a"><b.ts');
 
       const conflict = await buildPiReviewRecentSummary({
         ...baseOpts,
