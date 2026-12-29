@@ -36,6 +36,8 @@ import { ignoreConflictsLabelSetting } from "./repo_settings_keys/ignore_conflic
 import { maintainerQuestionsHoldMergeSetting } from "./repo_settings_keys/maintainer_questions_hold_merge.ts";
 import { maxConflictRoundsSetting } from "./repo_settings_keys/max_conflict_rounds.ts";
 import { maxFollowupRoundsSetting } from "./repo_settings_keys/max_followup_rounds.ts";
+import { maxNewIssuesPerDaySetting } from "./repo_settings_keys/max_new_issues_per_day.ts";
+import { maxOpenPrsSetting } from "./repo_settings_keys/max_open_prs.ts";
 import { maxSuggestionsSetting } from "./repo_settings_keys/max_suggestions.ts";
 import { modeSetting } from "./repo_settings_keys/mode.ts";
 import { noAutomergeLabelSetting } from "./repo_settings_keys/no_automerge_label.ts";
@@ -105,6 +107,8 @@ export const REPO_SETTINGS_REGISTRY = [
   maintainerQuestionsHoldMergeSetting,
   maxConflictRoundsSetting,
   maxFollowupRoundsSetting,
+  maxNewIssuesPerDaySetting,
+  maxOpenPrsSetting,
   maxSuggestionsSetting,
   modeSetting,
   noAutomergeLabelSetting,

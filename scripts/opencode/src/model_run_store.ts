@@ -8,6 +8,12 @@
 
 import { memoryAdmitApiKeyModelRun, pgAdmitApiKeyModelRun } from "./api_key_spend_store.ts";
 import {
+  memoryIssueWorkWakeToken,
+  memoryModelRunIssueFields,
+  pgInsertPlainModelRun,
+  pgParkModelRunWaitWithWake,
+} from "./issue_work_store.ts";
+import {
   isLimitWaitMarker,
   MODEL_RUN_WINDOW_MS,
   type ModelRunAdmissionInput,
@@ -72,6 +78,7 @@ export function memoryAdmitModelRun(
   const nowMs = input.now?.getTime() ?? Date.now();
   if (input.apiKey === true) return memoryAdmitApiKeyModelRun(host, input);
   const limit = input.limit != null && input.limit > 0 ? input.limit : null;
+  const issueFields = memoryModelRunIssueFields(host, input);
   if (limit == null) {
     host.modelRuns.push({
       id: nextModelRunId(host),
@@ -79,6 +86,7 @@ export function memoryAdmitModelRun(
       jobKey: input.jobKey,
       kind: input.kind,
       startedAt: nowMs,
+      ...issueFields,
     });
     return Promise.resolve({ admitted: true });
   }
@@ -97,6 +105,7 @@ export function memoryAdmitModelRun(
     jobKey: input.jobKey,
     kind: input.kind,
     startedAt: nowMs,
+    ...issueFields,
   });
   return Promise.resolve({ admitted: true, limit, windowCount: runs.length + 1 });
 }
@@ -115,16 +124,28 @@ export function memoryRecordModelRun(host: MemoryModelRunHost, input: ModelRunRe
 
 export function memoryParkModelRunWait(
   host: MemoryModelRunHost,
-  args: { id: number; leasedBy: string; marker: string; dueAt: Date; now?: Date }
+  args: {
+    id: number;
+    leasedBy: string;
+    marker: string;
+    dueAt: Date;
+    now?: Date;
+    issueWorkWakeToken?: string;
+  }
 ): Promise<boolean> {
   const row = host.rows.find((candidate) => candidate.id === args.id);
   if (!row || row.state !== "leased" || row.leasedBy !== args.leasedBy) return Promise.resolve(false);
   if (row.cancelRequested) return Promise.resolve(false);
   if (row.resultMarkdown || row.resultReason) return Promise.resolve(false);
   const nowMs = args.now?.getTime() ?? Date.now();
+  const owner = (row as { owner?: string }).owner ?? "";
+  const repo = (row as { repo?: string }).repo ?? "";
+  const wakeChanged =
+    args.issueWorkWakeToken !== undefined &&
+    memoryIssueWorkWakeToken(host as never, owner, repo) !== args.issueWorkWakeToken;
   row.state = "queued";
   row.leasedBy = null;
-  row.leasedUntil = args.dueAt.getTime();
+  row.leasedUntil = wakeChanged ? nowMs : args.dueAt.getTime();
   delete row.leasedStartedAt;
   row.error = args.marker;
   row.updatedAt = nowMs;
@@ -152,10 +173,7 @@ export async function pgAdmitModelRun(sql: SqlClient, input: ModelRunAdmissionIn
     if (input.apiKey === true) return await pgAdmitApiKeyModelRun(sql, input);
     const limit = input.limit != null && input.limit > 0 ? input.limit : null;
     if (limit == null) {
-      await sql.unsafe(
-        `INSERT INTO jumi_model_runs (job_id, job_key, kind, started_at) VALUES ($1, $2, $3, $4::timestamptz)`,
-        [input.jobId, input.jobKey, input.kind, nowIso]
-      );
+      await pgInsertPlainModelRun(sql, input, nowIso);
       return { admitted: true };
     }
     const limitValue = limit;
@@ -187,10 +205,7 @@ export async function pgAdmitModelRun(sql: SqlClient, input: ModelRunAdmissionIn
           dueAtMs: Number.isFinite(dueMs) ? dueMs + MODEL_RUN_WINDOW_MS : now.getTime() + MODEL_RUN_WINDOW_MS,
         };
       }
-      await tx.unsafe(
-        `INSERT INTO jumi_model_runs (job_id, job_key, kind, started_at) VALUES ($1, $2, $3, $4::timestamptz)`,
-        [input.jobId, input.jobKey, input.kind, nowIso]
-      );
+      await pgInsertPlainModelRun(tx, input, nowIso);
       return { admitted: true, limit: limitValue, windowCount: count + 1 };
     });
   } catch (err) {
@@ -212,9 +227,19 @@ export async function pgRecordModelRun(sql: SqlClient, input: ModelRunRecordInpu
 
 export async function pgParkModelRunWait(
   sql: SqlClient,
-  args: { id: number; leasedBy: string; marker: string; dueAt: Date; now?: Date }
+  args: {
+    id: number;
+    leasedBy: string;
+    marker: string;
+    dueAt: Date;
+    now?: Date;
+    issueWorkWakeToken?: string;
+  }
 ): Promise<boolean> {
   try {
+    if (args.issueWorkWakeToken !== undefined) {
+      return await pgParkModelRunWaitWithWake(sql, { ...args, issueWorkWakeToken: args.issueWorkWakeToken });
+    }
     const rows = asPgRows<{ id: unknown }>(
       await sql.unsafe(
         `UPDATE review_jobs
@@ -227,7 +252,7 @@ export async function pgParkModelRunWait(
          WHERE id = $1 AND leased_by = $2 AND state = 'leased'
            AND cancel_requested = FALSE
            AND result_markdown IS NULL AND result_reason IS NULL
-           RETURNING id`,
+         RETURNING id`,
         [args.id, args.leasedBy, args.marker, args.dueAt.toISOString()]
       )
     );

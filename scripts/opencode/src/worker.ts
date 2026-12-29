@@ -32,6 +32,12 @@ import { abandonProvenanceIntent, cancelIssueWork, implementIssue, issueJobKey }
 import { type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
 import { piSeamsWithClock } from "./infra_reconcile.ts";
 import {
+  bindIssueWorkAdmissionForWorker,
+  releaseIssueWorkOnLimitWait,
+  settleIssueWorkTerminal,
+  syncIssueWorkDeploymentForTick,
+} from "./issue_work_admission.ts";
+import {
   bindActiveModelRunLease,
   isModelRunLimitWaitError,
   resolveModelRunLimit,
@@ -752,6 +758,12 @@ async function processWorkerTickLeased(
     logger("quota cooldown");
     return "idle";
   }
+  await syncIssueWorkDeploymentForTick(
+    store,
+    config,
+    () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+    logger
+  );
   const row = await store.lease(leasedBy, config.leaseMs, new Date(nowMs), WORKER_JOB_KINDS);
   if (!row) return "idle";
   bindActiveModelRunLease({ jobId: row.id, jobKey: row.jobKey, kind: row.kind, store });
@@ -944,6 +956,16 @@ async function processWorkerTickLeased(
         };
   if (effectiveLease !== config.leaseMs) {
     await store.heartbeat(row.id, leasedBy, effectiveLease).catch(() => undefined);
+  }
+  if (row.kind === "implement") {
+    bindIssueWorkAdmissionForWorker(
+      store,
+      api,
+      row,
+      effectiveConfig,
+      tickSettingsLoad,
+      () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now()
+    );
   }
   // Same ambient ledger recorder as the engine tick: runner spawns record
   // per-run usage against this row before the tick ends. A failed metric
@@ -1725,6 +1747,12 @@ async function processWorkerTickLeased(
       return "processed";
     }
     if (!extras.abortSignal?.aborted && isModelRunLimitWaitError(err)) {
+      await releaseIssueWorkOnLimitWait({
+        store,
+        row,
+        nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+        logger,
+      });
       await settleModelRunLimitWait({
         store,
         row,
@@ -1996,5 +2024,11 @@ async function processWorkerTickLeased(
     aborts?.delete(key);
     pids?.delete(key);
     stopHeartbeat();
+    await settleIssueWorkTerminal({
+      store,
+      row,
+      nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+      logger,
+    });
   }
 }

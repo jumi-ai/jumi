@@ -90,6 +90,7 @@ export function createWorkerFetchHandler(config: WorkerConfig, deps: WorkerFetch
           ciHome: config.home,
           worker: {
             queue: deps.queue,
+            issueWorkStore: deps.issueWorkStore ?? deps.holdStore ?? deps.review,
             api: deps.api,
             cancel: deps.cancel,
             logger,
@@ -162,6 +163,7 @@ export function createWorkerFetchHandler(config: WorkerConfig, deps: WorkerFetch
         },
         {
           queue: deps.queue,
+          issueWorkStore: deps.issueWorkStore ?? deps.holdStore ?? deps.review,
           api: deps.api,
           cancel: deps.cancel,
           logger,

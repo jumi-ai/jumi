@@ -14,6 +14,7 @@ import {
   readRowForFailurePublish,
   settleInfraFailure,
 } from "./infra_reconcile.ts";
+import { settleIssueWorkTerminal } from "./issue_work_admission.ts";
 import { advancePiFollowUpFailureRound, piFollowUpFailureAdvanceOf } from "./pi_followup_failure.ts";
 import type { IssueApi } from "./ports.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
@@ -182,6 +183,7 @@ async function publishWorkerInfraExhaustRow(opts: WorkerInfraSettleOpts, saved: 
   const { store, api, row, leasedBy, logger } = opts;
   const reason = saved.error ?? saved.resultReason ?? "Jumi failed: infra/spawn";
   const published = await store.markPublished(row.id, leasedBy, { state: "failed", reason });
+  await settleIssueWorkTerminal({ store, row, nowMs: opts.nowMs, logger });
   if (published.cancelled) {
     await settleCancelledWorker(opts, row, {
       markCancelled: false,

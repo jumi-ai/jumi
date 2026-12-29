@@ -48,7 +48,14 @@ export async function settleModelRunLimitWait(opts: {
     carriedError: previous,
   });
   try {
-    const parked = await store.parkModelRunWait(row.id, leasedBy, marker, new Date(dueAtMs), new Date(nowMs));
+    const parked = await store.parkModelRunWait(
+      row.id,
+      leasedBy,
+      marker,
+      new Date(dueAtMs),
+      new Date(nowMs),
+      err.issueWorkWakeToken !== undefined ? { issueWorkWakeToken: err.issueWorkWakeToken } : undefined
+    );
     if (parked) {
       logger(`limit-wait ${row.jobKey} limit=${err.limitName} due=${new Date(dueAtMs).toISOString()}`);
       return true;

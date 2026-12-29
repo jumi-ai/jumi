@@ -33,6 +33,7 @@ import {
   isGithubRateLimitWaitError,
 } from "./github_rate_limit.ts";
 import { confirmProvenancePublication, type ImplementResult, workerPublishSecrets } from "./implement.ts";
+import { markIssueWorkPrOpenedForActiveLease } from "./issue_work_admission.ts";
 import { loadOwnerState, ownerDenialReason } from "./owner_denial.ts";
 import type { PiAttemptStamp } from "./pi_attempt.ts";
 import type {
@@ -1191,6 +1192,7 @@ async function publishPushed(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<
       head: claimedRecord.branch,
       base: claimedRecord.base,
     });
+    await markIssueWorkPrOpenedForActiveLease(ctx.log);
   } catch (err) {
     // A lost response or duplicate error may be a durable completion from a
     // concurrent attempt. Honor a recorded `created` row; otherwise look up

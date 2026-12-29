@@ -1332,8 +1332,20 @@ export class GithubAPI {
   }
 
   async listOpenPulls(owner: string, repo: string): Promise<Pull[]> {
-    const pulls = await this.getPages<GithubPR>(`/repos/${this.repoPath(owner, repo)}/pulls?state=open`);
-    return pulls.map(toPull);
+    // Complete open list: `getPages` silently truncates at 2,000 rows, which
+    // would make a cap count wrong instead of failing closed. Keep the 50-row
+    // page size and follow the same short-page/link end rule as listPulls.
+    const results: GithubPR[] = [];
+    for (let page = 1; ; page += 1) {
+      const { body: batch, headers } = await this.requestFull<GithubPR[]>(
+        "GET",
+        `/repos/${this.repoPath(owner, repo)}/pulls?state=open&per_page=${PAGE_SIZE}&page=${page}`
+      );
+      if (!Array.isArray(batch)) throw new Error("GitHub API listOpenPulls → incomplete: page is not a list");
+      results.push(...batch);
+      if (batch.length < PAGE_SIZE && !/\brel="next"/i.test(headers.get("link") ?? "")) break;
+    }
+    return results.map(toPull);
   }
 
   /**

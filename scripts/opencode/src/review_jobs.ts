@@ -57,6 +57,7 @@ import {
   isGithubPrReadInfraMarker,
   isInfraRetryMarker,
 } from "./infra.ts";
+import * as issueWorkStore from "./issue_work_store.ts";
 import {
   disabledKickWhy,
   isKickableReviewRow,
@@ -494,7 +495,7 @@ export interface PeekRunnableExclude {
   attempt: number;
 }
 
-export interface ReviewJobStore extends modelRunLimit.ModelRunCapacityStore {
+export interface ReviewJobStore extends modelRunLimit.ModelRunCapacityStore, issueWorkStore.IssueWorkCapacityStore {
   readonly escalations: EscalationClaimStore;
   recordRunnerQuotaReading?(reading: QuotaReading): Promise<void>;
   listRunnerQuotaReadings?(): Promise<QuotaReading[]>;
@@ -1849,6 +1850,14 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   private nextRunUsageId = 1;
   readonly runUsage: Array<NewRunUsageRow & { id: number }> = [];
   readonly modelRuns: modelRunLimit.ModelRunRow[] = [];
+  issueWorkPlaces: issueWorkStore.IssueWorkPlaceRow[] = [];
+  readonly issueWorkRepoRevisions = new Map<string, number>();
+  issueWorkDeployment: issueWorkStore.IssueWorkDeploymentState = {
+    maxOpenPrs: null,
+    maxNewIssuesPerDay: null,
+    revision: 0,
+    recorded: false,
+  };
   private readonly quotaReadings = new SubscriptionQuotaStore();
   private nextReclaimId = 1;
   readonly jobReclaims: Array<NewJobReclaimRow & { id: number; createdAt: number }> = [];
@@ -2914,10 +2923,26 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     apiKeySpendStore.memoryRecordModelRunCost(this, input);
   releaseModelRun = (input: modelRunLimit.ModelRunReleaseInput) => apiKeySpendStore.memoryReleaseModelRun(this, input);
   getApiKeyMonthlySpend = (now?: Date) => apiKeySpendStore.memoryGetApiKeyMonthlySpend(this, now);
-  parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date) =>
-    mrs.memoryParkModelRunWait(this, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}) });
+  // biome-ignore format: compact durable issue-work adapter
+  parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date, opts?: { issueWorkWakeToken?: string }) => mrs.memoryParkModelRunWait(this, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}), ...opts });
   countModelRunsInWindow = (now?: Date) => mrs.memoryCountModelRunsInWindow(this, now);
   countModelRunWaiters = (limitName?: string) => mrs.memoryCountModelRunWaiters(this, limitName);
+  admitIssueWork = (input: issueWorkStore.IssueWorkAdmissionInput) =>
+    issueWorkStore.memoryAdmitIssueWork(this, input, (fn) => this.locked(fn));
+  wakeIssueWorkWaiters = (owner: string, repo: string, now = new Date()) =>
+    issueWorkStore.memoryWakeIssueWorkWaiters(this, owner, repo, now, (fn) => this.locked(fn));
+  markIssueWorkPrOpened = (input: { jobId: number | null; jobKey: string }) =>
+    issueWorkStore.memoryMarkIssueWorkPrOpened(this, input, (fn) => this.locked(fn));
+  releaseIssueWorkPlace = (input: { jobId: number | null; jobKey: string; now?: Date }) =>
+    issueWorkStore.memoryReleaseIssueWorkPlace(this, { ...input, now: input.now ?? new Date() }, (fn) =>
+      this.locked(fn)
+    );
+  // biome-ignore format: compact durable issue-work adapter
+  releaseIssueWorkPlaceIfNoModelStart = (input: { jobId: number | null; jobKey: string; now?: Date }) => issueWorkStore.memoryReleaseIssueWorkPlaceIfNoModelStart(this, { ...input, now: input.now ?? new Date() }, (fn) => this.locked(fn));
+  syncIssueWorkDeploymentLimits = (
+    limits: { maxOpenPrsPerRepo: number | null; maxNewIssuesPerDay: number | null },
+    now = new Date()
+  ) => issueWorkStore.memorySyncIssueWorkDeploymentLimits(this, limits, now, (fn) => this.locked(fn));
   recordRunnerQuotaReading = (reading: QuotaReading) => {
     this.quotaReadings.restore(reading);
     return Promise.resolve();
@@ -5036,6 +5061,9 @@ export const REQUIRED_LEDGER_TABLES = [
   "pi_pool_holds",
   "jumi_model_runs",
   "runner_quota_readings",
+  "jumi_issue_work_places",
+  "jumi_issue_work_state",
+  "jumi_issue_work_deployment",
 ] as const;
 
 const REQUIRED_REVIEW_JOB_COLUMNS = [
@@ -5123,6 +5151,7 @@ export async function assertLedgerSchema(sql: SqlClient): Promise<void> {
       `ledger schema is outdated (jumi_model_runs missing columns: ${missingModelRunColumns.join(", ")}); router must migrate first`
     );
   }
+  await issueWorkStore.assertIssueWorkModelRunColumns(sql);
 }
 
 /**
@@ -5249,6 +5278,8 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(AUTOMERGE_RECONCILE_SCHEMA_SQL);
         await tx.unsafe(PUSH_CONFIRM_SCHEMA_SQL);
         await tx.unsafe(mrs.MODEL_RUNS_SCHEMA_SQL);
+        await tx.unsafe(issueWorkStore.ISSUE_WORK_RUNS_SCHEMA_SQL);
+        await tx.unsafe(issueWorkStore.ISSUE_WORK_SCHEMA_SQL);
         await tx.unsafe(apiKeySpendStore.API_KEY_SPEND_SCHEMA_SQL);
         await tx.unsafe(quotaLedger.RUNNER_QUOTA_READINGS_SCHEMA_SQL);
         await tx.unsafe(PI_POOL_HOLDS_SCHEMA_SQL);
@@ -6946,10 +6977,23 @@ export class PgReviewJobStore implements ReviewJobStore {
     apiKeySpendStore.pgRecordModelRunCost(this.sql, input);
   releaseModelRun = (input: modelRunLimit.ModelRunReleaseInput) => apiKeySpendStore.pgReleaseModelRun(this.sql, input);
   getApiKeyMonthlySpend = (now?: Date) => apiKeySpendStore.pgGetApiKeyMonthlySpend(this.sql, now);
-  parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date) =>
-    mrs.pgParkModelRunWait(this.sql, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}) });
+  // biome-ignore format: compact durable issue-work adapter
+  parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date, opts?: { issueWorkWakeToken?: string }) => mrs.pgParkModelRunWait(this.sql, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}), ...opts });
   countModelRunsInWindow = (now?: Date) => mrs.pgCountModelRunsInWindow(this.sql, now);
   countModelRunWaiters = (limitName?: string) => mrs.pgCountModelRunWaiters(this.sql, limitName);
+  admitIssueWork = (input: issueWorkStore.IssueWorkAdmissionInput) => issueWorkStore.pgAdmitIssueWork(this.sql, input);
+  wakeIssueWorkWaiters = (owner: string, repo: string, now = new Date()) =>
+    issueWorkStore.pgWakeIssueWorkWaiters(this.sql, owner, repo, now);
+  markIssueWorkPrOpened = (input: { jobId: number | null; jobKey: string }) =>
+    issueWorkStore.pgMarkIssueWorkPrOpened(this.sql, input);
+  releaseIssueWorkPlace = (input: { jobId: number | null; jobKey: string; now?: Date }) =>
+    issueWorkStore.pgReleaseIssueWorkPlace(this.sql, { ...input, now: input.now ?? new Date() });
+  releaseIssueWorkPlaceIfNoModelStart = (input: { jobId: number | null; jobKey: string; now?: Date }) =>
+    issueWorkStore.pgReleaseIssueWorkPlaceIfNoModelStart(this.sql, { ...input, now: input.now ?? new Date() });
+  syncIssueWorkDeploymentLimits = (
+    limits: { maxOpenPrsPerRepo: number | null; maxNewIssuesPerDay: number | null },
+    now = new Date()
+  ) => issueWorkStore.pgSyncIssueWorkDeploymentLimits(this.sql, limits, now);
   recordRunnerQuotaReading = (reading: QuotaReading) => quotaLedger.pgRecordRunnerQuotaReading(this.sql, reading);
   listRunnerQuotaReadings = () => quotaLedger.pgListRunnerQuotaReadings(this.sql);
   wakeQuotaRestWaiters = (limitNames: readonly string[], now = new Date()) =>

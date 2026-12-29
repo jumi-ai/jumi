@@ -15,7 +15,14 @@ import {
 } from "./runners.ts";
 import { searxngUrlFromEnv } from "./searxng.ts";
 import { parseQuotaPercentLimits } from "./subscription_quota.ts";
-import { csvEnv, intEnv, optionalEnv, parsePositiveIntValue, parsePositiveNumberValue } from "./util/env.ts";
+import {
+  csvEnv,
+  intEnv,
+  optionalEnv,
+  parseNonNegativeIntValue,
+  parsePositiveIntValue,
+  parsePositiveNumberValue,
+} from "./util/env.ts";
 
 export interface WorkerConfig {
   host: string;
@@ -92,6 +99,10 @@ export interface WorkerConfig {
   maxJobAttempts: number;
   /** Optional rolling 24h model-run cap (`MAX_MODEL_RUNS_PER_24H`). Unset means no limit. */
   maxModelRunsPer24h?: number;
+  /** Optional deployment ceiling on open Jumi PRs per repository (`MAX_OPEN_PRS_PER_REPO`). */
+  maxOpenPrsPerRepo?: number;
+  /** Optional deployment ceiling on new issue starts per repository per day (`MAX_NEW_ISSUES_PER_DAY`). */
+  maxNewIssuesPerDay?: number;
   /** Optional monthly USD cap for legacy Claude API-key runners (`MAX_API_KEY_USD_PER_MONTH`). Unset means no cap. */
   maxApiKeyUsdPerMonth?: number;
   /** Optional subscription quota rest percentage for the 5h window (`MAX_QUOTA_PERCENT_5H`). Unset means no limit. */
@@ -225,6 +236,12 @@ export function loadWorkerConfig(env: Env = process.env, opts: { requireWebhookS
   const rawMaxModelRuns = optionalEnv(resolved, "MAX_MODEL_RUNS_PER_24H");
   const maxModelRunsPer24h =
     rawMaxModelRuns === undefined ? undefined : parsePositiveIntValue("MAX_MODEL_RUNS_PER_24H", rawMaxModelRuns);
+  const rawMaxOpenPrs = optionalEnv(resolved, "MAX_OPEN_PRS_PER_REPO");
+  const maxOpenPrsPerRepo =
+    rawMaxOpenPrs === undefined ? undefined : parseNonNegativeIntValue("MAX_OPEN_PRS_PER_REPO", rawMaxOpenPrs);
+  const rawMaxNewIssues = optionalEnv(resolved, "MAX_NEW_ISSUES_PER_DAY");
+  const maxNewIssuesPerDay =
+    rawMaxNewIssues === undefined ? undefined : parseNonNegativeIntValue("MAX_NEW_ISSUES_PER_DAY", rawMaxNewIssues);
   const rawMaxApiKeyUsd = optionalEnv(resolved, "MAX_API_KEY_USD_PER_MONTH");
   const maxApiKeyUsdPerMonth =
     rawMaxApiKeyUsd === undefined ? undefined : parsePositiveNumberValue("MAX_API_KEY_USD_PER_MONTH", rawMaxApiKeyUsd);
@@ -296,6 +313,8 @@ export function loadWorkerConfig(env: Env = process.env, opts: { requireWebhookS
     leaseMs: intEnv(resolved, "LEASE_MS", opencodeTimeoutMs + 10 * 60 * 1000),
     maxJobAttempts: intEnv(resolved, "MAX_JOB_ATTEMPTS", 2),
     ...(maxModelRunsPer24h !== undefined ? { maxModelRunsPer24h } : {}),
+    ...(maxOpenPrsPerRepo !== undefined ? { maxOpenPrsPerRepo } : {}),
+    ...(maxNewIssuesPerDay !== undefined ? { maxNewIssuesPerDay } : {}),
     ...(maxApiKeyUsdPerMonth !== undefined ? { maxApiKeyUsdPerMonth } : {}),
     ...(quotaLimits.fiveHour !== undefined ? { maxQuotaPercent5h: quotaLimits.fiveHour } : {}),
     ...(quotaLimits.weekly !== undefined ? { maxQuotaPercentWeekly: quotaLimits.weekly } : {}),

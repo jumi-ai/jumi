@@ -14,7 +14,14 @@ import {
 } from "./runners.ts";
 import { searxngUrlFromEnv } from "./searxng.ts";
 import { parseQuotaPercentLimits } from "./subscription_quota.ts";
-import { csvEnv, intEnv, optionalEnv, parsePositiveIntValue, parsePositiveNumberValue } from "./util/env.ts";
+import {
+  csvEnv,
+  intEnv,
+  optionalEnv,
+  parseNonNegativeIntValue,
+  parsePositiveIntValue,
+  parsePositiveNumberValue,
+} from "./util/env.ts";
 
 type JumiRole = "router" | "engine";
 
@@ -87,6 +94,10 @@ export interface ServiceConfig {
   maxIncompleteRetries: number;
   /** Optional rolling 24h model-run cap (`MAX_MODEL_RUNS_PER_24H`). Unset means no limit. */
   maxModelRunsPer24h?: number;
+  /** Optional deployment ceiling on open Jumi PRs per repository (`MAX_OPEN_PRS_PER_REPO`). */
+  maxOpenPrsPerRepo?: number;
+  /** Optional deployment ceiling on new issue starts per repository per day (`MAX_NEW_ISSUES_PER_DAY`). */
+  maxNewIssuesPerDay?: number;
   /** Optional monthly USD cap for legacy Claude API-key runners (`MAX_API_KEY_USD_PER_MONTH`). Unset means no cap. */
   maxApiKeyUsdPerMonth?: number;
   /** Optional subscription quota rest percentage for the 5h window (`MAX_QUOTA_PERCENT_5H`). Unset means no limit. */
@@ -295,6 +306,8 @@ function parseJumiRole(value: string | undefined): JumiRole {
 const MAX_FOLLOWUP_ROUNDS_ENV = "MAX_FOLLOWUP_ROUNDS";
 const MAX_INCOMPLETE_RETRIES_ENV = "MAX_INCOMPLETE_RETRIES";
 const MAX_MODEL_RUNS_PER_24H_ENV = "MAX_MODEL_RUNS_PER_24H";
+const MAX_OPEN_PRS_PER_REPO_ENV = "MAX_OPEN_PRS_PER_REPO";
+const MAX_NEW_ISSUES_PER_DAY_ENV = "MAX_NEW_ISSUES_PER_DAY";
 
 export function loadConfig(env: Env = process.env): ServiceConfig {
   const resolved = overlaySecretsFromFile(env);
@@ -350,6 +363,12 @@ export function loadConfig(env: Env = process.env): ServiceConfig {
   const rawMaxModelRuns = optionalEnv(resolved, MAX_MODEL_RUNS_PER_24H_ENV);
   const maxModelRunsPer24h =
     rawMaxModelRuns === undefined ? undefined : parsePositiveIntValue(MAX_MODEL_RUNS_PER_24H_ENV, rawMaxModelRuns);
+  const rawMaxOpenPrs = optionalEnv(resolved, MAX_OPEN_PRS_PER_REPO_ENV);
+  const maxOpenPrsPerRepo =
+    rawMaxOpenPrs === undefined ? undefined : parseNonNegativeIntValue(MAX_OPEN_PRS_PER_REPO_ENV, rawMaxOpenPrs);
+  const rawMaxNewIssues = optionalEnv(resolved, MAX_NEW_ISSUES_PER_DAY_ENV);
+  const maxNewIssuesPerDay =
+    rawMaxNewIssues === undefined ? undefined : parseNonNegativeIntValue(MAX_NEW_ISSUES_PER_DAY_ENV, rawMaxNewIssues);
   const rawMaxApiKeyUsd = optionalEnv(resolved, "MAX_API_KEY_USD_PER_MONTH");
   const maxApiKeyUsdPerMonth =
     rawMaxApiKeyUsd === undefined ? undefined : parsePositiveNumberValue("MAX_API_KEY_USD_PER_MONTH", rawMaxApiKeyUsd);
@@ -414,6 +433,8 @@ export function loadConfig(env: Env = process.env): ServiceConfig {
     maxFollowupRounds: intEnv(resolved, MAX_FOLLOWUP_ROUNDS_ENV, 3),
     maxIncompleteRetries: intEnv(resolved, MAX_INCOMPLETE_RETRIES_ENV, 2),
     ...(maxModelRunsPer24h !== undefined ? { maxModelRunsPer24h } : {}),
+    ...(maxOpenPrsPerRepo !== undefined ? { maxOpenPrsPerRepo } : {}),
+    ...(maxNewIssuesPerDay !== undefined ? { maxNewIssuesPerDay } : {}),
     ...(maxApiKeyUsdPerMonth !== undefined ? { maxApiKeyUsdPerMonth } : {}),
     ...(quotaLimits.fiveHour !== undefined ? { maxQuotaPercent5h: quotaLimits.fiveHour } : {}),
     ...(quotaLimits.weekly !== undefined ? { maxQuotaPercentWeekly: quotaLimits.weekly } : {}),

@@ -21,12 +21,35 @@ import {
 import { resolveQuotaRuntime } from "./subscription_quota.ts";
 import { errorMessage } from "./util/error.ts";
 
+export interface ActiveIssueWorkState {
+  owner: string;
+  repo: string;
+  issueNumber: number | null;
+  ensure: () => Promise<{ countsAsNewIssue: boolean; existingWork?: boolean }>;
+  markPrOpened?: () => Promise<boolean>;
+  checked: boolean;
+  countsAsNewIssue: boolean;
+  existingWork: boolean;
+}
+
 interface ModelRunRecorderState {
   limit: number | null;
   usdCap: number | null;
   now: () => number;
   log?: (message: string) => void;
   lease?: ModelRunLeaseBinding & { admitted: boolean };
+  issueWork?: ActiveIssueWorkState;
+}
+
+export function bindActiveIssueWork(
+  context: Omit<ActiveIssueWorkState, "checked" | "countsAsNewIssue" | "existingWork">
+): void {
+  const state = recorderStorage.getStore();
+  if (state) state.issueWork = { ...context, checked: false, countsAsNewIssue: true, existingWork: false };
+}
+
+export function activeIssueWorkState(): ActiveIssueWorkState | undefined {
+  return recorderStorage.getStore()?.issueWork;
 }
 
 const recorderStorage = new AsyncLocalStorage<ModelRunRecorderState>();
@@ -81,9 +104,16 @@ async function beginModelRun(input?: {
   if (!state || !lease) return undefined;
   const apiKey = input?.apiKey === true;
   const runtime = input?.runtime;
+  const issueWork = state.issueWork;
+  if (issueWork && !issueWork.checked && !lease.admitted) {
+    const outcome = await issueWork.ensure();
+    issueWork.checked = true;
+    issueWork.countsAsNewIssue = outcome.countsAsNewIssue;
+    issueWork.existingWork = outcome.existingWork === true;
+  }
   // Without a limit or API-key accounting the record only timestamps the run;
   // skip the injected seam clock so existing flows keep their clock budget.
-  const nowMs = state.limit != null || apiKey ? state.now() : Date.now();
+  const nowMs = state.limit != null || apiKey || issueWork ? state.now() : Date.now();
   const now = new Date(nowMs);
   let runId: number | null = null;
   if (!lease.admitted || apiKey) {
@@ -94,6 +124,16 @@ async function beginModelRun(input?: {
         kind: lease.kind,
         limit: lease.admitted ? null : state.limit,
         ...(apiKey ? { apiKey: true, usdCap: state.usdCap } : {}),
+        ...(issueWork
+          ? {
+              issueWork: {
+                owner: issueWork.owner,
+                repo: issueWork.repo,
+                issueNumber: issueWork.issueNumber,
+                countsAsNewIssue: issueWork.existingWork ? false : issueWork.countsAsNewIssue,
+              },
+            }
+          : {}),
         now,
       });
       if (!result.admitted) {

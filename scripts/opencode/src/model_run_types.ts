@@ -16,13 +16,16 @@ export class ModelRunLimitWaitError extends Error {
   readonly limitName: string;
   readonly limit: number;
   readonly dueAtMs: number;
+  /** Wake revision token for a repository issue-work wait, checked when parking. */
+  readonly issueWorkWakeToken?: string;
 
-  constructor(input: { limitName?: string; limit: number; dueAtMs: number }) {
+  constructor(input: { limitName?: string; limit: number; dueAtMs: number; issueWorkWakeToken?: string }) {
     super(`${LIMIT_WAIT_KIND} (${input.limitName ?? MODEL_RUN_LIMIT_NAME})`);
     this.name = "ModelRunLimitWaitError";
     this.limitName = input.limitName ?? MODEL_RUN_LIMIT_NAME;
     this.limit = input.limit;
     this.dueAtMs = input.dueAtMs;
+    if (input.issueWorkWakeToken !== undefined) this.issueWorkWakeToken = input.issueWorkWakeToken;
   }
 }
 
@@ -56,6 +59,8 @@ export interface ModelRunAdmissionInput {
   apiKey?: boolean;
   /** Monthly USD cap for API-key runs; null/undefined means no cap. */
   usdCap?: number | null;
+  /** Fresh-issue admission metadata for the first implementation run (jumi#1542). */
+  issueWork?: { owner: string; repo: string; issueNumber: number | null; countsAsNewIssue?: boolean };
   now?: Date;
 }
 
@@ -114,7 +119,14 @@ export interface ModelRunCapacityStore {
   /** Remove the assumed cost of a run whose child process never started. */
   releaseModelRun(input: ModelRunReleaseInput): Promise<ModelRunCostResult>;
   getApiKeyMonthlySpend(now?: Date): Promise<ApiKeyMonthSpend>;
-  parkModelRunWait(id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date): Promise<boolean>;
+  parkModelRunWait(
+    id: number,
+    leasedBy: string,
+    marker: string,
+    dueAt: Date,
+    now?: Date,
+    opts?: { issueWorkWakeToken?: string }
+  ): Promise<boolean>;
   countModelRunsInWindow(now?: Date): Promise<number>;
   countModelRunWaiters(limitName?: string): Promise<number>;
   wakeQuotaRestWaiters?(limitNames: readonly string[], now?: Date): Promise<number>;
@@ -126,6 +138,10 @@ export interface ModelRunRow {
   jobKey: string;
   kind: JobKind;
   startedAt: number;
+  owner?: string | null;
+  repo?: string | null;
+  issueNumber?: number | null;
+  newIssueStart?: boolean;
   apiKey?: boolean;
   costUsd?: number | null;
   costReported?: boolean;

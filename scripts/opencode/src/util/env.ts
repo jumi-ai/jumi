@@ -38,6 +38,18 @@ export function parsePositiveNumberValue(name: string, value: string): number {
   return parsed;
 }
 
+export function parseNonNegativeIntValue(name: string, value: string): number {
+  const trimmed = value.trim();
+  if (!/^(?:0|[1-9][0-9]*)$/.test(trimmed)) {
+    throw new Error(`Invalid non-negative integer for ${name}: ${value}`);
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new Error(`Invalid non-negative integer for ${name}: ${value}`);
+  }
+  return parsed;
+}
+
 export function csvEnv(env: Env, name: string, fallback: string[] = []): string[] {
   const value = env[name];
   if (!value) return fallback;

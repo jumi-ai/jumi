@@ -55,6 +55,7 @@ import type { HandoverPath } from "./handover_round_cap_report.ts";
 import { harnessModeMatches, normalizeHarnessMode, throwIfPiHarness } from "./harness_mode.ts";
 import { type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
 import { piSeamsWithClock, type SettleInfraFailureOpts, settleInfraFailure } from "./infra_reconcile.ts";
+import { syncIssueWorkDeploymentForTick } from "./issue_work_admission.ts";
 import {
   bindActiveModelRunLease,
   isModelRunLimitWaitError,
@@ -1492,6 +1493,12 @@ export function processEngineTick(
       log: logger,
     },
     async () => {
+      await syncIssueWorkDeploymentForTick(
+        store,
+        config,
+        () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+        logger
+      );
       const quotaRuntime = await prepareQuotaRuntime({
         store,
         config,

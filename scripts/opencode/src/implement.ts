@@ -76,6 +76,13 @@ import {
   writeHandoffToWorktree,
 } from "./handoff.ts";
 import { gateShipAfterOpenCode, jobWithIssue, type ShipGate, snapshotFromJob } from "./issue_recheck.ts";
+import {
+  disableIssueWorkAdmissionForExistingWork,
+  ensureIssueWorkAdmission,
+  issueWorkReadErrorDetail,
+  markIssueWorkPrOpenedForActiveLease,
+} from "./issue_work_admission.ts";
+import { isIssueWorkReadError } from "./issue_work_limit.ts";
 import type { OwnerPolicy } from "./owner_settings.ts";
 import { withIssueAuthorPermission } from "./permissions.ts";
 import { isJumiCloserForIssue, runCloserWork } from "./pickup.ts";
@@ -1447,6 +1454,7 @@ async function implementExternalIssue(
             head: branch,
             base: effectiveJob.defaultBranch,
           });
+          await markIssueWorkPrOpenedForActiveLease(log);
         } catch (err) {
           await failProvenanceIntent(provenanceOpts, errorMessage(err), undefined, log);
           throw err;
@@ -1637,6 +1645,7 @@ export async function implementIssue(
     isJumiCloserForIssue(pr, owner, repo, issueNumber, opts.botUsername, conventions.branchPrefix)
   );
   if (jumiCloser) {
+    disableIssueWorkAdmissionForExistingWork();
     await forgetClaim();
     await deleteCheckpointForIssueViaForge(opts.api, owner, repo, issueNumber, { log });
     return runCloserWork(activeOpts, jumiCloser);
@@ -1688,6 +1697,22 @@ export async function implementIssue(
       status: "skipped",
       reason,
     };
+  }
+  try {
+    await ensureIssueWorkAdmission();
+  } catch (err) {
+    if (!isIssueWorkReadError(err)) throw err;
+    const detail = issueWorkReadErrorDetail(err);
+    log(`issue work admission open-PR read failed: ${detail.message}`);
+    const enriched = enrichDependencyReadError(detail.error, { owner, repo, operation: "listOpenPulls" });
+    const reason = sanitizeDependencyReadReason(
+      dependencyReadFailureReason(owner, repo, issueNumber, enriched),
+      dependencyReadSecrets
+    );
+    await upsertWorkerComment(opts.api, owner, repo, issueNumber, opts.botUsername, reason).catch(() => undefined);
+    await forgetClaim();
+    await deleteCheckpointForIssueViaForge(opts.api, owner, repo, issueNumber, { log });
+    return { status: "skipped", reason };
   }
 
   const latches = skipLatchesFor(opts);
@@ -2361,6 +2386,7 @@ export async function implementIssue(
             head: branch,
             base: opts.job.defaultBranch,
           });
+          await markIssueWorkPrOpenedForActiveLease(log);
           const publishedRegion = jumiPrBodyRegion(publishedBody) ?? publishedBody;
           const publishedDecision = decidePrClosing(prRemaining, conventions.closingKeyword);
           const publishedRecord: PersistedPrClosing = {

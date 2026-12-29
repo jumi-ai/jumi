@@ -183,6 +183,8 @@ const invalidPerKey: Array<[string, string, string]> = [
   ],
   ["max_followup_rounds", "max_followup_rounds: -1\n", '"max_followup_rounds" must be a non-negative integer'],
   ["max_conflict_rounds", "max_conflict_rounds: 1.5\n", '"max_conflict_rounds" must be a non-negative integer'],
+  ["max_new_issues_per_day", "max_new_issues_per_day: -1\n", '"max_new_issues_per_day" must be a non-negative integer'],
+  ["max_open_prs", "max_open_prs: 1.5\n", '"max_open_prs" must be a non-negative integer'],
   ["takeover_authors", 'takeover_authors:\n  - ""\n', '"takeover_authors" must not contain blank entries'],
   ["ignore_conflicts_authors", "ignore_conflicts_authors: 5\n", '"ignore_conflicts_authors" must be a list of logins'],
   ["automerge_label", 'automerge_label: ""\n', '"automerge_label" must be a non-blank string'],
@@ -231,7 +233,7 @@ describe("repo_settings registry", () => {
   });
 
   test("every registry key is known and documented", () => {
-    expect(REPO_SETTINGS_REGISTRY).toHaveLength(40);
+    expect(REPO_SETTINGS_REGISTRY).toHaveLength(42);
     const table = keyTableSection(page);
     for (const def of REPO_SETTINGS_REGISTRY) {
       expect(KNOWN_KEYS.has(def.key)).toBe(true);
