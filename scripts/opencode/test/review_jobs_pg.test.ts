@@ -205,7 +205,9 @@ describePg("PgReviewJobStore against real postgres", () => {
     await store.enqueueIssue(makeIssueJob());
     await store.enqueueIssue(makeIssueJob({ mode: "follow-up", prNumber: 7, headSha: "sha1", delivery: "d2" }));
     const first = await store.lease("worker-a", 60_000, new Date(), WORKER_JOB_KINDS);
-    expect(first?.kind).toBe("implement");
+    // Worker priority (#1543): the follow-up leases before the older implement
+    // for the same issue; the queued implement is the row the index must reject.
+    expect(first?.kind).toBe("follow-up");
 
     const queued = asRows<{ id: unknown }>(await sql.unsafe(`SELECT id FROM review_jobs WHERE state = 'queued'`));
     expect(queued).toHaveLength(1);
@@ -285,18 +287,19 @@ describePg("PgReviewJobStore against real postgres", () => {
 
     const first = await store.lease("worker-a", 60_000, new Date(), WORKER_JOB_KINDS);
     expect(first?.issueNumber).toBe(12);
-    expect(first?.kind).toBe("implement");
+    // Worker priority (#1543): the follow-up leases before the older implement.
+    expect(first?.kind).toBe("follow-up");
 
-    // Without the NOT EXISTS guard the oldest runnable row is issue 12's follow-up, whose
-    // UPDATE trips the unique index; the lease would come back empty and issue 13 would
-    // wait behind a job it has nothing to do with.
+    // Without the NOT EXISTS guard the next runnable row for issue 12 is its queued
+    // implement sibling, whose UPDATE trips the unique index; the lease would come
+    // back empty and issue 13 would wait behind a job it has nothing to do with.
     const second = await store.lease("worker-b", 60_000, new Date(), WORKER_JOB_KINDS);
     expect(second?.issueNumber).toBe(13);
 
     await store.markPublished(first!.id, "worker-a", { state: "succeeded" });
     const third = await store.lease("worker-c", 60_000, new Date(), WORKER_JOB_KINDS);
     expect(third?.issueNumber).toBe(12);
-    expect(third?.kind).toBe("follow-up");
+    expect(third?.kind).toBe("implement");
   });
 
   test("reclaim requeues an expired lease and publishes failure at the attempt cap", async () => {
