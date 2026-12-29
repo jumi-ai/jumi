@@ -2405,9 +2405,16 @@ export async function runPiWorkerJob(
     // and only a confirmed admission counts as the handoff/announcement.
     let escalationHandoff = false;
     let admittedEscalation: { check: string; reason: string } | undefined;
+    const redCiEscalationClaims =
+      opts.escalationClaims ??
+      (opts.reviewQueue as { escalations?: import("./review_escalations.ts").EscalationClaimStore } | undefined)
+        ?.escalations ??
+      (opts.ledger as { escalations?: import("./review_escalations.ts").EscalationClaimStore } | undefined)
+        ?.escalations;
     const redCiEscalationOpts = {
       ...(escalation ? { escalation } : {}),
       ...(opts.reviewQueue ? { reviewQueue: opts.reviewQueue } : {}),
+      ...(redCiEscalationClaims ? { escalationClaims: redCiEscalationClaims } : {}),
       ...(opts.escalationFence ? { fence: opts.escalationFence } : {}),
       ...(followUpPrUpdatedAt ? { prUpdatedAt: followUpPrUpdatedAt } : {}),
       excludedHandledChecks: excludedCiHandling,

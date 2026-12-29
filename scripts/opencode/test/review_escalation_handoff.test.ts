@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { recordEscalation } from "../src/ci_escalation.ts";
 import { implementFollowUp } from "../src/followup.ts";
 import { forgePreset, makeIssueApi, makeReviewApi } from "../src/forge_fake.ts";
 import type { PiJobSeams } from "../src/pi_jobs.ts";
@@ -1342,18 +1341,20 @@ describe("durable escalation handoff (issue #1497)", () => {
   test("an old escalation with unknown pull identity grants neither bypass nor coverage", async () => {
     HEAD = "a".repeat(40);
     await withTempDirs(["jumi-old-home-", "jumi-old-work-"], async (home, work) => {
+      const seedOldLatchEscalation = async (target: MemoryReviewJobStore) => {
+        for (const issueNumber of [ISSUE, PR]) {
+          await target.skipLatches.put(
+            { owner: OWNER, repo: REPO, issueNumber },
+            {
+              ci: {
+                escalations: [{ sha: HEAD, check: "build", reason: "legacy escalation without pull identity" }],
+              },
+            }
+          );
+        }
+      };
       const store = new MemoryReviewJobStore();
-      await recordEscalation({
-        home: home!,
-        owner: OWNER,
-        repo: REPO,
-        issueNumber: ISSUE,
-        prNumber: PR,
-        sha: HEAD,
-        check: "build",
-        reason: "legacy escalation without pull identity",
-        skipLatches: store.skipLatches,
-      });
+      await seedOldLatchEscalation(store);
       const reviewRow = pushReviewRow(store, { action: "followup-body" });
       const review = await runLegacyReviewSkipRow(store, home!, work!, reviewRow.id);
       expect(review.tick).toBe("processed");
@@ -1362,17 +1363,7 @@ describe("durable escalation handoff (issue #1497)", () => {
       expect(review.row?.resultReason).toBe("CI failed");
       // Coverage: the old latch entry does not filter the red check from a follow-up.
       const freshStore = new MemoryReviewJobStore();
-      await recordEscalation({
-        home: home!,
-        owner: OWNER,
-        repo: REPO,
-        issueNumber: ISSUE,
-        prNumber: PR,
-        sha: HEAD,
-        check: "build",
-        reason: "legacy escalation without pull identity",
-        skipLatches: freshStore.skipLatches,
-      });
+      await seedOldLatchEscalation(freshStore);
       let turns = 0;
       const fresh = await runLegacyWorkerEscalation({
         store: freshStore,

@@ -65,6 +65,8 @@ export async function handlePiRedCiNoChanges(opts: {
         escalations?: EscalationClaimStore;
       }
     | undefined;
+  /** Documented shared-ledger claim store; preferred over `reviewQueue.escalations`. */
+  escalationClaims?: EscalationClaimStore | undefined;
   fence?: WorkerEscalationFence | undefined;
   prUpdatedAt?: string | undefined;
   excludedHandledChecks?: Set<string> | undefined;
@@ -106,7 +108,10 @@ export async function handlePiRedCiNoChanges(opts: {
   if (opts.escalation && escalatedRedChecks.length > 0) {
     const redactedEsc = redactGitSecrets(opts.escalation.reason, opts.publishSecrets);
     opts.log(`worker result: escalate from tool for ${opts.escalation.check}`);
-    const { claimStore, fence } = requireEscalationAdmission(opts.reviewQueue?.escalations, opts.fence);
+    const { claimStore, fence } = requireEscalationAdmission(
+      opts.escalationClaims ?? opts.reviewQueue?.escalations,
+      opts.fence
+    );
     const admission = await admitEscalationWithRetry(
       claimStore,
       {

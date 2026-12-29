@@ -18,12 +18,6 @@ import { errorMessage } from "./util/error.ts";
 const MAX_ESCALATION_CHECK_CHARS = 200;
 const MAX_ESCALATION_REASON_CHARS = 2000;
 
-export interface CiEscalation {
-  sha: string;
-  check: string;
-  reason: string;
-}
-
 function validateEscalationCheck(check: unknown): { ok: true; check: string } | { ok: false; error: string } {
   if (typeof check !== "string") return { ok: false, error: "check is required" };
   const trimmed = check.replaceAll("\0", "").trim();
@@ -55,75 +49,8 @@ export function validateEscalation(input: {
   return { ok: true, check: checked.check, reason: reasoned.reason };
 }
 
-function parseEscalations(value: unknown): CiEscalation[] {
-  if (!Array.isArray(value)) return [];
-  const out: CiEscalation[] = [];
-  for (const entry of value) {
-    if (!entry || typeof entry !== "object") continue;
-    const rec = entry as { sha?: unknown; check?: unknown; reason?: unknown };
-    if (typeof rec.sha !== "string" || !rec.sha) continue;
-    if (typeof rec.check !== "string" || !rec.check.trim()) continue;
-    out.push({
-      sha: rec.sha.toLowerCase(),
-      check: rec.check.trim(),
-      reason: typeof rec.reason === "string" ? rec.reason : "",
-    });
-  }
-  return out;
-}
-
-function escalationsFromCi(ci: unknown): CiEscalation[] {
-  if (!ci || typeof ci !== "object") return [];
-  return parseEscalations((ci as { escalations?: unknown }).escalations);
-}
-
-export async function recordEscalation(opts: {
-  home: string;
-  owner: string;
-  repo: string;
-  issueNumber: number;
-  prNumber: number;
-  sha: string;
-  check: string;
-  reason: string;
-  now?: () => Date;
-  skipLatches?: SkipLatchStore;
-}): Promise<void> {
-  const store = skipLatchesFor({ home: opts.home, ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}) });
-  const keys: SkipLatchKey[] = [{ owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber }];
-  if (opts.prNumber !== opts.issueNumber) keys.push({ owner: opts.owner, repo: opts.repo, issueNumber: opts.prNumber });
-  for (const key of keys) {
-    const raw = (await store.get(key)).ci;
-    const state = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-    const existing = escalationsFromCi(state);
-    const next = existing.filter((entry) => !(entry.sha === opts.sha.toLowerCase() && entry.check === opts.check));
-    next.push({ sha: opts.sha.toLowerCase(), check: opts.check, reason: opts.reason });
-    await store.put(key, { ci: { ...state, escalations: next } });
-  }
-  void opts.now;
-}
-
 export function normalizeEscalationCheckName(name: string): string {
   return name.trim();
-}
-
-export async function escalationsForHead(
-  store: SkipLatchStore,
-  key: SkipLatchKey,
-  sha: string
-): Promise<CiEscalation[]> {
-  const escalations = escalationsFromCi((await store.get(key)).ci);
-  const lowered = sha.toLowerCase();
-  return escalations.filter((entry) => entry.sha === lowered);
-}
-
-/** First stored escalation for this head whose check names one of `checkNames`. */
-export function escalationMatchingChecks(
-  escalations: readonly CiEscalation[],
-  checkNames: readonly string[]
-): CiEscalation | undefined {
-  const normalized = new Set(checkNames.map((name) => normalizeEscalationCheckName(name)));
-  return escalations.find((entry) => normalized.has(normalizeEscalationCheckName(entry.check)));
 }
 
 /**
@@ -301,21 +228,6 @@ export function selectEffectiveVerdictWithEscalationBypass(input: {
     return { rejectedBypass, state: "success", description: input.publishedSuccessDescription, incomplete: false };
   }
   return { rejectedBypass, state: "success", description: input.publishedSuccessDescription, incomplete: false };
-}
-
-/**
- * Whether a red-CI skip must not apply. The body-only re-review runs
- * despite CI failed only when a stored escalation for this head names a
- * currently failing check. The escalation lookup (and its failure) stays at
- * the call site so a latch blip fails closed; this predicate requires the
- * matched escalation so a bare body-only action never bypasses the gate.
- */
-export function shouldBypassCiFailedForReview(
-  action: string | undefined,
-  skipReason: string | undefined,
-  escalation: { check: string } | undefined
-): boolean {
-  return action === BODY_ONLY_REVIEW_ACTION && skipReason === CI_FAILED_REASON && escalation !== undefined;
 }
 
 export interface EscalationReviewQueue {

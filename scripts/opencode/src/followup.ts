@@ -3927,6 +3927,7 @@ export async function implementFollowUp(
             sha: sha || pr.head.sha,
             prUpdatedAt: pr.updated_at,
             reviewQueue: opts.reviewQueue,
+            ...(escalationClaims ? { escalationClaims } : {}),
             fence: opts.escalationFence,
             excludedHandledChecks: excludedCiHandling,
             redact: (value) => redactGitSecrets(value, workerPublishSecrets(loop.auth.token, secretChain)),

@@ -13,6 +13,7 @@ import type { FailedCheck } from "./ci.ts";
 import { buildEscalationSticky, type EscalationReviewQueue, normalizeEscalationCheckName } from "./ci_escalation.ts";
 import {
   admitEscalationWithRetry,
+  type EscalationClaimStore,
   requireEscalationAdmission,
   type WorkerEscalationFence,
 } from "./review_escalations.ts";
@@ -29,6 +30,8 @@ export interface FollowupEscalationInput {
   sha: string;
   prUpdatedAt?: string;
   reviewQueue: EscalationReviewQueue | undefined;
+  /** Documented shared-ledger claim store; preferred over `reviewQueue.escalations`. */
+  escalationClaims?: EscalationClaimStore | undefined;
   fence?: WorkerEscalationFence | undefined;
   excludedHandledChecks?: Set<string> | undefined;
   redact: (value: string) => string;
@@ -77,7 +80,10 @@ export async function tryHandleEscalatedRedCi(input: FollowupEscalationInput): P
   }
   input.log(`worker result: escalate from tool for ${escalation.check}`);
   const redactedEscalation = input.redact(escalation.reason);
-  const { claimStore, fence } = requireEscalationAdmission(input.reviewQueue?.escalations, input.fence);
+  const { claimStore, fence } = requireEscalationAdmission(
+    input.escalationClaims ?? input.reviewQueue?.escalations,
+    input.fence
+  );
   const admission = await admitEscalationWithRetry(
     claimStore,
     {
