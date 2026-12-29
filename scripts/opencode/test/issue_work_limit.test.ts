@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { buildBoardGroups } from "../src/board.ts";
 import { loadConfig } from "../src/config.ts";
 import { handleGithubWebhookEvent } from "../src/github_webhook.ts";
+import { ensureIssueWorkAdmission } from "../src/issue_work_admission.ts";
 import {
   effectiveIssueWorkLimits,
   isIssueWorkReadError,
@@ -1376,6 +1377,66 @@ describe("follow-up issue work limit cases", () => {
       dueAtMs: T0 + MODEL_RUN_WINDOW_MS,
     });
     expect(store.issueWorkPlaces).toHaveLength(1);
+  });
+
+  test("worker ticks cannot admit two fresh issues before either records a model run", async () => {
+    await withWorkspace(async (home) => {
+      const store = new MemoryReviewJobStore();
+      const api = workerApi({ pulls: async () => [] });
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      let firstAdmitted!: () => void;
+      const firstHeld = new Promise<void>((resolve) => {
+        firstAdmitted = resolve;
+      });
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 1, delivery: "d1" }));
+      const firstTick = processWorkerTick(
+        store,
+        makeWorkerConfig({ home, maxNewIssuesPerDay: 1 }),
+        api,
+        "worker-1",
+        {
+          now: () => T0,
+          implement: (async () => {
+            await ensureIssueWorkAdmission();
+            firstAdmitted();
+            await firstGate;
+            return { status: "skipped", reason: "done" };
+          }) as never,
+        },
+        () => {}
+      );
+      await firstHeld;
+      expect(store.issueWorkPlaces).toHaveLength(1);
+      expect(store.modelRuns).toHaveLength(0);
+
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 2, delivery: "d2" }));
+      let starts2 = 0;
+      await processWorkerTick(
+        store,
+        makeWorkerConfig({ home, maxNewIssuesPerDay: 1 }),
+        api,
+        "worker-2",
+        {
+          now: () => T0 + 10,
+          implement: (async () => {
+            await ensureIssueWorkAdmission();
+            starts2++;
+            return { status: "skipped", reason: "done" };
+          }) as never,
+        },
+        () => {}
+      );
+      expect(starts2).toBe(0);
+      const held = store.rows.find((row) => row.issueNumber === 2)!;
+      expect(held.state).toBe("queued");
+      expect(parseLimitWaitMarker(held.error)?.limitName).toBe("MAX_NEW_ISSUES_PER_DAY");
+      expect(store.issueWorkPlaces).toHaveLength(1);
+      releaseFirst();
+      await firstTick;
+    });
   });
 
   test("a later hop of the same job does not count as a new start once its first run leaves the window", async () => {

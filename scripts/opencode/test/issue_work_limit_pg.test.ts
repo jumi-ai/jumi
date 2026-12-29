@@ -236,6 +236,65 @@ describePg("Pg issue-work limits against real postgres", () => {
     ]);
   });
 
+  test("untracked starts in a sibling repository with an underscore-like name do not count", async () => {
+    await sql.unsafe(
+      `INSERT INTO jumi_model_runs (job_id, job_key, kind, started_at, owner, repo, issue_number, new_issue_start)
+       VALUES (NULL, $1, 'implement', $2::timestamptz, NULL, NULL, NULL, FALSE),
+              (NULL, $3, 'implement', $4::timestamptz, NULL, NULL, NULL, FALSE)`,
+      [
+        "implement:kirmanak/foo_bar#1",
+        new Date(T0).toISOString(),
+        "implement:kirmanak/foo-bar#2",
+        new Date(T0 + 100).toISOString(),
+      ]
+    );
+    const leaseFor = async (repo: string, issueNumber: number, leasedBy: string) => {
+      await store.enqueueIssue(makeIssueJob({ repo, issueNumber, delivery: `d-${repo}-${issueNumber}` }));
+      const row = await store.lease(leasedBy, 60_000, new Date(T0 + 200), WORKER_JOB_KINDS);
+      if (!row) throw new Error("lease failed");
+      return row;
+    };
+    const underscoreRow = await leaseFor("foo_bar", 1, "worker-1");
+    const underscore = await store.admitIssueWork({
+      jobId: underscoreRow.id,
+      jobKey: underscoreRow.jobKey,
+      owner: "kirmanak",
+      repo: "foo_bar",
+      issueNumber: 1,
+      limits: { maxOpenPrs: null, maxNewIssuesPerDay: 1 },
+      modelRunLimit: null,
+      now: new Date(T0 + 200),
+      readOpenPulls: async () => ({ openJumiPullCount: 0, existingIssueWork: false }),
+    });
+    expect(underscore).toMatchObject({
+      status: "wait",
+      limitName: "MAX_NEW_ISSUES_PER_DAY",
+      newIssueCount: 1,
+      dueAtMs: T0 + MODEL_RUN_WINDOW_MS,
+    });
+
+    const dashRow = await leaseFor("foo-bar", 2, "worker-2");
+    const dash = await store.admitIssueWork({
+      jobId: dashRow.id,
+      jobKey: dashRow.jobKey,
+      owner: "kirmanak",
+      repo: "foo-bar",
+      issueNumber: 2,
+      limits: { maxOpenPrs: null, maxNewIssuesPerDay: 1 },
+      modelRunLimit: null,
+      now: new Date(T0 + 200),
+      readOpenPulls: async () => ({ openJumiPullCount: 0, existingIssueWork: false }),
+    });
+    expect(dash).toMatchObject({
+      status: "wait",
+      limitName: "MAX_NEW_ISSUES_PER_DAY",
+      newIssueCount: 1,
+      dueAtMs: T0 + 100 + MODEL_RUN_WINDOW_MS,
+    });
+    expect(await placeCount("kirmanak", "foo_bar")).toBe(0);
+    expect(await placeCount("kirmanak", "foo-bar")).toBe(0);
+  });
+
   test("two issues racing for the last place admit exactly one under controlled interleaving", async () => {
     const first = await leaseIssue(1, "worker-1");
     const second = await leaseIssue(2, "worker-2");

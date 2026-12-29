@@ -974,7 +974,7 @@ export async function pgAdmitIssueWork(
              WHERE r.kind = 'implement' AND r.started_at > $3::timestamptz
                AND ((lower(r.owner) = lower($1) AND lower(r.repo) = lower($2))
                  OR (r.owner IS NULL AND r.repo IS NULL
-                   AND lower(r.job_key) LIKE lower('implement:' || $1 || '/' || $2 || '#%')))
+                   AND starts_with(lower(r.job_key), lower('implement:' || $1 || '/' || $2 || '#'))))
                AND NOT EXISTS (
                  SELECT 1 FROM jumi_model_runs e
                  WHERE e.kind = 'implement'
