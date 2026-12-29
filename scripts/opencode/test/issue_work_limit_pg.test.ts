@@ -652,7 +652,7 @@ describePg("Pg issue-work limits against real postgres", () => {
         `SELECT revision, max_open_prs, max_new_issues_per_day FROM jumi_issue_work_deployment WHERE id = 1`
       )
     );
-    expect(deployRows[0]).toMatchObject({ revision: 1 });
+    expect(Number(deployRows[0]?.revision)).toBe(1);
     expect(Number(deployRows[0]?.max_open_prs)).toBe(2);
     expect(Number(deployRows[0]?.max_new_issues_per_day)).toBe(5);
 
