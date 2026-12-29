@@ -1,7 +1,12 @@
+import { normalizePolicyPath } from "./owner_gate.ts";
 import { REPO_SETTINGS_PATH } from "./repo_settings_registry.ts";
 
 /**
  * Changed-file evidence for automerge scheduling and restore only.
+ *
+ * Paths are normalized with the shared `normalizePolicyPath` (the same
+ * helper `pullTouchesOwnerPolicyFile` uses for the owner gate), so a
+ * settings rename is recognized identically at scheduling and restore.
  *
  * A reported rename (`status: "renamed"`, or a usable `previous_filename`
  * from an older fake with no status) is resolved at either end: a known
@@ -23,31 +28,11 @@ type EvidenceFile = {
   status?: unknown;
 };
 
-/** Repository-relative path when `value` is a usable nonblank string path. */
-function knownPath(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim().replaceAll("\\", "/");
-  if (!trimmed) return undefined;
-  let path = trimmed;
-  for (;;) {
-    if (path.startsWith("./")) {
-      path = path.slice(2);
-      continue;
-    }
-    if (path.startsWith("/")) {
-      path = path.slice(1);
-      continue;
-    }
-    break;
-  }
-  return path === "" ? undefined : path;
-}
-
 function isReportedRename(file: EvidenceFile): boolean {
   const status = typeof file.status === "string" ? file.status.trim().toLowerCase() : "";
   if (status) return status === "renamed";
   // Older fakes without a status still signal a rename with a usable source.
-  return knownPath(file.previous_filename) !== undefined;
+  return normalizePolicyPath(file.previous_filename) !== undefined;
 }
 
 /**
@@ -64,12 +49,12 @@ export function classifyAutomergeFileEvidence(files: ReadonlyArray<EvidenceFile>
   }
   for (const file of files) {
     if (!file || typeof file !== "object") continue;
-    const destination = knownPath(file.filename);
+    const destination = normalizePolicyPath(file.filename);
     if (!isReportedRename(file)) {
       if (destination === REPO_SETTINGS_PATH) hasPlainSettingsTouch = true;
       continue;
     }
-    const source = knownPath(file.previous_filename);
+    const source = normalizePolicyPath(file.previous_filename);
     if (destination === REPO_SETTINGS_PATH || source === REPO_SETTINGS_PATH) {
       hasSettingsRename = true;
       continue;

@@ -37,7 +37,7 @@ import {
   applyScheduleOwnerGate,
   cancelForUnreadableFiles,
 } from "./owner_automerge.ts";
-import { cancelOwnedScheduleForBlockedPull, type OwnerGateInput, ownerGateFields } from "./owner_gate.ts";
+import { type OwnerGateInput, ownerGateFields } from "./owner_gate.ts";
 import { effectiveTrustedSenderLoginsWithOwner, loadOwnerTrustedSenders } from "./owner_trust.ts";
 import type { Forge } from "./ports.ts";
 import { runRecordedPush } from "./push_confirm.ts";
@@ -756,8 +756,20 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
     );
     return { scheduled: false };
   }
-  const applyOwnerGate = () =>
-    applyScheduleOwnerGate({
+  // Plain settings edits keep their existing early note with no
+  // cancellation. A settings rename (alone or alongside a plain touch)
+  // falls through to the owner gate: its policy half already denies a
+  // root `.jumi.yml` at either end of a rename with one cancellation and
+  // the settings-change note, after owner denial and the owner-config
+  // repository rule. Both use the shared `normalizePolicyPath`, so there
+  // is no separate settings-rename block here.
+  if (evidence?.hasPlainSettingsTouch && !evidence?.hasSettingsRename) {
+    log(`automerge skipped for ${input.owner}/${input.repo}#${input.prNumber}: pull changes ${REPO_SETTINGS_PATH}`);
+    await postAutomergeNote(api, input.owner, input.repo, input.prNumber, input.botUsername, touchedSettingsNote());
+    return { scheduled: false };
+  }
+  if (
+    await applyScheduleOwnerGate({
       api,
       owner: input.owner,
       repo: input.repo,
@@ -767,24 +779,9 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
       gate: input,
       log,
       postAutoNote: (b) => postAutomergeNote(api, input.owner, input.repo, input.prNumber, input.botUsername, b),
-    });
-  // Readable settings renames go through the owner gate first (owner denial
-  // and the owner-config repository rule win), then refuse with an
-  // attempted cancellation and the settings-change note. Plain settings
-  // edits keep their existing early note with no cancellation.
-  if (evidence?.hasSettingsRename) {
-    if (await applyOwnerGate()) return { scheduled: false };
-    log(`automerge skipped for ${input.owner}/${input.repo}#${input.prNumber}: pull changes ${REPO_SETTINGS_PATH}`);
-    await cancelOwnedScheduleForBlockedPull(api, input.owner, input.repo, input.prNumber, log);
-    await postAutomergeNote(api, input.owner, input.repo, input.prNumber, input.botUsername, touchedSettingsNote());
+    })
+  )
     return { scheduled: false };
-  }
-  if (evidence?.hasPlainSettingsTouch) {
-    log(`automerge skipped for ${input.owner}/${input.repo}#${input.prNumber}: pull changes ${REPO_SETTINGS_PATH}`);
-    await postAutomergeNote(api, input.owner, input.repo, input.prNumber, input.botUsername, touchedSettingsNote());
-    return { scheduled: false };
-  }
-  if (await applyOwnerGate()) return { scheduled: false };
 
   let settings: RepoSettingsLoad;
   let policyTrusted: readonly string[] | undefined;

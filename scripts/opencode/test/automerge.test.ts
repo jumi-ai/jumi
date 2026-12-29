@@ -1484,6 +1484,37 @@ describe("automerge settings renames", () => {
     expect(api.notes[0]).toContain("changes the repository settings file");
   });
 
+  test("schedule: a rename away with a ./-prefixed settings source refuses via the shared normalizer", async () => {
+    const api = automergeApi();
+    withFiles(api, [
+      {
+        filename: "renamed.yml",
+        previous_filename: "./.jumi.yml",
+        status: "renamed",
+        additions: 0,
+        deletions: 0,
+        changes: 0,
+      },
+    ]);
+    const result = await scheduleAutomergeForPr(scheduleInput(api));
+    expect(result).toEqual({ scheduled: false });
+    expect(api.calls).not.toContain("scheduleAutoMerge");
+    expect(cancelCount(api)).toBe(1);
+    expect(api.notes).toHaveLength(1);
+    expect(api.notes[0]).toContain("changes the repository settings file");
+  });
+
+  test("schedule: a plain settings edit alongside a settings rename cancels once via the owner gate", async () => {
+    const api = automergeApi();
+    withFiles(api, [renameAway, { filename: ".jumi.yml", status: "modified", additions: 1, deletions: 0, changes: 1 }]);
+    const result = await scheduleAutomergeForPr(scheduleInput(api));
+    expect(result).toEqual({ scheduled: false });
+    expect(api.calls).not.toContain("scheduleAutoMerge");
+    expect(cancelCount(api)).toBe(1);
+    expect(api.notes).toHaveLength(1);
+    expect(api.notes[0]).toContain("changes the repository settings file");
+  });
+
   test("schedule: an unrelated rename with two known paths and an ordinary edit schedule as usual", async () => {
     const api = automergeApi();
     withFiles(api, [

@@ -53,26 +53,6 @@ interface ScheduleGateResult {
   policyKind?: "owner-config" | "settings-touch";
 }
 
-function isRenameAway(
-  files: ReadonlyArray<{ filename?: unknown; previous_filename?: unknown; previousFilename?: unknown }>
-): boolean {
-  for (const file of files) {
-    const prev =
-      typeof file.previous_filename === "string"
-        ? file.previous_filename
-        : typeof file.previousFilename === "string"
-          ? file.previousFilename
-          : undefined;
-    if (
-      typeof prev === "string" &&
-      prev.trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\//, "") === REPO_SETTINGS_PATH
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
 /**
  * Schedule-path gate: the owner file is always loaded (fail closed), then
  * owner denial wins over the owner-config/rename policy half.
@@ -113,14 +93,10 @@ async function checkScheduleOwnerGate(opts: {
     if (isOwnerConfigRepo(opts.owner, opts.repo)) return { denied: true, policyKind: "owner-config" };
     return { denied: true, policyKind: "settings-touch" };
   }
-  if (isOwnerConfigRepo(opts.owner, opts.repo)) {
-    await cancelOwnedScheduleForBlockedPull(opts.api, opts.owner, opts.repo, opts.prNumber, opts.log);
-    return { denied: true, policyKind: "owner-config" };
-  }
-  if (isRenameAway(opts.files)) {
-    await cancelOwnedScheduleForBlockedPull(opts.api, opts.owner, opts.repo, opts.prNumber, opts.log);
-    return { denied: true, policyKind: "settings-touch" };
-  }
+  // No trailing owner-config/rename recheck: `decideOwnerAutomergeGate`
+  // above already denies both (via `pullTouchesOwnerPolicyFile`, which
+  // checks `filename` and `previous_filename` with the shared
+  // `normalizePolicyPath`) and cancels in this branch.
   return { denied: false };
 }
 
