@@ -597,8 +597,10 @@ export interface PiReviewAttemptResult {
  * Run one isolated structured review through the real Pi SDK session.
  * The session runs with `cwd` = the disposable checkout and an isolated
  * agent dir; the privileged parent never executes model tools itself.
- * The `JUMI_REVIEW.md` file is read only to prove it is ignored: it never
- * publishes, even when it claims success and the session ends cleanly.
+ * Completion is decided from the provider outcome and the final structured
+ * verdict store state alone: the parent does not access the checkout's
+ * `JUMI_REVIEW.md` at all when deciding, whether it is present, absent, or
+ * unreadable, and the file never publishes even when it claims success.
  */
 export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<PiReviewAttemptResult> {
   const log = opts.logger ?? (() => undefined);
@@ -878,18 +880,12 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
       };
     }
 
-    // The checkout file never publishes: read it only to prove it is ignored.
-    let fileClaimsSuccess = false;
-    try {
-      const file = await readFile(join(opts.workdir, "JUMI_REVIEW.md"), "utf8");
-      fileClaimsSuccess = /jumi-check:\s*success/i.test(file);
-    } catch {
-      fileClaimsSuccess = false;
-    }
-
+    // Normal turn: decide from the final store state. The parent deliberately
+    // skips any access to the checkout's `JUMI_REVIEW.md` here (present, absent,
+    // or unreadable alike); a stored verdict completes, and no accepted verdict
+    // -- including when the only submission was rejected -- is incomplete below.
     const record = opts.store.toRecord();
     if (record.state === "incomplete" || !opts.store.hasVerdict()) {
-      void fileClaimsSuccess;
       log(
         formatPiAttemptDiag({
           role: "review",
