@@ -35,7 +35,7 @@ function lazyIssueWorkDate(nowMs: IssueWorkClockMs): () => Date {
 
 interface IssueWorkAdmissionContext {
   store: ReviewJobStore;
-  api: Pick<IssueApi, "listOpenPulls"> & { listPulls?: unknown };
+  api: Pick<IssueApi, "listOpenPulls">;
   owner: string;
   repo: string;
   issueNumber: number | null;
@@ -103,7 +103,7 @@ async function admitForContext(
 /** Bind the fresh-issue admission context for one leased worker tick (implement rows only). */
 export function bindIssueWorkAdmissionForWorker(
   store: ReviewJobStore,
-  api: Pick<IssueApi, "listOpenPulls"> & { listPulls?: unknown },
+  api: Pick<IssueApi, "listOpenPulls">,
   row: Pick<ReviewJobRecord, "id" | "jobKey" | "owner" | "repo" | "issueNumber" | "kind">,
   config: {
     botUsername: string;

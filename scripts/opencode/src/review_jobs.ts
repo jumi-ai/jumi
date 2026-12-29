@@ -4097,6 +4097,8 @@ export class MemoryReviewJobStore implements ReviewJobStore {
           row.cancelRequested = false;
           if (row.error && isBackoffMarker(row.error)) row.error = null;
           row.updatedAt = now;
+          if (rowKind(row) === "implement")
+            await issueWorkStore.memoryReleaseIssueWorkPlaceInline(this, { jobId: row.id, jobKey: row.jobKey });
           n++;
         } else if (row.state === "leased") {
           // A running one-shot job owns this row: leave it leased so its
@@ -6776,6 +6778,7 @@ export class PgReviewJobStore implements ReviewJobStore {
           [owner, repo, issueNumber, pgTextArrayLiteral(WORKER_JOB_KINDS)]
         )
       );
+      await issueWorkStore.pgLockIssueWorkBeforeCancelTx(tx, owner, repo, affectedKeys);
       const followKeys = [
         ...new Set(affectedKeys.filter((r) => isFollowUpKind(str(r.kind))).map((r) => str(r.job_key))),
       ].sort();
@@ -6802,6 +6805,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         const kb = str(b.job_key);
         return ka < kb ? -1 : ka > kb ? 1 : 0;
       });
+      await issueWorkStore.pgReleaseCancelledImplementPlacesTx(tx, { owner, repo, rows: sorted });
       for (const row of sorted) {
         if (!isFollowUpKind(str(row.kind))) continue;
         const key = str(row.job_key);

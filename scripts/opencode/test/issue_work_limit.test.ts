@@ -8,7 +8,14 @@ import {
   resolveIssueWorkDeploymentLimits,
   summarizeOpenPulls,
 } from "../src/issue_work_limit.ts";
-import { beforeModelRun, MODEL_RUN_WINDOW_MS, parseLimitWaitMarker } from "../src/model_run_limit.ts";
+import {
+  beforeModelRun,
+  encodeLimitWaitMarker,
+  MODEL_RUN_WINDOW_MS,
+  ModelRunLimitWaitError,
+  parseLimitWaitMarker,
+} from "../src/model_run_limit.ts";
+import { settleModelRunLimitWait } from "../src/model_run_wait.ts";
 import { MemoryReviewJobStore, WORKER_JOB_KINDS } from "../src/review_jobs.ts";
 import { processWorkerTick } from "../src/worker.ts";
 import { loadWorkerConfig } from "../src/worker_config.ts";
@@ -569,6 +576,93 @@ describe("wake races, failure release and catch-up", () => {
       );
       expect(startedAfter).toEqual([2, 3]);
       expect(started).toEqual([1]);
+    });
+  });
+
+  test("cancelling a queued place-holding job releases its place and wakes a held waiter to start", async () => {
+    await withWorkspace(async (home) => {
+      const base = Date.now() - 1_000;
+      const store = new MemoryReviewJobStore();
+      const api = workerApi({ pulls: async () => [] });
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 1, delivery: "d1" }));
+      const first = (await store.lease("worker-1", 60_000, new Date(base), WORKER_JOB_KINDS))!;
+      const admitted = await store.admitIssueWork({
+        jobId: first.id,
+        jobKey: first.jobKey,
+        owner: "kirmanak",
+        repo: "demo",
+        issueNumber: 1,
+        limits: { maxOpenPrs: 1, maxNewIssuesPerDay: null },
+        modelRunLimit: null,
+        now: new Date(base),
+        readOpenPulls: async () => ({ openJumiPullCount: 0, existingIssueWork: false }),
+      });
+      expect(admitted.status).toBe("admitted");
+      expect(store.issueWorkPlaces).toHaveLength(1);
+      const marker = encodeLimitWaitMarker({
+        limitName: "MAX_MODEL_RUNS_PER_24H",
+        dueAtMs: base + 60_000,
+        parkedAtMs: base,
+        carriedError: null,
+      });
+      await store.parkModelRunWait(first.id, "worker-1", marker, new Date(base + 60_000), new Date(base));
+      expect((await store.get(first.id))?.state).toBe("queued");
+
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 2, delivery: "d2" }));
+      const waiter = (await store.lease("worker-2", 60_000, new Date(base), WORKER_JOB_KINDS))!;
+      const refused = await store.admitIssueWork({
+        jobId: waiter.id,
+        jobKey: waiter.jobKey,
+        owner: "kirmanak",
+        repo: "demo",
+        issueNumber: 2,
+        limits: { maxOpenPrs: 1, maxNewIssuesPerDay: null },
+        modelRunLimit: null,
+        now: new Date(base),
+        readOpenPulls: async () => ({ openJumiPullCount: 0, existingIssueWork: false }),
+      });
+      expect(refused.status).toBe("wait");
+      if (refused.status !== "wait") return;
+      await settleModelRunLimitWait({
+        store,
+        row: waiter,
+        leasedBy: "worker-2",
+        err: new ModelRunLimitWaitError({
+          limitName: refused.limitName,
+          limit: refused.limit,
+          dueAtMs: refused.dueAtMs,
+          ...(refused.wakeToken ? { issueWorkWakeToken: refused.wakeToken } : {}),
+        }),
+        previousError: waiter.error,
+        nowMs: base,
+        logger: () => {},
+      });
+      const parkedWaiter = (await store.get(waiter.id))!;
+      expect(parkedWaiter.state).toBe("queued");
+      expect(parkedWaiter.leasedUntil).toBeGreaterThan(Date.now());
+
+      expect(await store.cancelQueuedForIssue("kirmanak", "demo", 1)).toBe(1);
+      expect(store.issueWorkPlaces).toHaveLength(0);
+      const woken = (await store.get(waiter.id))!;
+      expect(woken.leasedUntil).toBeLessThanOrEqual(Date.now());
+
+      let startedIssue: number | undefined;
+      await processWorkerTick(
+        store,
+        makeWorkerConfig({ home, maxOpenPrsPerRepo: 1 }),
+        api,
+        "worker-3",
+        {
+          now: () => Date.now() + 1_000,
+          implement: (async (opts: { job: { issueNumber: number } }) => {
+            await beforeModelRun();
+            startedIssue = opts.job.issueNumber;
+            return { status: "skipped", reason: "done" };
+          }) as never,
+        },
+        () => {}
+      );
+      expect(startedIssue).toBe(2);
     });
   });
 

@@ -296,7 +296,14 @@ export async function pgParkModelRunWaitWithWake(
     );
     const row = rowRows[0];
     if (!row) return false;
-    const token = await pgIssueWorkWakeToken(tx, String(row.owner), String(row.repo));
+    const owner = String(row.owner);
+    const repo = String(row.repo);
+    // Serialize token-check + park with the wake paths (deployment sync takes
+    // the deployment lock, per-repo wake takes the repo lock) so a wake that
+    // commits while this row is still leased cannot be lost.
+    await pgLockIssueWorkDeployment(tx);
+    await pgLockIssueWorkRepo(tx, owner, repo);
+    const token = await pgIssueWorkWakeToken(tx, owner, repo);
     const wakeChanged = token !== args.issueWorkWakeToken;
     const now = args.now ?? new Date();
     const dueAt = wakeChanged ? now : args.dueAt;
@@ -627,6 +634,14 @@ export async function memoryReleaseIssueWorkPlace(
   return runExclusive(() => memoryReleaseLocked(host, input, false));
 }
 
+/** Caller already holds the memory store lock (cancel transitions). */
+export async function memoryReleaseIssueWorkPlaceInline(
+  host: IssueWorkMemoryHost,
+  input: { jobId: number | null; jobKey: string; now?: IssueWorkNow }
+): Promise<IssueWorkReleaseResult> {
+  return memoryReleaseLocked(host, input, false);
+}
+
 export async function memoryReleaseIssueWorkPlaceIfNoModelStart(
   host: IssueWorkMemoryHost,
   input: { jobId: number | null; jobKey: string; now?: IssueWorkNow },
@@ -695,6 +710,14 @@ async function pgIssueWorkWakeToken(sql: SqlClient, owner: string, repo: string)
   const repoRev = await pgRepoRevision(sql, owner, repo);
   const deployRev = await pgDeploymentRevision(sql);
   return `${repoRev}:${deployRev}`;
+}
+
+async function pgLockIssueWorkDeployment(tx: SqlClient): Promise<void> {
+  await tx.unsafe(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, ["jumi_issue_work_deployment"]);
+}
+
+async function pgLockIssueWorkRepo(tx: SqlClient, owner: string, repo: string): Promise<void> {
+  await tx.unsafe(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, [`jumi_issue_work:${repoKey(owner, repo)}`]);
 }
 
 async function pgBumpRepoRevision(tx: SqlClient, owner: string, repo: string): Promise<number> {
@@ -776,9 +799,7 @@ export async function pgAdmitIssueWork(
       const beforeToken = await pgIssueWorkWakeToken(sql, input.owner, input.repo);
       const summary = await input.readOpenPulls();
       const outcome = await sql.begin(async (tx) => {
-        await tx.unsafe(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, [
-          `jumi_issue_work:${repoKey(input.owner, input.repo)}`,
-        ]);
+        await pgLockIssueWorkRepo(tx, input.owner, input.repo);
         const currentToken = `${await pgRepoRevision(tx, input.owner, input.repo)}:${await pgDeploymentRevision(tx)}`;
         if (currentToken !== beforeToken) return { status: "retry" as const };
         const stale = asPgRows<{ place_key: unknown }>(
@@ -952,9 +973,7 @@ export async function pgWakeIssueWorkWaiters(
 ): Promise<number> {
   try {
     return await sql.begin(async (tx) => {
-      await tx.unsafe(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, [
-        `jumi_issue_work:${repoKey(owner, repo)}`,
-      ]);
+      await pgLockIssueWorkRepo(tx, owner, repo);
       await pgBumpRepoRevision(tx, owner, repo);
       return pgWakeQueuedTx(tx, owner, repo, now);
     });
@@ -977,9 +996,7 @@ export async function pgMarkIssueWorkPrOpened(
     const owner = String(place.owner);
     const repo = String(place.repo);
     return await sql.begin(async (tx) => {
-      await tx.unsafe(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, [
-        `jumi_issue_work:${repoKey(owner, repo)}`,
-      ]);
+      await pgLockIssueWorkRepo(tx, owner, repo);
       const deleted = asPgRows<{ place_key: unknown }>(
         await tx.unsafe(`DELETE FROM jumi_issue_work_places WHERE place_key = $1 RETURNING place_key`, [key])
       );
@@ -990,6 +1007,62 @@ export async function pgMarkIssueWorkPrOpened(
   } catch (err) {
     wrapSqlError(err);
   }
+}
+
+export async function pgLockIssueWorkBeforeCancelTx(
+  tx: SqlClient,
+  owner: string,
+  repo: string,
+  affected: ReadonlyArray<{ kind: unknown }>
+): Promise<void> {
+  if (affected.some((row) => String(row.kind) === "implement")) await pgLockIssueWorkRepo(tx, owner, repo);
+}
+
+/** Release each job's place (if any) under the repo lock and wake its waiters once when anything released. */
+async function pgReleaseIssueWorkPlacesForJobsTx(
+  tx: SqlClient,
+  input: {
+    owner: string;
+    repo: string;
+    jobs: ReadonlyArray<{ jobId: number | null; jobKey: string }>;
+    now?: IssueWorkNow;
+  }
+): Promise<IssueWorkReleaseResult> {
+  let released = false;
+  for (const job of input.jobs) {
+    const deleted = asPgRows<{ place_key: unknown }>(
+      await tx.unsafe(`DELETE FROM jumi_issue_work_places WHERE place_key = $1 RETURNING place_key`, [
+        placeKeyOf(job.jobId, job.jobKey),
+      ])
+    );
+    if (deleted.length > 0) released = true;
+  }
+  if (!released) return { released: false, woken: 0 };
+  await pgBumpRepoRevision(tx, input.owner, input.repo);
+  const woken = await pgWakeQueuedTx(tx, input.owner, input.repo, resolveIssueWorkNow(input.now));
+  return { released: true, woken };
+}
+
+/** Release places of queued implement rows cancelled in the caller's transaction. */
+export async function pgReleaseCancelledImplementPlacesTx(
+  tx: SqlClient,
+  input: {
+    owner: string;
+    repo: string;
+    rows: ReadonlyArray<{ id: unknown; job_key: unknown; kind: unknown; state: unknown }>;
+    now?: IssueWorkNow;
+  }
+): Promise<IssueWorkReleaseResult> {
+  const jobs = input.rows
+    .filter((row) => String(row.kind) === "implement" && String(row.state) === "cancelled")
+    .map((row) => ({ jobId: Number(row.id), jobKey: String(row.job_key) }));
+  if (jobs.length === 0) return { released: false, woken: 0 };
+  return pgReleaseIssueWorkPlacesForJobsTx(tx, {
+    owner: input.owner,
+    repo: input.repo,
+    jobs,
+    ...(input.now !== undefined ? { now: input.now } : {}),
+  });
 }
 
 async function pgReleaseIssueWorkPlaceImpl(
@@ -1006,9 +1079,7 @@ async function pgReleaseIssueWorkPlaceImpl(
     const lockOwner = String(outer[0].owner);
     const lockRepo = String(outer[0].repo);
     return await sql.begin(async (tx) => {
-      await tx.unsafe(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, [
-        `jumi_issue_work:${repoKey(lockOwner, lockRepo)}`,
-      ]);
+      await pgLockIssueWorkRepo(tx, lockOwner, lockRepo);
       const rows = asPgRows<{ owner: unknown; repo: unknown; job_id: unknown; job_key: unknown }>(
         await tx.unsafe(
           `SELECT owner, repo, job_id, job_key FROM jumi_issue_work_places WHERE place_key = $1 FOR UPDATE`,
@@ -1065,7 +1136,7 @@ export async function pgSyncIssueWorkDeploymentLimits(
 ): Promise<IssueWorkSyncResult> {
   try {
     return await sql.begin(async (tx) => {
-      await tx.unsafe(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, ["jumi_issue_work_deployment"]);
+      await pgLockIssueWorkDeployment(tx);
       const rows = asPgRows<{ max_open_prs: unknown; max_new_issues_per_day: unknown }>(
         await tx.unsafe(
           `SELECT max_open_prs, max_new_issues_per_day FROM jumi_issue_work_deployment WHERE id = 1 FOR UPDATE`

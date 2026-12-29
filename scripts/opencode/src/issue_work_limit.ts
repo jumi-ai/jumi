@@ -105,31 +105,18 @@ function incomplete(detail: string): IssueWorkReadError {
 }
 
 /**
- * Read every open pull request from the forge. GitHub's complete `listPulls`
- * throws on a partial page instead of returning a truncated list; `listOpenPulls`
- * is the fallback for fakes and Gitea (which has no `listPulls`).
+ * Read every open pull request from the forge. `listOpenPulls` is the complete
+ * open list on both forges (Gitea loop and GitHub's paged reader); an absent or
+ * non-list result fails closed instead of counting as zero.
  */
 export async function readCompleteOpenPulls(
-  api: { listOpenPulls?: (owner: string, repo: string) => Promise<Pull[]>; listPulls?: unknown },
+  api: { listOpenPulls?: (owner: string, repo: string) => Promise<Pull[]> },
   owner: string,
   repo: string
 ): Promise<unknown[]> {
-  const listPulls = api.listPulls as
-    | ((o: string, r: string, opts?: { state?: string }) => Promise<unknown>)
-    | undefined;
-  const readComplete = async (label: string): Promise<unknown[]> => {
-    if (typeof listPulls !== "function") throw incomplete(`${label} reader is unavailable`);
-    const pulls = await listPulls.call(api, owner, repo, { state: "open" });
-    if (!Array.isArray(pulls)) throw incomplete("complete pull list is not a list");
-    return pulls;
-  };
-  if (typeof api.listOpenPulls !== "function") return readComplete("complete pull list");
+  if (typeof api.listOpenPulls !== "function") throw incomplete("open pull list reader is unavailable");
   const pulls = await api.listOpenPulls(owner, repo);
   if (!Array.isArray(pulls)) throw incomplete("open pull list is not a list");
-  if (pulls.length > 0) return pulls;
-  // An empty primary read may come from a fake whose complete reader is the
-  // only one wired; a non-empty primary list is authoritative and unchanged.
-  if (typeof listPulls === "function") return readComplete("complete pull list");
   return pulls;
 }
 
