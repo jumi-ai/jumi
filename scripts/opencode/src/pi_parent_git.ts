@@ -71,7 +71,6 @@ import { gitConfigArgs, runGit } from "./workspace.ts";
 export {
   piParentGitPlanEnv,
   piParentGitReadOnlyEnv,
-  piParentGitRepoArgs,
   piParentGitRepoPlan,
 } from "./pi_parent_git_plan.ts";
 

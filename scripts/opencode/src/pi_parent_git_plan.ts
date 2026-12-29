@@ -316,15 +316,3 @@ export function piParentGitPlanEnv<T extends Record<string, string | undefined>>
   env.GIT_CONFIG_COUNT = String(count);
   return env as T;
 }
-
-/**
- * Per-repo `-c` overrides for one agent-writable checkout. Reads the
- * effective repository config (safe: `git config --list --name-only -z`
- * never executes anything) and neutralizes every open-ended execution key
- * it finds. Callers that may see keys containing `=` must use
- * `piParentGitRepoPlan` plus `piParentGitPlanEnv`; this helper returns the
- * argv-only portion for callers that only inspect argv.
- */
-export async function piParentGitRepoArgs(workdir: string, expectedOrigin?: string): Promise<string[]> {
-  return (await piParentGitRepoPlan(workdir, expectedOrigin)).args;
-}
