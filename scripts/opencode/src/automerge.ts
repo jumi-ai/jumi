@@ -15,11 +15,11 @@ import {
   copyIssueOverrideLabelsToPr,
   namesFromPolicy,
   type OpeningIssueContext,
-  type OpeningIssuePreference,
+  openingAdmissionTarget,
+  openingPreferenceFor,
   readIssueAutomergeTrust,
   readOpeningIssueLabels,
   resolveOpeningLabelNames,
-  sameOverrideNames,
   unverifiedIssueOptOutNote,
   unverifiedIssuePreferenceNote,
 } from "./automerge_open.ts";
@@ -605,10 +605,13 @@ async function maybeNoteDeploymentBlocked(opts: {
   ).catch(() => undefined);
   const settings: RepoSettingsLoad | undefined = policy?.load;
   const policyNames = policy ? namesFromPolicy(policy) : undefined;
-  const names = policyNames ?? {
-    automergeLabel: DEFAULT_AUTOMERGE_LABEL,
-    noAutomergeLabel: DEFAULT_NO_AUTOMERGE_LABEL,
-  };
+  // An invalid or unreadable policy cannot establish the opening override
+  // names, but the existing deployment gate note still uses the derived
+  // (or default) label names, as before.
+  const names =
+    policy !== undefined && policy.status === "ok"
+      ? { automergeLabel: policy.automergeLabel, noAutomergeLabel: policy.noAutomergeLabel }
+      : { automergeLabel: DEFAULT_AUTOMERGE_LABEL, noAutomergeLabel: DEFAULT_NO_AUTOMERGE_LABEL };
   const labels = await loadPrLabels(api, owner, repo, prNumber, opts.prLabelsPrefetch, log);
   if (labels === undefined) {
     log(`automerge pull unreadable for ${owner}/${repo}#${prNumber}: failing closed`);
@@ -623,14 +626,8 @@ async function maybeNoteDeploymentBlocked(opts: {
     return { posted: true };
   }
   const opening = opts.openingIssue;
-  const openingNamesMatch = opening !== undefined && sameOverrideNames(opening.names, names);
-  const openingPreference: OpeningIssuePreference | undefined = opening
-    ? openingNamesMatch
-      ? opening.preference
-      : "unknown"
-    : undefined;
+  const openingPreference = openingPreferenceFor(opening, policyNames);
   if (openingPreference === "opt-out" || openingPreference === "conflict") return { posted: false };
-  if (!policyNames) return { posted: false };
   const decisionLabels: AutomergeLabelList =
     openingPreference === "opt-in" ? [...labels, names.automergeLabel] : labels;
   if (hasLabelCaseInsensitive(decisionLabels, names.noAutomergeLabel)) return { posted: false };
@@ -666,12 +663,17 @@ async function maybeNoteDeploymentBlocked(opts: {
     api,
     owner,
     repo,
-    prNumber,
-    issueNumber: opts.issueNumber,
+    ...openingAdmissionTarget({
+      prNumber,
+      issueNumber: opts.issueNumber,
+      prHasAutomerge: hasLabelCaseInsensitive(labels, names.automergeLabel),
+      issueOptIn: openingPreference === "opt-in",
+      opening,
+      copiedTrusted: opts.copiedTrusted,
+    }),
     automergeLabel: names.automergeLabel,
     botUsername,
     trustedSenderLogins: effectiveTrusted,
-    copiedTrusted: openingPreference === "opt-in" ? (opening?.trusted ?? opts.copiedTrusted) : opts.copiedTrusted,
     log,
   });
   if (!verdict.admitted) return { posted: false };
@@ -819,12 +821,7 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
   }
   const names = resolveLabelNames(settings);
   const opening = input.openingIssue;
-  const openingNamesMatch = opening !== undefined && sameOverrideNames(opening.names, names);
-  const openingPreference: OpeningIssuePreference | undefined = opening
-    ? openingNamesMatch
-      ? opening.preference
-      : "unknown"
-    : undefined;
+  const openingPreference = openingPreferenceFor(opening, names);
   const issueUnknown = openingPreference === "unknown";
   const issueOptOut = openingPreference === "opt-out";
   const issueConflict = openingPreference === "conflict";
@@ -895,20 +892,21 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
     // caps the combination. The same settings read that named the labels
     // supplies the effective trust list.
     const effectiveTrusted = policyTrusted;
-    const issueOnlyPositive = issueOptIn && !prHasAutomerge;
-    const carriedTrusted = issueOptIn
-      ? (opening?.trusted ?? input.copiedAutomergeTrusted)
-      : input.copiedAutomergeTrusted;
     const verdict = await isAutomergeLabelAdmitted({
       api,
       owner: input.owner,
       repo: input.repo,
-      prNumber: issueOnlyPositive ? (input.issueNumber ?? input.prNumber) : input.prNumber,
-      issueNumber: issueOnlyPositive ? undefined : input.issueNumber,
+      ...openingAdmissionTarget({
+        prNumber: input.prNumber,
+        issueNumber: input.issueNumber,
+        prHasAutomerge,
+        issueOptIn,
+        opening,
+        copiedTrusted: input.copiedAutomergeTrusted,
+      }),
       automergeLabel: names.automergeLabel,
       botUsername: input.botUsername,
       trustedSenderLogins: effectiveTrusted,
-      copiedTrusted: carriedTrusted,
       log,
     });
     if (!verdict.admitted) {

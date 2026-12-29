@@ -71,6 +71,43 @@ export function sameOverrideNames(a: AutomergeLabelNames | undefined, b: Automer
 }
 
 /**
+ * Opening preference against the names the current read established. Without
+ * established names (or when the names changed between reads) the preference
+ * is unknown, so both schedule paths agree on the fail-closed answer.
+ */
+export function openingPreferenceFor(
+  opening: OpeningIssueContext | undefined,
+  names: AutomergeLabelNames | undefined
+): OpeningIssuePreference | undefined {
+  if (opening === undefined) return undefined;
+  if (!names || !sameOverrideNames(opening.names, names)) return "unknown";
+  return opening.preference;
+}
+
+/**
+ * Timeline target for the positive-label admission check on an issue-based
+ * PR. An opt-in that exists only on the issue (its copy may be delayed or
+ * failed) is judged on the issue timeline; otherwise the PR timeline is read
+ * and `issueNumber` lets the admission gate trace Jumi's own copy back.
+ */
+export function openingAdmissionTarget(opts: {
+  prNumber: number;
+  issueNumber?: number;
+  prHasAutomerge: boolean;
+  issueOptIn: boolean;
+  opening?: OpeningIssueContext;
+  copiedTrusted?: boolean;
+}): { prNumber: number; issueNumber?: number; copiedTrusted?: boolean } {
+  const issueOnlyPositive = opts.issueOptIn && !opts.prHasAutomerge;
+  const carriedTrusted = opts.issueOptIn ? (opts.opening?.trusted ?? opts.copiedTrusted) : opts.copiedTrusted;
+  return {
+    prNumber: issueOnlyPositive ? (opts.issueNumber ?? opts.prNumber) : opts.prNumber,
+    ...(issueOnlyPositive || opts.issueNumber === undefined ? {} : { issueNumber: opts.issueNumber }),
+    ...(carriedTrusted !== undefined ? { copiedTrusted: carriedTrusted } : {}),
+  };
+}
+
+/**
  * Read the effective override names and trusted-sender baseline for the
  * opening decision. A missing settings file uses the built-in default names;
  * invalid, unreadable, or guarded owner-only results cannot establish names.
