@@ -16,6 +16,16 @@ function settingsPrApi(opts: {
   enabledBy?: { login: string; type?: string } | undefined;
   enabledAfterPush?: boolean;
   mutateOnCancel?: boolean;
+  prFiles?: Array<{
+    filename: string;
+    previous_filename?: string;
+    status?: string;
+    additions?: number;
+    deletions?: number;
+    changes?: number;
+  }>;
+  labels?: string[];
+  repoSettingsContent?: string;
 }): NotesApi & {
   api: Record<string, unknown>;
   state: { autoMergeEnabled: boolean; enabledBy?: { login: string; type?: string } };
@@ -37,7 +47,7 @@ function settingsPrApi(opts: {
     getPR: async (_o: string, _r: string, index: number) => {
       calls.push("getPR");
       return {
-        ...makePR({ number: index }),
+        ...makePR({ number: index, labels: opts.labels }),
         state: "open",
         merged: false,
         ...(state.autoMergeEnabled ? { autoMergeEnabled: true } : {}),
@@ -48,7 +58,7 @@ function settingsPrApi(opts: {
       calls.push("getPRFiles");
       // Root settings file already in the PR; the disjoint target change
       // adds no PR-owned rename, so the PR's own changes stay intact.
-      return [{ filename: ".jumi.yml", status: "modified", additions: 2, deletions: 0, changes: 2 }];
+      return opts.prFiles ?? [{ filename: ".jumi.yml", status: "modified", additions: 2, deletions: 0, changes: 2 }];
     },
     getRepo: async () => {
       calls.push("getRepo");
@@ -66,7 +76,7 @@ function settingsPrApi(opts: {
     getRepoFile: async (_o: string, repo: string) => {
       calls.push("getRepoFile");
       if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "automerge: false\n" };
-      return { found: true, content: "automerge: true\n" };
+      return { found: true, content: opts.repoSettingsContent ?? "automerge: true\n" };
     },
     getBranch: async () => {
       calls.push("getBranch");
@@ -307,5 +317,98 @@ describe("strict refresh settings automerge (#1242)", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  const renameAwayFiles = [
+    {
+      filename: "renamed.yml",
+      previous_filename: ".jumi.yml",
+      status: "renamed",
+      additions: 0,
+      deletions: 0,
+      changes: 0,
+    },
+  ];
+  const renameToNoSourceFiles = [{ filename: ".jumi.yml", status: "renamed", additions: 0, deletions: 0, changes: 0 }];
+
+  test("settings renames: a live human strict refresh stays armed silently for a rename away and a destination-only rename to", async () => {
+    for (const prFiles of [renameAwayFiles, renameToNoSourceFiles]) {
+      const fake = settingsPrApi({ enabledBy: { login: "kirmanak", type: "User" }, prFiles });
+      await ensureAutomergeAfterPush(baseInput(fake.api, { strictRefreshMergeOnly: true }) as never);
+      expect(fake.enableCalls).toBe(0);
+      expect(fake.disableCalls).toBe(0);
+      expect(fake.calls).not.toContain("scheduleAutoMerge");
+      expect(fake.calls).not.toContain("cancelAutoMerge");
+      expect(fake.state.autoMergeEnabled).toBe(true);
+      expect(fake.notes).toEqual([]);
+    }
+  });
+
+  test("settings renames: a person's request without the strict-refresh signal still cancels", async () => {
+    const fake = settingsPrApi({ enabledBy: { login: "kirmanak", type: "User" }, prFiles: renameAwayFiles });
+    await ensureAutomergeAfterPush(baseInput(fake.api) as never);
+    expect(fake.calls).toContain("cancelAutoMerge");
+    expect(fake.calls).not.toContain("scheduleAutoMerge");
+    expect(fake.notes).toHaveLength(1);
+    expect(fake.notes[0]).toContain("cancelled");
+    expect(fake.notes[0]).toContain(".jumi.yml");
+  });
+
+  test("settings renames: bot, typeless, missing, and unreadable enablers still follow the cancellation path", async () => {
+    for (const enabledBy of [{ login: "some-bot", type: "Bot" }, { login: "kirmanak" }, undefined]) {
+      const fake = settingsPrApi({ enabledBy, prFiles: renameAwayFiles });
+      await ensureAutomergeAfterPush(baseInput(fake.api, { strictRefreshMergeOnly: true }) as never);
+      expect(fake.calls).toContain("cancelAutoMerge");
+      expect(fake.calls).not.toContain("scheduleAutoMerge");
+      expect(fake.notes).toHaveLength(1);
+      expect(fake.notes[0]).toContain("cancelled");
+    }
+    const unreadable = settingsPrApi({ enabledBy: { login: "kirmanak", type: "User" }, prFiles: renameAwayFiles });
+    unreadable.api["getPR"] = async () => {
+      unreadable.calls.push("getPR");
+      throw new Error("read boom");
+    };
+    await ensureAutomergeAfterPush(baseInput(unreadable.api, { strictRefreshMergeOnly: true }) as never);
+    expect(unreadable.calls).toContain("cancelAutoMerge");
+    expect(unreadable.calls).not.toContain("scheduleAutoMerge");
+    expect(unreadable.notes).toHaveLength(1);
+    expect(unreadable.notes[0]).toContain("cancelled");
+  });
+
+  test("settings renames: policy opt-outs cancel a human strict-refresh rename", async () => {
+    for (const opts of [{ labels: ["no-automerge"] }, { repoSettingsContent: "automerge: false\n" }]) {
+      const fake = settingsPrApi({ enabledBy: { login: "kirmanak", type: "User" }, prFiles: renameAwayFiles, ...opts });
+      await ensureAutomergeAfterPush(baseInput(fake.api, { strictRefreshMergeOnly: true }) as never);
+      expect(fake.calls).toContain("cancelAutoMerge");
+      expect(fake.calls).not.toContain("scheduleAutoMerge");
+      expect(fake.notes).toHaveLength(1);
+      expect(fake.notes[0]).toContain("cancelled");
+    }
+  });
+
+  test("settings renames: a dropped request stays unarmed with no re-arm", async () => {
+    const fake = settingsPrApi({
+      enabledBy: { login: "kirmanak", type: "User" },
+      enabledAfterPush: false,
+      prFiles: renameAwayFiles,
+    });
+    await ensureAutomergeAfterPush(baseInput(fake.api, { strictRefreshMergeOnly: true }) as never);
+    expect(fake.enableCalls).toBe(0);
+    expect(fake.calls).not.toContain("scheduleAutoMerge");
+    expect(fake.state.autoMergeEnabled).not.toBe(true);
+    expect(fake.calls).toContain("cancelAutoMerge");
+    expect(fake.notes).toHaveLength(1);
+    expect(fake.notes[0]).toContain("cancelled");
+  });
+
+  test("settings renames: unresolved evidence skips the strict-refresh exception and stays silent", async () => {
+    const fake = settingsPrApi({
+      enabledBy: { login: "kirmanak", type: "User" },
+      prFiles: [{ filename: "docs/new.md", status: "renamed", additions: 0, deletions: 0, changes: 0 }],
+    });
+    await ensureAutomergeAfterPush(baseInput(fake.api, { strictRefreshMergeOnly: true }) as never);
+    expect(fake.calls).not.toContain("scheduleAutoMerge");
+    expect(fake.disableCalls).toBe(1);
+    expect(fake.notes).toEqual([]);
   });
 });

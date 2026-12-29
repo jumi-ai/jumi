@@ -43,7 +43,7 @@ When the owner state is invalid or unreadable -- including missing for a require
 - Automerge: no new schedule, no label-forced schedule, and no restore or re-arm. On the next event for a pull that already has a Jumi-owned schedule, that schedule is cancelled. A failed cancel is logged and tried again on the next event. Jumi does not scan dormant pulls for this.
 - Review and worker runs: an invalid file, an unreadable file, or a missing file for a required owner denies review and worker runs instead (no runner starts), and is logged where the decision already logs. On an ordinary GitHub Pi review (not a provider final retry), a recognized GitHub rate limit while resolving the owner repository's default branch or reading `.jumi.yml` stops the lookup (no retry or alias fallback) and defers the same queued review row on the engine's GitHub rate-limit wait budget with no failure status, verdict, or inference while waiting; cancellation wins and exhaustion records the terminal rate-limit error on that row. For a leased GitHub worker, a recognized rate limit in the owner login-list lookup (the additive owner baselines) stops that lookup the same way (no alias fallback) and defers the same row on the worker rate-limit budget with its attempt, generation, and pending wakes preserved and no model or publish while waiting; cancellation and lease loss win, and exhaustion settles the row with the terminal rate-limit reason.
 - Notes: on the first refused request for an issue or pull (a pickup, a takeover, a steering comment, a schedule), Jumi leaves one note naming the owner file (for example `"acme/.jumi/.jumi.yml"`) and the state (invalid, unreadable, or missing for a required owner). The note carries no parser or forge error text; that detail stays in logs. Retries and later refused events during the same continuous denial add none. Unrelated webhooks get no comment.
-- Policy-file pulls: whatever the owner state, a pull that adds, edits, deletes, or renames away a root `.jumi.yml` can neither get nor keep a Jumi-owned merge schedule, and neither can a pull whose changed-file list cannot be read. This includes pulls in `<owner>/.jumi` and `<owner>/jumi-config`.
+- Policy-file pulls: whatever the owner state, a pull that adds, edits, deletes, or renames to or away from a root `.jumi.yml` can neither get nor keep a Jumi-owned merge schedule, and neither can a pull whose changed-file list cannot be read. This includes pulls in `<owner>/.jumi` and `<owner>/jumi-config`.
 - Recovery: once the owner file is fixed, the next pickup, comment, or event is handled normally.
 - A missing owner file for a non-required owner changes nothing.
 
@@ -439,9 +439,9 @@ everywhere except auto-merge, which stays silent only for missing/`false`.
 | Effective cross-file (owner + repository) | Each file is checked alone, then the merged result is checked | A merged label collision (or any merged cross-field break) counts as an invalid repository file: `".jumi.yml" is invalid: ... owner file ... and repository file ... combine ...`; only that repository is affected | — (a missing owner file merges to the repository file alone) |
 | Unreadable repository file with owner defaults | Owner values apply per key | Invalid/valid handling above still applies; the owner file never makes an invalid repository file valid | Owner values apply, but the unreadable safeguards win and are logged: no automerge schedule (even with an admitted label), no adopted-PR retitle, `ci_gate.wait` behaves as `required` (an owner `none` does not apply), no strict branch refresh |
 
-Two related guards: a pull request that changes `.jumi.yml` never auto-merges through
-Jumi (a schedule Jumi set earlier is cancelled when a Jumi push brings the file into the
-pull), and a pull whose head leaves the file invalid gets a failing
+Two related guards: a pull request that changes `.jumi.yml` (including a rename to or
+from it) never auto-merges through Jumi (a schedule Jumi set earlier is cancelled when
+Jumi pushes bring the file into the pull, or a rename to or from it), and a pull whose head leaves the file invalid gets a failing
 `jumi/opencode-review` status naming the error — the head copy is only ever checked,
 never applied.
 

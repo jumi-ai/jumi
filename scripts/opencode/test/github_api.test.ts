@@ -254,6 +254,37 @@ describe("GithubAPI", () => {
     );
   });
 
+  test("getPRFiles preserves a nonblank previous_filename verbatim and drops blank or non-string sources", async () => {
+    globalThis.fetch = (async () =>
+      Response.json([
+        {
+          filename: "new.yml",
+          previous_filename: " old.yml ",
+          status: "renamed",
+          additions: 0,
+          deletions: 0,
+          changes: 0,
+        },
+        { filename: "dest.yml", status: "renamed", additions: 0, deletions: 0, changes: 0 },
+        { filename: "src/app.ts", status: "modified", additions: 1, deletions: 1, changes: 2 },
+        { filename: "blank.yml", previous_filename: "  ", status: "renamed", additions: 0, deletions: 0, changes: 0 },
+        { filename: "num.yml", previous_filename: 42, status: "renamed", additions: 0, deletions: 0, changes: 0 },
+      ])) as unknown as typeof fetch;
+    const files = await api().getPRFiles("owner", "repo", 7);
+    expect(files[0]).toEqual(
+      expect.objectContaining({ filename: "new.yml", previous_filename: " old.yml ", status: "renamed" })
+    );
+    expect(files[1]?.previous_filename).toBeUndefined();
+    expect(files[1] && "previous_filename" in files[1]).toBe(false);
+    // Ordinary edits keep the review-list shape and need no source path.
+    expect(files[2]).toEqual(
+      expect.objectContaining({ filename: "src/app.ts", status: "modified", additions: 1, deletions: 1, changes: 2 })
+    );
+    expect(files[2] && "previous_filename" in files[2]).toBe(false);
+    expect(files[3]?.previous_filename).toBeUndefined();
+    expect(files[4]?.previous_filename).toBeUndefined();
+  });
+
   test("creates a pull review mapping APPROVED to APPROVE and new_position to line", async () => {
     const requests: Array<{ url: string; method: string; body: string | undefined }> = [];
     globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {

@@ -178,6 +178,8 @@ type GithubReview = {
 
 type GithubFile = {
   filename: string;
+  /** Rename source path when the forge reports one; adapters keep only a nonblank string. */
+  previous_filename?: string;
   status?: string;
   additions?: number;
   deletions?: number;
@@ -457,8 +459,13 @@ function fileStatus(status: string | undefined): PullFile["status"] {
 }
 
 export function toPullFile(file: GithubFile): PullFile {
+  const previous =
+    typeof file.previous_filename === "string" && file.previous_filename.trim() !== ""
+      ? file.previous_filename
+      : undefined;
   return {
     filename: file.filename,
+    ...(previous !== undefined ? { previous_filename: previous } : {}),
     status: fileStatus(file.status),
     additions: file.additions ?? 0,
     deletions: file.deletions ?? 0,

@@ -71,6 +71,8 @@ export interface GiteaPR {
 
 export interface GiteaPRFile {
   filename: string;
+  /** Rename source path when the forge reports one; adapters keep only a nonblank string. */
+  previous_filename?: string;
   status: "added" | "modified" | "changed" | "deleted" | "renamed";
   additions: number;
   deletions: number;
