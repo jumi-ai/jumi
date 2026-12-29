@@ -104,7 +104,7 @@ const PI_WORKER_INTENT_PREAMBLE: Record<PiWorkerIntent, string> = {
   implement:
     "Intent: implement. Use jumi_skip when there is nothing to change, jumi_blocked_on when blocked, jumi_set_pr_body for the PR description, jumi_set_handoff for next-round notes.",
   "follow-up":
-    "Intent: follow-up. Use jumi_no_changes when the tree stays clean, jumi_set_pr_body for the PR description, jumi_set_handoff for next-round notes, jumi_finding_response to answer blocking findings, jumi_escalate when a failing check cannot be fixed in this repo.",
+    "Intent: follow-up. Use jumi_no_changes when the tree stays clean, jumi_set_pr_body for the PR description, jumi_set_handoff for next-round notes, jumi_finding_response to answer blocking findings, jumi_escalate when a failing check cannot be fixed in this repo. For jumi_escalate, copy the exact check name from its heading in the CI section, not a step or a log line. Some failures shown there are already handled, so the section is a guide to spelling, not the list of accepted names.",
   conflict:
     "Intent: conflict. Resolve the merge conflict in the worktree and record jumi_set_pr_body plus jumi_set_handoff.",
 };
@@ -1031,7 +1031,7 @@ export function createPiWorkerCustomTools(
       name: "jumi_escalate",
       label: "Escalate",
       description:
-        "Record that a named failing check cannot be fixed in this repository without narrowing the PR. Reason must cite the evidence (repro command, upstream issue or release, version constraint) and the maintainer options; also describe the options with jumi_set_pr_body.",
+        "Record that a named failing check cannot be fixed in this repository without narrowing the PR. For check, copy the exact check name from its heading in the CI section (JUMI_CI.md), not a step or a log line. Some failures shown there are already handled, so the section is a guide to spelling, not the list of accepted names. Put details such as the failing step in reason, which must cite the evidence (repro command, upstream issue or release, version constraint) and the maintainer options; also describe the options with jumi_set_pr_body.",
       parameters: Type.Object({ check: Type.String(), reason: Type.String() }),
       execute: async (_id: string, params: Record<string, unknown>) => {
         const result = store.setEscalation({ check: params.check, reason: params.reason });
