@@ -126,7 +126,8 @@ describePg("runner subscription quota ledger against real postgres", () => {
     // limit waiters stay parked.
     const wakeAt = new Date(T0 + 5_000);
     expect(await store.wakeQuotaRestWaiters([MAX_QUOTA_PERCENT_WEEKLY_ENV], wakeAt)).toBe(1);
-    expect((await store.get(weeklyId))?.leasedUntil).toBeNull();
+    // The release is stamped, not cleared, so due age counts from the wake (#1543).
+    expect((await store.get(weeklyId))?.leasedUntil).toBe(wakeAt.getTime());
     expect((await store.get(fiveHourId))?.leasedUntil).toBe(dueAtMs + 1_000);
     expect((await store.get(modelId))?.leasedUntil).toBe(dueAtMs + 2_000);
 
@@ -138,8 +139,8 @@ describePg("runner subscription quota ledger against real postgres", () => {
       new Date(dueAtMs).toISOString(),
     ]);
     expect(await store.wakeQuotaRestWaiters(quotaLimitNames(), wakeAt)).toBe(2);
-    expect((await store.get(weeklyId))?.leasedUntil).toBeNull();
-    expect((await store.get(fiveHourId))?.leasedUntil).toBeNull();
+    expect((await store.get(weeklyId))?.leasedUntil).toBe(wakeAt.getTime());
+    expect((await store.get(fiveHourId))?.leasedUntil).toBe(wakeAt.getTime());
     expect((await store.get(modelId))?.leasedUntil).toBe(dueAtMs + 2_000);
   });
 });
