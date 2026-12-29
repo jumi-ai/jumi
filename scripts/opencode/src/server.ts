@@ -12,12 +12,7 @@ import {
   resolveCiGate,
   reviewSkipReasonForCi,
 } from "./ci.ts";
-import {
-  escalationMatchingChecks,
-  escalationReviewNote,
-  escalationsForHead,
-  shouldBypassCiFailedForReview,
-} from "./ci_escalation.ts";
+import { bypassCiFailedForReviewIfEscalated } from "./ci_escalation.ts";
 import type { ServiceConfig } from "./config.ts";
 import { loadConfig, scrubSecretEnv } from "./config.ts";
 import { meterWebhook, recordJobCompleted, renderEphemeralMetrics, renderWebhookMetrics } from "./control_metrics.ts";
@@ -259,6 +254,9 @@ export interface RunReviewJobExtras {
   provenance?: import("./provenance.ts").ProvenanceStore;
   /** Postgres ledger for review stuck state. ProcessEngineTick wires `store.skipLatches`; without it review falls back to the HOME file. */
   skipLatches?: import("./skip_latches.ts").SkipLatchStore;
+  /** Durable escalation claims and review job identity; ProcessEngineTick wires both. */
+  escalationClaims?: import("./review_escalations.ts").EscalationClaimStore;
+  reviewJobId?: number;
   /**
    * Pi session seams (loopback doubles in tests). Production passes none and
    * builds the real Go session. Type-only: the Pi modules load dynamically
@@ -375,28 +373,29 @@ export async function runReviewJob(
   if (!extras.assumeNoCi) {
     const ciSkip = await inspectHeadCi();
     if (ciSkip) {
-      // Fail closed: bypass only when a stored escalation for this head
-      // names a currently failing check. No escalation (or a latch blip)
-      // stays skipped.
-      let esc: import("./ci_escalation.ts").CiEscalation | undefined;
+      // Fail closed: only this review row's own admitted claim, matched by
+      // repository, pull, head and check while that check fails live, may
+      // bypass. A coverage read error retries without consuming the row.
+      let bypass: Awaited<ReturnType<typeof bypassCiFailedForReviewIfEscalated>>;
       try {
-        const { skipLatchesFor } = await import("./skip_latches.ts");
-        const stored = await escalationsForHead(
-          skipLatchesFor({
-            home: config.home,
-            ...(extras.skipLatches ? { skipLatches: extras.skipLatches } : {}),
-          }),
-          { owner: job.owner, repo: job.repo, issueNumber: job.prNumber },
-          job.headSha
-        );
-        esc = escalationMatchingChecks(stored, headFailedCheckNames);
-      } catch {
-        logger(`${job.owner}/${job.repo}#${job.prNumber} skipped: ${ciSkip}`);
-        return { status: "skipped", reason: ciSkip };
+        bypass = await bypassCiFailedForReviewIfEscalated({
+          escalationClaims: extras.escalationClaims,
+          reviewJobId: extras.reviewJobId,
+          owner: job.owner,
+          repo: job.repo,
+          prNumber: job.prNumber,
+          headSha: job.headSha,
+          failedNames: headFailedCheckNames,
+          action: job.action,
+          skipReason: ciSkip,
+        });
+      } catch (err) {
+        logger(`escalation coverage read failed for ${job.owner}/${job.repo}#${job.prNumber}: ${errorMessage(err)}`);
+        return { status: "skipped", reason: CI_LOOKUP_FAILED_REASON };
       }
-      if (esc !== undefined && shouldBypassCiFailedForReview(job.action, ciSkip, esc)) {
-        noCiNote = escalationReviewNote(esc);
-        escalationBypassCheck = esc.check;
+      if (bypass) {
+        noCiNote = bypass.note;
+        escalationBypassCheck = bypass.check;
         logger(`${job.owner}/${job.repo}#${job.prNumber} body-only review runs despite: ${ciSkip}`);
       } else {
         logger(`${job.owner}/${job.repo}#${job.prNumber} skipped: ${ciSkip}`);
@@ -451,6 +450,8 @@ export async function runReviewJob(
       ...ownerPolicyField(config),
       home: config.home,
       ...(extras.skipLatches ? { skipLatches: extras.skipLatches } : {}),
+      ...(extras.escalationClaims ? { escalationClaims: extras.escalationClaims } : {}),
+      ...(extras.reviewJobId != null ? { reviewJobId: extras.reviewJobId } : {}),
       sanitizeOpenCodeEnv: true,
       timeoutMs: config.opencodeTimeoutMs,
       setupTimeoutMaxMs: config.setupTimeoutMaxMs,
@@ -1059,6 +1060,8 @@ export async function publishPersistedJob(
     blockingQuestionAuthors: config.blockingQuestionAuthors,
     automergeRepos: config.automergeRepos,
     ...(store ? { skipLatches: store.skipLatches } : {}),
+    ...(store ? { escalationClaims: store.escalations } : {}),
+    reviewJobId: row.id,
     home: config.home,
     automergeEnabled: config.automergeEnabled,
     trustedSenderLogins: config.trustedSenderLogins,
@@ -1706,6 +1709,8 @@ async function processEngineTickLeased(
       ...extras,
       abortSignal: abort.signal,
       jobId: String(row.id),
+      reviewJobId: row.id,
+      escalationClaims: extras.escalationClaims ?? store.escalations,
       previousError: row.error ?? extras.previousError ?? null,
       failedRunner: row.resultRunner ?? extras.failedRunner ?? null,
       // Ledger attempt is 0-based; recorded review rounds are 1-based.
@@ -1799,6 +1804,8 @@ async function processEngineTickLeased(
             prNumber: row.prNumber,
             headSha: row.headSha,
             ...(isBodyOnlyRow ? { action: BODY_ONLY_REVIEW_ACTION } : {}),
+            escalationClaims: runExtras.escalationClaims ?? store.escalations,
+            reviewJobId: row.id,
             config: {
               workdir: effectiveConfig.workdir,
               home: effectiveConfig.home,

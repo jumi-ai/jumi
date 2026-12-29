@@ -13,7 +13,7 @@ import {
   readCiLatch,
   recordCiHandled,
 } from "../src/ci.ts";
-import { escalationReviewNote, escalationsForHead, recordEscalation } from "../src/ci_escalation.ts";
+import { escalationReviewNote } from "../src/ci_escalation.ts";
 import { reviewStuckStatePath } from "../src/claim.ts";
 import { isJumiReviewFinding, lastCheckTrailer } from "../src/followup.ts";
 import { FORGE_CAPABILITIES } from "../src/forge_capabilities.ts";
@@ -5249,17 +5249,10 @@ describe("escalated red-CI bypass enforcement", () => {
   });
 
   async function seedRejectedEscalation(store: MemorySkipLatchStore) {
-    await recordEscalation({
-      home: "revoke-test",
-      owner: "kirmanak",
-      repo: "demo",
-      issueNumber: 7,
-      prNumber: 7,
-      sha: "headsha",
-      check: "build",
-      reason: "upstream Koin crash; hold or pin",
-      skipLatches: store,
-    });
+    await store.put(
+      { owner: "kirmanak", repo: "demo", issueNumber: 7 },
+      { ci: { escalations: [{ sha: "headsha", check: "build", reason: "upstream Koin crash; hold or pin" }] } }
+    );
     await recordCiHandled({
       home: "revoke-test",
       owner: "kirmanak",
@@ -5298,7 +5291,7 @@ describe("escalated red-CI bypass enforcement", () => {
     });
     expect(result).toEqual({ status: "posted" });
     expect(statuses.at(-1)?.state).toBe("failure");
-    expect(await escalationsForHead(store, revokeLatch, "headsha")).toHaveLength(0);
+    expect((await readCiLatch(store, revokeLatch)).escalations ?? []).toHaveLength(0);
     expect((await readCiLatch(store, revokeLatch)).handled).toHaveLength(0);
   });
 
@@ -5316,7 +5309,7 @@ describe("escalated red-CI bypass enforcement", () => {
     });
     expect(result).toEqual({ status: "posted" });
     expect(lastCheckTrailer(bodies.join("\n"))?.state).toBe("failure");
-    expect(await escalationsForHead(store, revokeLatch, "headsha")).toHaveLength(0);
+    expect((await readCiLatch(store, revokeLatch)).escalations ?? []).toHaveLength(0);
     expect((await readCiLatch(store, revokeLatch)).handled).toHaveLength(0);
   });
 
@@ -5334,7 +5327,7 @@ describe("escalated red-CI bypass enforcement", () => {
     });
     expect(result).toEqual({ status: "posted" });
     expect(statuses.at(-1)?.state).toBe("failure");
-    expect(await escalationsForHead(store, revokeLatch, "headsha")).toHaveLength(0);
+    expect((await readCiLatch(store, revokeLatch)).escalations ?? []).toHaveLength(0);
     expect((await readCiLatch(store, revokeLatch)).handled).toHaveLength(0);
   });
 
@@ -5355,7 +5348,7 @@ describe("escalated red-CI bypass enforcement", () => {
       state: "pending",
       description: "waiting on maintainer: 1 question",
     });
-    expect(await escalationsForHead(store, revokeLatch, "headsha")).toHaveLength(1);
+    expect((await readCiLatch(store, revokeLatch)).escalations).toHaveLength(1);
     expect((await readCiLatch(store, revokeLatch)).handled).toHaveLength(1);
   });
 
@@ -5374,7 +5367,7 @@ describe("escalated red-CI bypass enforcement", () => {
     });
     expect(result).toEqual({ status: "posted" });
     expect(statuses.at(-1)?.state).toBe("failure");
-    expect(await escalationsForHead(store, revokeLatch, "headsha")).toHaveLength(0);
+    expect((await readCiLatch(store, revokeLatch)).escalations ?? []).toHaveLength(0);
     expect((await readCiLatch(store, revokeLatch)).handled).toHaveLength(0);
   });
 });

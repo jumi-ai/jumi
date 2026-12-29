@@ -90,6 +90,53 @@ function greenForge(headSha: string) {
   };
 }
 
+function redForge(headSha: string, contexts: readonly string[] = ["ci/build"]) {
+  return {
+    ...greenForge(headSha),
+    listCommitStatuses: async () =>
+      contexts.map((context, index) => ({
+        id: index + 1,
+        context,
+        state: "failure" as const,
+        description: "failed",
+      })),
+    listCheckRuns: async () => [],
+    getActionJobLogs: async () => "##[error] failed",
+  };
+}
+
+async function admittedGateRow(
+  store: MemoryReviewJobStore,
+  opts: { check?: string; prNumber?: number; headSha?: string } = {}
+): Promise<ReviewJobRecord> {
+  const headSha = opts.headSha ?? "head1274";
+  const prNumber = opts.prNumber ?? 7;
+  const workerRow = makeRow({
+    id: 900,
+    kind: "follow-up",
+    prNumber,
+    headSha,
+    issueNumber: 12,
+    jobKey: `o/r#${prNumber}:${headSha}:seed-worker`,
+    leasedBy: "seed-worker",
+  });
+  (store as unknown as { rows: ReviewJobRecord[] }).rows.push(workerRow);
+  const admitted = await store.escalations.admitEscalationReview({
+    fence: { jobId: workerRow.id, leasedBy: "seed-worker", generation: 0 },
+    owner: "o",
+    repo: "r",
+    prNumber,
+    issueNumber: 12,
+    headSha,
+    check: opts.check ?? "ci/build",
+    reason: "upstream dependency cannot be fixed without narrowing the PR",
+  });
+  if (admitted.status !== "admitted") throw new Error(`expected admission: ${admitted.message}`);
+  const review = store.rows.find((row) => row.id === admitted.reviewJobId);
+  if (!review) throw new Error("expected admitted review row");
+  return review;
+}
+
 describe("pi final retry markers", () => {
   test("encode/parse round-trips a 503 cause", () => {
     const marker = encodePiFinalRetryMarker({
@@ -524,6 +571,143 @@ describe("due gates", () => {
       (store as unknown as { rows: ReviewJobRecord[] }).rows.push({ ...row });
       const gate = await gateAt(store, greenForge("head1274"), row, past);
       expect(gate.action).toBe("expired");
+    }
+  });
+
+  test("covered red CI proceeds for the row's own admitted claim, even past expiry", async () => {
+    const now = Date.now();
+    const markerFor = (latestAt: number, dueAt = now - 1000) =>
+      encodePiFinalRetryMarker({
+        phase: "pending",
+        count: 8,
+        firstFailAt: now - 5000,
+        dueAt,
+        latestAt,
+        status: 503,
+        cause: "provider HTTP 503",
+      });
+    const prepare = async (store: MemoryReviewJobStore, marker: string) => {
+      const review = await admittedGateRow(store);
+      const row: ReviewJobRecord = {
+        ...review,
+        state: "leased",
+        leasedBy: "engine-1",
+        leasedUntil: now + 30_000,
+        error: marker,
+      };
+      const index = store.rows.findIndex((candidate) => candidate.id === review.id);
+      store.rows[index] = row;
+      return checkPiFinalRetryGates({
+        store,
+        api: redForge("head1274") as never,
+        row,
+        leasedBy: "engine-1",
+        marker: parsePiFinalRetryMarker(marker)!,
+        nowMs: now,
+        logger: () => undefined,
+      });
+    };
+    // The gate's own red read runs the reviewer before expiry.
+    {
+      const store = new MemoryReviewJobStore();
+      const marker = markerFor(now + 60_000, now);
+      const gate = await prepare(store, marker);
+      expect(gate.action).toBe("proceed");
+    }
+    // Past latestAt the covered row still proceeds instead of expiring without
+    // its admitted escalation attempt.
+    {
+      const store = new MemoryReviewJobStore();
+      const marker = markerFor(now - 500, now - 1000);
+      const gate = await prepare(store, marker);
+      expect(gate.action).toBe("proceed");
+    }
+    // An uncovered failed check still defers, then settles at expiry.
+    {
+      const store = new MemoryReviewJobStore();
+      const marker = markerFor(now + 60_000, now);
+      const review = await admittedGateRow(store);
+      const row: ReviewJobRecord = {
+        ...review,
+        state: "leased",
+        leasedBy: "engine-1",
+        leasedUntil: now + 30_000,
+        error: marker,
+      };
+      const index = store.rows.findIndex((candidate) => candidate.id === review.id);
+      store.rows[index] = row;
+      const gate = await checkPiFinalRetryGates({
+        store,
+        api: redForge("head1274", ["ci/build", "ci/lint"]) as never,
+        row,
+        leasedBy: "engine-1",
+        marker: parsePiFinalRetryMarker(marker)!,
+        nowMs: now,
+        logger: () => undefined,
+      });
+      expect(gate).toEqual({ action: "defer", reason: "CI failed" });
+      const expiredMarker = markerFor(now - 500, now - 1000);
+      row.error = expiredMarker;
+      const expiredGate = await checkPiFinalRetryGates({
+        store,
+        api: redForge("head1274", ["ci/build", "ci/lint"]) as never,
+        row,
+        leasedBy: "engine-1",
+        marker: parsePiFinalRetryMarker(expiredMarker)!,
+        nowMs: now,
+        logger: () => undefined,
+      });
+      expect(expiredGate).toEqual({ action: "settle", reason: "expired: CI failed" });
+    }
+    // A claim for another check does not authorize red CI on this row.
+    {
+      const store = new MemoryReviewJobStore();
+      const marker = markerFor(now + 60_000, now);
+      const review = await admittedGateRow(store, { check: "ci/other" });
+      const row: ReviewJobRecord = {
+        ...review,
+        state: "leased",
+        leasedBy: "engine-1",
+        leasedUntil: now + 30_000,
+        error: marker,
+      };
+      const index = store.rows.findIndex((candidate) => candidate.id === review.id);
+      store.rows[index] = row;
+      const gate = await checkPiFinalRetryGates({
+        store,
+        api: redForge("head1274") as never,
+        row,
+        leasedBy: "engine-1",
+        marker: parsePiFinalRetryMarker(marker)!,
+        nowMs: now,
+        logger: () => undefined,
+      });
+      expect(gate).toEqual({ action: "defer", reason: "CI failed" });
+    }
+    // A red check covered while another failed check is not still defers.
+    {
+      const store = new MemoryReviewJobStore();
+      const marker = markerFor(now + 60_000, now);
+      const review = await admittedGateRow(store);
+      const row: ReviewJobRecord = {
+        ...review,
+        state: "leased",
+        leasedBy: "engine-1",
+        leasedUntil: now + 30_000,
+        error: marker,
+      };
+      const index = store.rows.findIndex((candidate) => candidate.id === review.id);
+      store.rows[index] = row;
+      const gate = await checkPiFinalRetryGates({
+        store,
+        api: redForge("head1274", ["ci/build", "ci/lint"]) as never,
+        row,
+        leasedBy: "engine-1",
+        marker: parsePiFinalRetryMarker(marker)!,
+        nowMs: now,
+        logger: () => undefined,
+      });
+      expect(gate).toEqual({ action: "defer", reason: "CI failed" });
     }
   });
 

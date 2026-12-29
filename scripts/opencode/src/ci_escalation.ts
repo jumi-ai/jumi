@@ -5,6 +5,11 @@
 
 import { CI_FAILED_REASON, type CiFollowUpState, parseCiState } from "./ci.ts";
 import { BODY_ONLY_REVIEW_ACTION } from "./review.ts";
+import {
+  bypassCiFailedForAdmittedReview,
+  type EscalationClaimRecord,
+  type EscalationClaimStore,
+} from "./review_escalations.ts";
 import type { SkipLatchKey, SkipLatchStore } from "./skip_latches.ts";
 import { skipLatchesFor } from "./skip_latches.ts";
 import type { ReviewJob } from "./types.ts";
@@ -12,12 +17,6 @@ import { errorMessage } from "./util/error.ts";
 
 const MAX_ESCALATION_CHECK_CHARS = 200;
 const MAX_ESCALATION_REASON_CHARS = 2000;
-
-export interface CiEscalation {
-  sha: string;
-  check: string;
-  reason: string;
-}
 
 function validateEscalationCheck(check: unknown): { ok: true; check: string } | { ok: false; error: string } {
   if (typeof check !== "string") return { ok: false, error: "check is required" };
@@ -50,98 +49,8 @@ export function validateEscalation(input: {
   return { ok: true, check: checked.check, reason: reasoned.reason };
 }
 
-function parseEscalations(value: unknown): CiEscalation[] {
-  if (!Array.isArray(value)) return [];
-  const out: CiEscalation[] = [];
-  for (const entry of value) {
-    if (!entry || typeof entry !== "object") continue;
-    const rec = entry as { sha?: unknown; check?: unknown; reason?: unknown };
-    if (typeof rec.sha !== "string" || !rec.sha) continue;
-    if (typeof rec.check !== "string" || !rec.check.trim()) continue;
-    out.push({
-      sha: rec.sha.toLowerCase(),
-      check: rec.check.trim(),
-      reason: typeof rec.reason === "string" ? rec.reason : "",
-    });
-  }
-  return out;
-}
-
-function escalationsFromCi(ci: unknown): CiEscalation[] {
-  if (!ci || typeof ci !== "object") return [];
-  return parseEscalations((ci as { escalations?: unknown }).escalations);
-}
-
-export async function recordEscalation(opts: {
-  home: string;
-  owner: string;
-  repo: string;
-  issueNumber: number;
-  prNumber: number;
-  sha: string;
-  check: string;
-  reason: string;
-  now?: () => Date;
-  skipLatches?: SkipLatchStore;
-}): Promise<void> {
-  const store = skipLatchesFor({ home: opts.home, ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}) });
-  const keys: SkipLatchKey[] = [{ owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber }];
-  if (opts.prNumber !== opts.issueNumber) keys.push({ owner: opts.owner, repo: opts.repo, issueNumber: opts.prNumber });
-  for (const key of keys) {
-    const raw = (await store.get(key)).ci;
-    const state = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-    const existing = escalationsFromCi(state);
-    const next = existing.filter((entry) => !(entry.sha === opts.sha.toLowerCase() && entry.check === opts.check));
-    next.push({ sha: opts.sha.toLowerCase(), check: opts.check, reason: opts.reason });
-    await store.put(key, { ci: { ...state, escalations: next } });
-  }
-  void opts.now;
-}
-
-export async function removeEscalation(opts: {
-  home: string;
-  owner: string;
-  repo: string;
-  issueNumber: number;
-  prNumber: number;
-  sha: string;
-  check: string;
-  skipLatches?: SkipLatchStore;
-}): Promise<void> {
-  const store = skipLatchesFor({ home: opts.home, ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}) });
-  const keys: SkipLatchKey[] = [{ owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber }];
-  if (opts.prNumber !== opts.issueNumber) keys.push({ owner: opts.owner, repo: opts.repo, issueNumber: opts.prNumber });
-  for (const key of keys) {
-    const raw = (await store.get(key)).ci;
-    const state = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-    const existing = escalationsFromCi(state);
-    const next = existing.filter((entry) => !(entry.sha === opts.sha.toLowerCase() && entry.check === opts.check));
-    if (next.length === existing.length) continue;
-    await store.put(key, { ci: { ...state, escalations: next } });
-  }
-}
-
 export function normalizeEscalationCheckName(name: string): string {
   return name.trim();
-}
-
-export async function escalationsForHead(
-  store: SkipLatchStore,
-  key: SkipLatchKey,
-  sha: string
-): Promise<CiEscalation[]> {
-  const escalations = escalationsFromCi((await store.get(key)).ci);
-  const lowered = sha.toLowerCase();
-  return escalations.filter((entry) => entry.sha === lowered);
-}
-
-/** First stored escalation for this head whose check names one of `checkNames`. */
-export function escalationMatchingChecks(
-  escalations: readonly CiEscalation[],
-  checkNames: readonly string[]
-): CiEscalation | undefined {
-  const normalized = new Set(checkNames.map((name) => normalizeEscalationCheckName(name)));
-  return escalations.find((entry) => normalized.has(normalizeEscalationCheckName(entry.check)));
 }
 
 /**
@@ -233,13 +142,13 @@ function resolveRejectedEscalationBypass(input: {
   });
 }
 
-/** Red-CI bypass decision for one `CI failed` skip. Returns the parent note
- * and check to record when a stored escalation for this head names a
- * currently failing check, else undefined. Short-circuits before any latch
- * read unless the action and reason are already the bypass shape, so a bare
- * body-only action never bypasses the gate. */
+/** Red-CI bypass decision for one `CI failed` skip. Only the review row's
+ * own admitted escalation claim, matched by repository, pull, head and
+ * check while that check fails on the live head, may bypass. A coverage read
+ * error propagates so the caller retries without consuming the review. */
 export async function bypassCiFailedForReviewIfEscalated(input: {
-  home?: string;
+  escalationClaims?: EscalationClaimStore;
+  reviewJobId?: number;
   owner: string;
   repo: string;
   prNumber: number;
@@ -247,12 +156,22 @@ export async function bypassCiFailedForReviewIfEscalated(input: {
   failedNames: readonly string[];
   action: string | undefined;
   skipReason: string | undefined;
-  skipLatches?: SkipLatchStore;
-}): Promise<{ note: string; check: string } | undefined> {
-  if (input.action !== BODY_ONLY_REVIEW_ACTION || input.skipReason !== CI_FAILED_REASON) return undefined;
-  const esc = await loadEscalationForCiSkip(input);
-  if (esc === undefined || !shouldBypassCiFailedForReview(input.action, input.skipReason, esc)) return undefined;
-  return { note: escalationReviewNote(esc), check: esc.check };
+}): Promise<{ note: string; check: string; reason: string; claim: EscalationClaimRecord } | undefined> {
+  const claim = await bypassCiFailedForAdmittedReview({
+    store: input.escalationClaims,
+    reviewJobId: input.reviewJobId,
+    owner: input.owner,
+    repo: input.repo,
+    prNumber: input.prNumber,
+    headSha: input.headSha,
+    failedNames: input.failedNames,
+    action: input.action,
+    skipReason: input.skipReason,
+    bodyOnlyAction: BODY_ONLY_REVIEW_ACTION,
+    ciFailedReason: CI_FAILED_REASON,
+  });
+  if (!claim) return undefined;
+  return { note: escalationReviewNote(claim), check: claim.check, reason: claim.reason, claim };
 }
 
 /** Effective verdict with the escalated red-CI bypass folded in. Keeps the
@@ -311,85 +230,9 @@ export function selectEffectiveVerdictWithEscalationBypass(input: {
   return { rejectedBypass, state: "success", description: input.publishedSuccessDescription, incomplete: false };
 }
 
-/** Stored escalation for this head naming a currently failing check, if any. Fails closed. */
-async function loadEscalationForCiSkip(input: {
-  home?: string;
-  owner: string;
-  repo: string;
-  prNumber: number;
-  headSha: string;
-  failedNames: readonly string[];
-  skipLatches?: SkipLatchStore;
-}): Promise<CiEscalation | undefined> {
-  if (!input.home) return undefined;
-  try {
-    const store = skipLatchesFor({
-      home: input.home,
-      ...(input.skipLatches ? { skipLatches: input.skipLatches } : {}),
-    });
-    const stored = await escalationsForHead(
-      store,
-      { owner: input.owner, repo: input.repo, issueNumber: input.prNumber },
-      input.headSha
-    );
-    return escalationMatchingChecks(stored, input.failedNames);
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Whether a red-CI skip must not apply. The body-only re-review runs
- * despite CI failed only when a stored escalation for this head names a
- * currently failing check. The escalation lookup (and its failure) stays at
- * the call site so a latch blip fails closed; this predicate requires the
- * matched escalation so a bare body-only action never bypasses the gate.
- */
-export function shouldBypassCiFailedForReview(
-  action: string | undefined,
-  skipReason: string | undefined,
-  escalation: { check: string } | undefined
-): boolean {
-  return action === BODY_ONLY_REVIEW_ACTION && skipReason === CI_FAILED_REASON && escalation !== undefined;
-}
-
 export interface EscalationReviewQueue {
   enqueue(job: ReviewJob): Promise<unknown> | unknown;
-}
-
-/**
- * Queue one same-head followup-body review even when no Jumi review exists yet.
- * Fail-closed: a missing queue or an enqueue failure throws so callers never
- * record the check handled or report success with no review queued.
- */
-export async function queueEscalationReview(
-  reviewQueue: EscalationReviewQueue | undefined,
-  opts: { owner: string; repo: string; prNumber: number; headSha: string; prUpdatedAt?: string },
-  log: (message: string) => void
-): Promise<void> {
-  if (!reviewQueue) {
-    const message = `escalation review queue unavailable for ${opts.owner}/${opts.repo}#${opts.prNumber}`;
-    log(message);
-    throw new Error(message);
-  }
-  const job: ReviewJob = {
-    delivery: `followup-body-${opts.prNumber}-${opts.headSha}`,
-    owner: opts.owner,
-    repo: opts.repo,
-    prNumber: opts.prNumber,
-    action: BODY_ONLY_REVIEW_ACTION,
-    headSha: opts.headSha,
-    receivedAt: new Date().toISOString(),
-    ...(opts.prUpdatedAt ? { prUpdatedAt: opts.prUpdatedAt } : {}),
-  };
-  try {
-    await reviewQueue.enqueue(job);
-  } catch (err) {
-    const detail = (err as Error)?.message ?? String(err);
-    const message = `escalation review enqueue failed for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${detail}`;
-    log(message);
-    throw err instanceof Error ? err : new Error(message);
-  }
+  escalations?: EscalationClaimStore;
 }
 
 export function buildEscalationSticky(check: string, reason: string): string {

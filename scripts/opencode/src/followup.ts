@@ -146,6 +146,7 @@ import {
   verifyTaskNote,
 } from "./repo_verify.ts";
 import { BODY_ONLY_REVIEW_ACTION } from "./review.ts";
+import { escalationClaimsFrom, issueHeadCoverageChecks } from "./review_escalations.ts";
 import {
   classifyInlineText,
   describeSuggestionsReason,
@@ -2576,6 +2577,7 @@ export async function implementFollowUp(
   }
   // Per-wake decision inputs, gathered once. The single `.jumi.yml` read is
   // `settingsSnapshot` above; every input below comes from `snapshot.*`.
+  const escalationClaims = escalationClaimsFrom(opts.escalationClaims, opts.reviewQueue, opts.ledger);
   const snapshot = await buildFollowUpSnapshot(
     {
       owner,
@@ -2597,10 +2599,12 @@ export async function implementFollowUp(
       },
       settings: settingsSnapshot,
       skipLatches: latches,
+      ...(escalationClaims ? { escalationClaims } : {}),
       ...(opts.reviewTrust ? { trust: reviewTrustForPr(opts, owner, repo, pr.number, pr.head.sha, log) } : {}),
     },
     { api: opts.api, log, sleep: opts.sleep ?? sleep, now }
   );
+  const excludedCiHandling = new Set<string>(snapshot.ciCoveredCheckNames ?? []);
   const pendingItems = snapshot.items;
   const pendingTriggerBody = snapshot.pendingTriggerBody;
   const pendingLastReview = snapshot.pendingLastReview;
@@ -3017,6 +3021,19 @@ export async function implementFollowUp(
       : undefined;
   const persistCi = async () => {
     if (!followUpEngineRan || ci.failed.length === 0) return;
+    // The shared issue CI latch keys handled entries by head and check only, so
+    // another pull's active claim on the same issue head must stay unmarked too.
+    const issueCovered = await issueHeadCoverageChecks(escalationClaims, {
+      owner,
+      repo,
+      issueNumber,
+      headSha: pr.head.sha,
+    });
+    if (issueCovered === undefined) {
+      log(`CI handled not recorded: escalation coverage unavailable for ${owner}/${repo}#${pr.number}`);
+      return;
+    }
+    const excluded = new Set([...excludedCiHandling, ...issueCovered].map((name) => name.trim()));
     await recordCiHandled({
       home: opts.home,
       owner,
@@ -3024,7 +3041,7 @@ export async function implementFollowUp(
       issueNumber,
       prNumber: pr.number,
       sha: pr.head.sha,
-      checks: ci.failed,
+      checks: ci.failed.filter((check) => !excluded.has(check.name.trim())),
       now,
       skipLatches: latches,
     });
@@ -3913,15 +3930,17 @@ export async function implementFollowUp(
             redChecks,
             escalation,
             isCleanBaseMergeOnly,
-            home: opts.home,
             owner,
             repo,
             issueNumber,
             prNumber: pr.number,
             headSha: pr.head.sha,
             sha: sha || pr.head.sha,
+            prUpdatedAt: pr.updated_at,
             reviewQueue: opts.reviewQueue,
-            latches,
+            ...(escalationClaims ? { escalationClaims } : {}),
+            fence: opts.escalationFence,
+            excludedHandledChecks: excludedCiHandling,
             redact: (value) => redactGitSecrets(value, workerPublishSecrets(loop.auth.token, secretChain)),
             log,
             sticky,

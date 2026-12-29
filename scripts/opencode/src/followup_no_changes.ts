@@ -33,6 +33,7 @@ export async function runNoChangesContinuation(deps: {
   const firstSkip = first.getSkipReason();
   const firstBlocked = first.getBlockedOn();
   const firstHandoff = first.getHandoff();
+  const firstEscalation = first.getEscalation();
   const firstResponses = first.getFindingResponses();
   const mergeFirstTurn = (continuedReason: string | undefined): WorkerResultStore => {
     const merged = new WorkerResultStore();
@@ -53,6 +54,9 @@ export async function runNoChangesContinuation(deps: {
     }
     if (firstHandoff != null) {
       restore(merged.setHandoff({ notes: firstHandoff }), "handoff");
+    }
+    if (firstEscalation != null) {
+      restore(merged.setEscalation(firstEscalation), "escalate");
     }
     for (const entry of firstResponses) {
       restore(

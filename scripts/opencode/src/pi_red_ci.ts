@@ -15,7 +15,6 @@
 import {
   type CiInspection,
   readCiLatch,
-  recordCiHandled,
   recordReruns,
   rerunExhaustedComment,
   rerunFailedComment,
@@ -23,16 +22,17 @@ import {
   splitRerunBudget,
 } from "./ci.ts";
 import { attributableToPr, baseForMarkdown } from "./ci_base.ts";
-import {
-  buildEscalationSticky,
-  normalizeEscalationCheckName,
-  queueEscalationReview,
-  recordEscalation,
-  removeEscalation,
-} from "./ci_escalation.ts";
+import { buildEscalationSticky, normalizeEscalationCheckName } from "./ci_escalation.ts";
 import type { FollowUpResult } from "./followup.ts";
 import { upsertWorkerComment } from "./gitea_issues.ts";
 import type { IssueApi } from "./ports.ts";
+import {
+  admitEscalationWithRetry,
+  type EscalationClaimStore,
+  escalationClaimsFrom,
+  requireEscalationAdmission,
+  type WorkerEscalationFence,
+} from "./review_escalations.ts";
 import { appendRunnerStamp } from "./runners.ts";
 import { skipLatchesFor } from "./skip_latches.ts";
 import { errorMessage } from "./util/error.ts";
@@ -60,7 +60,18 @@ export async function handlePiRedCiNoChanges(opts: {
   autoRerunEnabled: boolean;
   noChangesReason: string | undefined;
   escalation?: { check: string; reason: string } | undefined;
-  reviewQueue?: { enqueue: (job: import("./types.ts").ReviewJob) => Promise<unknown> | unknown } | undefined;
+  reviewQueue?:
+    | {
+        enqueue: (job: import("./types.ts").ReviewJob) => Promise<unknown> | unknown;
+        escalations?: EscalationClaimStore;
+      }
+    | undefined;
+  /** Documented shared-ledger claim store; preferred over `reviewQueue.escalations`. */
+  escalationClaims?: EscalationClaimStore | undefined;
+  fence?: WorkerEscalationFence | undefined;
+  prUpdatedAt?: string | undefined;
+  excludedHandledChecks?: Set<string> | undefined;
+  onEscalationAdmitted?: ((check: string, reason: string) => void) | undefined;
   runnerLabel: string | undefined;
   /** Values withheld from the child-written reason (forge token, etc.), exactly like legacy. */
   publishSecrets: readonly (string | undefined)[];
@@ -98,68 +109,44 @@ export async function handlePiRedCiNoChanges(opts: {
   if (opts.escalation && escalatedRedChecks.length > 0) {
     const redactedEsc = redactGitSecrets(opts.escalation.reason, opts.publishSecrets);
     opts.log(`worker result: escalate from tool for ${opts.escalation.check}`);
-    await recordEscalation({
-      home: opts.home,
-      owner: opts.owner,
-      repo: opts.repo,
-      issueNumber: opts.issueNumber,
-      prNumber: opts.prNumber,
-      sha: opts.headSha,
-      check: opts.escalation.check,
-      reason: redactedEsc,
-      skipLatches: latches,
-    });
-    // Fail closed: the stored escalation alone suppresses future CI wakes
-    // for this check (snapshot filters unhandled by stored escalations), so
-    // a lost queue write must not leave it behind. Remove it best-effort
-    // before surfacing the enqueue failure so the next round retries.
-    try {
-      await queueEscalationReview(
-        opts.reviewQueue,
-        { owner: opts.owner, repo: opts.repo, prNumber: opts.prNumber, headSha: opts.headSha },
-        opts.log
-      );
-    } catch (err) {
-      try {
-        await removeEscalation({
-          home: opts.home,
-          owner: opts.owner,
-          repo: opts.repo,
-          issueNumber: opts.issueNumber,
-          prNumber: opts.prNumber,
-          sha: opts.headSha,
-          check: opts.escalation.check,
-          skipLatches: latches,
-        });
-      } catch {
-        /* Best effort: the enqueue error below is what the caller sees. */
-      }
-      throw err;
-    }
-    try {
-      await recordCiHandled({
-        home: opts.home,
+    const { claimStore, fence } = requireEscalationAdmission(
+      escalationClaimsFrom(opts.escalationClaims, opts.reviewQueue),
+      opts.fence
+    );
+    const admission = await admitEscalationWithRetry(
+      claimStore,
+      {
+        fence,
         owner: opts.owner,
         repo: opts.repo,
-        issueNumber: opts.issueNumber,
         prNumber: opts.prNumber,
-        sha: opts.headSha,
-        checks: escalatedRedChecks,
-        skipLatches: latches,
-      });
-    } catch {
-      /* Fail open: escalation still queues the review. */
-    }
-    escalationStickyPart = buildEscalationSticky(opts.escalation.check, redactedEsc);
-    effectiveRedChecks = redChecks.filter((check) => !escalatedRedChecks.includes(check));
-    if (effectiveRedChecks.length === 0) {
-      await sticky(escalationStickyPart);
-      return { status: "no-changes" };
-    }
-    const rest = effectiveRedChecks.map((check) => `\`${check.name}\``).join(", ");
-    opts.log(
-      `escalation covers \`${opts.escalation.check}\`; ${effectiveRedChecks.length} other red check(s) (${rest}) still need rerun/stuck handling`
+        issueNumber: opts.issueNumber,
+        headSha: opts.headSha,
+        check: opts.escalation.check,
+        reason: redactedEsc,
+        ...(opts.prUpdatedAt ? { prUpdatedAt: opts.prUpdatedAt } : {}),
+      },
+      opts.log
     );
+    if (admission.status === "refused") {
+      opts.log(
+        `escalation for \`${opts.escalation.check}\` refused (${admission.why}): ${admission.message}; using normal red-CI handling`
+      );
+    } else {
+      const admitted = { check: admission.check, reason: admission.reason };
+      opts.excludedHandledChecks?.add(admitted.check.trim());
+      opts.onEscalationAdmitted?.(admitted.check, admitted.reason);
+      escalationStickyPart = buildEscalationSticky(admitted.check, admitted.reason);
+      effectiveRedChecks = redChecks.filter((check) => !escalatedRedChecks.includes(check));
+      if (effectiveRedChecks.length === 0) {
+        await sticky(escalationStickyPart);
+        return { status: "no-changes" };
+      }
+      const rest = effectiveRedChecks.map((check) => `\`${check.name}\``).join(", ");
+      opts.log(
+        `escalation covers \`${admitted.check}\`; ${effectiveRedChecks.length} other red check(s) (${rest}) still need rerun/stuck handling`
+      );
+    }
   }
   const withEscalationNote = (body: string): string =>
     escalationStickyPart ? `${escalationStickyPart}\n\n${body}` : body;

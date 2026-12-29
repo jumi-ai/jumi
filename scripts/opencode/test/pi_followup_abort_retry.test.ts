@@ -14,8 +14,9 @@ import {
   recoverPiFollowupAbortsOnTick,
 } from "../src/pi_followup_abort_retry.ts";
 import { piFollowupAbortRateLimitDelayMs } from "../src/pi_followup_abort_schedule.ts";
-import { listDuePiFollowupAbortCandidates } from "../src/pi_followup_abort_store.ts";
-import { MemoryReviewJobStore, type ReviewJobRecord } from "../src/review_jobs.ts";
+import { listDuePiFollowupAbortCandidates, readPiFollowupAbortRecovery } from "../src/pi_followup_abort_store.ts";
+import { MemoryReviewJobStore, type ReviewJobRecord, WORKER_JOB_KINDS } from "../src/review_jobs.ts";
+import { makeIssueJob } from "./fixtures.ts";
 
 const HEAD = "c662c56c662c56c662c56c662c56c662c56c66";
 const BOT = "jumi-bot";
@@ -100,6 +101,41 @@ function greenForge(headSha: string) {
 
 function policy() {
   return { botUsername: BOT, home: "/tmp/jumi-home", forgeKind: "github", harnessMode: "pi" };
+}
+
+async function seedAbortClaim(
+  store: MemoryReviewJobStore,
+  check: string,
+  opts: { prNumber?: number; headSha?: string } = {}
+) {
+  const prNumber = opts.prNumber ?? 1284;
+  const headSha = opts.headSha ?? HEAD;
+  await store.enqueueIssue(
+    makeIssueJob({
+      delivery: `seed-claim-${prNumber}-${headSha.slice(0, 8)}`,
+      owner: "o",
+      repo: "r",
+      issueNumber: 7,
+      prNumber,
+      headSha,
+      mode: "follow-up",
+    })
+  );
+  const worker = await store.lease("seed-worker", 60_000, new Date(), WORKER_JOB_KINDS);
+  if (!worker) throw new Error("expected seed worker lease");
+  const admitted = await store.escalations.admitEscalationReview({
+    fence: { jobId: worker.id, leasedBy: "seed-worker", generation: 0 },
+    owner: "o",
+    repo: "r",
+    prNumber,
+    issueNumber: 7,
+    headSha,
+    check,
+    reason: "verified upstream failure; pin or hold",
+  });
+  if (admitted.status !== "admitted") throw new Error(`expected claim admission: ${admitted.why}`);
+  await store.markPublished(worker.id, "seed-worker", { state: "skipped", reason: "seeded" });
+  return admitted;
 }
 
 describe("pi followup abort rate-limit delay", () => {
@@ -270,6 +306,102 @@ describe("replay #1284 from an already-failed row", () => {
       nowMs: Date.now() + 61_000,
     });
     expect(retry.queued).toBe(1);
+  });
+});
+
+describe("abort retry escalation coverage", () => {
+  test("covered-only red CI settles the abort retry without a worker start", async () => {
+    const store = new MemoryReviewJobStore();
+    await seedAbortClaim(store, "ci/build");
+    (store as unknown as { rows: ReviewJobRecord[] }).rows.push(baseFailedRow());
+    const api = { ...redForge(HEAD), listCheckRuns: async () => [] };
+    const result = await recoverPiFollowupAbortsOnTick({
+      store: store as never,
+      api: api as never,
+      policy: policy(),
+      logger: () => undefined,
+      nowMs: Date.now(),
+    });
+    expect(result.queued).toBe(0);
+    expect(result.settled).toBe(1);
+    expect(store.rows.some((row) => isAbortRetryDelivery(row.delivery))).toBe(false);
+    expect(await readPiFollowupAbortRecovery(store, 18499)).toMatchObject({
+      state: "retired",
+      retiredReason: "CI handled",
+    });
+  });
+
+  test("an additional uncovered failing check still proceeds", async () => {
+    const store = new MemoryReviewJobStore();
+    await seedAbortClaim(store, "ci/build");
+    (store as unknown as { rows: ReviewJobRecord[] }).rows.push(baseFailedRow());
+    const result = await recoverPiFollowupAbortsOnTick({
+      store: store as never,
+      api: redForge(HEAD) as never,
+      policy: policy(),
+      logger: () => undefined,
+      nowMs: Date.now(),
+    });
+    expect(result.queued).toBe(1);
+    expect(result.settled).toBe(0);
+    expect(store.rows.some((row) => isAbortRetryDelivery(row.delivery))).toBe(true);
+    expect(await readPiFollowupAbortRecovery(store, 18499)).toMatchObject({ state: "started" });
+  });
+
+  test("a claim on another pull or head does not cover the abort retry", async () => {
+    for (const opts of [{ prNumber: 1285 }, { headSha: "d".repeat(40) }]) {
+      const store = new MemoryReviewJobStore();
+      await seedAbortClaim(store, "ci/build", opts);
+      (store as unknown as { rows: ReviewJobRecord[] }).rows.push(baseFailedRow());
+      const api = { ...redForge(HEAD), listCheckRuns: async () => [] };
+      const result = await recoverPiFollowupAbortsOnTick({
+        store: store as never,
+        api: api as never,
+        policy: policy(),
+        logger: () => undefined,
+        nowMs: Date.now(),
+      });
+      expect(result.queued).toBe(1);
+      expect(result.settled).toBe(0);
+    }
+  });
+
+  test("an unreadable coverage list defers without starting work and then progresses", async () => {
+    const store = new MemoryReviewJobStore();
+    await seedAbortClaim(store, "ci/build");
+    (store as unknown as { rows: ReviewJobRecord[] }).rows.push(baseFailedRow());
+    const original = store.escalations.listCoverage.bind(store.escalations);
+    let failCoverage = true;
+    store.escalations.listCoverage = async (input) => {
+      if (failCoverage) {
+        failCoverage = false;
+        throw new Error("coverage read failed");
+      }
+      return original(input);
+    };
+    const api = { ...redForge(HEAD), listCheckRuns: async () => [] };
+    const logs: string[] = [];
+    const now = Date.now();
+    const deferred = await recoverPiFollowupAbortsOnTick({
+      store: store as never,
+      api: api as never,
+      policy: policy(),
+      logger: (line) => logs.push(line),
+      nowMs: now,
+    });
+    expect(deferred.queued).toBe(0);
+    expect(deferred.deferred).toBe(1);
+    expect(store.rows.some((row) => isAbortRetryDelivery(row.delivery))).toBe(false);
+    expect(logs.some((line) => line.includes("escalation coverage"))).toBe(true);
+    const retry = await recoverPiFollowupAbortsOnTick({
+      store: store as never,
+      api: api as never,
+      policy: policy(),
+      logger: () => undefined,
+      nowMs: now + 62_000,
+    });
+    expect(retry.settled).toBe(1);
+    expect(retry.queued).toBe(0);
   });
 });
 

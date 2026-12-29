@@ -11,6 +11,7 @@ import { CI_PENDING_REASON } from "./ci.ts";
 import { resolveRepoModeFull } from "./followup_ci_hold_eligibility.ts";
 import { FOLLOWUP_CI_HOLD_MAX_DELAY_MS, initialFollowUpHoldDueMs } from "./followup_ci_hold_schedule.ts";
 import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
+import type { EscalationClaimStore } from "./review_escalations.ts";
 import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import { isSameRepoHead } from "./webhook.ts";
@@ -121,6 +122,7 @@ export async function decideFollowUpCiHold(opts: {
   harnessMode?: string | undefined;
   home: string;
   skipLatches?: unknown;
+  escalationClaims?: EscalationClaimStore | undefined;
   log?: (message: string) => void;
   nowMs?: number;
   /** Recovery-side read: omit the webhook admission's 2-second CI re-inspect. */
@@ -227,6 +229,7 @@ export async function decideFollowUpCiHold(opts: {
         defaultBranch: opts.defaultBranch ?? "",
         deployment: { maxFollowupRounds: 3, maxConflictRounds: 3 },
         skipLatches: skipLatches as never,
+        ...(opts.escalationClaims ? { escalationClaims: opts.escalationClaims } : {}),
       },
       {
         api: opts.api as never,

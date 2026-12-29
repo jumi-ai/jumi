@@ -129,7 +129,6 @@ export interface DueFinalRetryDeps {
 /** Due-row branch. Returns true when handled (caller returns `processed`). */
 export async function handleDueFinalRetryRow(deps: DueFinalRetryDeps): Promise<boolean> {
   const { store, api, effectiveConfig, row, leasedBy, extras, job, runExtras, abort, logger, stopHeartbeat } = deps;
-  void job;
   const dueNowMs = deps.nowMs;
   const parsedFinal = parsePiFinalRetryMarker(row.error);
   if (!parsedFinal) return false;
@@ -297,6 +296,9 @@ export async function handleDueFinalRetryRow(deps: DueFinalRetryDeps): Promise<b
         },
         api,
         logger,
+        action: job.action,
+        escalationClaims: store.escalations,
+        reviewJobId: row.id,
         deployment: extras.piDeployment ?? pi.loadPiDeployment(),
         prevError: row.error ?? extras.previousError ?? null,
         ...(extras.processShutdownSignal ? { processShutdownSignal: extras.processShutdownSignal } : {}),

@@ -106,6 +106,14 @@ import {
   isConflictWaitMarker,
 } from "./review_conflict.ts";
 import type { PublishedReviewOutcome } from "./review_effective.ts";
+import {
+  type EscalationClaimStore,
+  MemoryEscalationClaimStore,
+  migrateReviewEscalations,
+  PgEscalationClaimStore,
+  releaseActiveEscalationClaimsTx,
+  releaseCancelledReviewEscalationClaimsTx,
+} from "./review_escalations.ts";
 import type { NewReviewFindingRow, ReviewFindingTotalsRow } from "./review_findings.ts";
 import {
   findingForgeMatches,
@@ -481,6 +489,7 @@ export interface PeekRunnableExclude {
 }
 
 export interface ReviewJobStore extends modelRunLimit.ModelRunCapacityStore {
+  readonly escalations: EscalationClaimStore;
   recordRunnerQuotaReading?(reading: QuotaReading): Promise<void>;
   listRunnerQuotaReadings?(): Promise<QuotaReading[]>;
   wakeQuotaRestWaiters?(limitNames: readonly string[], now?: Date): Promise<number>;
@@ -1781,6 +1790,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   readonly automergeReconcile = new MemoryAutomergeReconcileStore();
   readonly pushConfirm = new MemoryPushConfirmStore();
   readonly piPoolHolds = new MemoryPiPoolHoldStore();
+  readonly escalations: MemoryEscalationClaimStore;
   private nextId = 1;
   private chain = Promise.resolve();
   private readonly sharedLocks = new Map<string, Promise<void>>();
@@ -1808,6 +1818,13 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   readonly reviewFindings: Array<NewReviewFindingRow & { id: number }> = [];
 
   constructor() {
+    this.escalations = new MemoryEscalationClaimStore({
+      rows: this.rows,
+      nextRowId: () => this.nextId++,
+      latchGeneration: (owner, repo, issueNumber) => this.latchGenerationFor(owner, repo, issueNumber),
+      clearSits: (owner, repo, prNumber) => this.sits.clear(owner, repo, prNumber),
+      runExclusive: (fn) => this.locked(fn),
+    });
     this.provenance.setJobLookup((jobId) => {
       const row = this.rows.find((candidate) => candidate.id === jobId);
       if (!row) return undefined;
@@ -2015,6 +2032,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         ) {
           row.state = "cancelled";
           row.updatedAt = now;
+          this.escalations.releaseActiveForRow(row.id);
         }
       }
       this.rows.push({
@@ -2304,6 +2322,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       const issueNumber = row.issueNumber;
       row.state = "cancelled";
       row.updatedAt = Date.now();
+      this.escalations.releaseActiveForRow(row.id);
       if (!isFollowUpKind(kind)) return true;
       const latchGen = this.latchGenerationFor(owner, repo, issueNumber);
       if (latchGen > 0) {
@@ -2644,6 +2663,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       // must not publish a normal result: settle atomically like the rewake
       // branch so the late mark wins and the caller posts `stopped`.
       const settled = applyMarkPublishedRow(row, outcome, Date.now());
+      if (!settled.requeued) this.escalations.releaseActiveForRow(row.id);
       if (!isFollowUpKind(kind) || settled.requeued) {
         return { cancelled: settled.cancelled, promoted: 0, parked: 0 };
       }
@@ -2696,6 +2716,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       const repo = row.repo;
       const issueNumber = row.issueNumber;
       const settled = applyMarkPublishedRow(row, outcome, Date.now());
+      if (!settled.requeued) this.escalations.releaseActiveForRow(row.id);
       const pendings = memoryHandoverPendings(this);
       if (settled.cancelled) {
         pendings.delete(id);
@@ -2766,6 +2787,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
           delete row.leasedStartedAt;
           row.cancelRequested = false;
           row.updatedAt = ts;
+          this.escalations.releaseActiveForRow(row.id);
           if (isFollowUpKind(kind)) {
             await settleMemoryCancelledFollowUp(
               {
@@ -4051,6 +4073,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
           row.cancelRequested = false;
           if (row.error && isBackoffMarker(row.error)) row.error = null;
           row.updatedAt = Date.now();
+          this.escalations.releaseActiveForRow(row.id);
           n++;
         } else if (row.state === "leased") row.cancelRequested = true;
       }
@@ -4099,6 +4122,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       row.cancelRequested = false;
       if (row.error && isBackoffMarker(row.error)) row.error = null;
       row.updatedAt = Date.now();
+      this.escalations.releaseActiveForRow(row.id);
       if (!isFollowUpKind(kind)) return;
       await settleMemoryCancelledFollowUp(
         {
@@ -4952,6 +4976,7 @@ export const REQUIRED_LEDGER_TABLES = [
   "jumi_review_findings",
   "jumi_job_reclaims",
   "review_handover_pending",
+  "review_escalations",
   "strict_refresh_slots",
   "follow_up_wake_causes",
   "automerge_reconcile",
@@ -5087,6 +5112,7 @@ async function pgMarkPublishedUpdate(
   );
   if (rows.length === 0) return null;
   const row = rows[0];
+  if (str(row.state) !== "queued") await releaseActiveEscalationClaimsTx(sql, [id]);
   return {
     state: str(row.state),
     jobKey: str(row.job_key),
@@ -5101,6 +5127,7 @@ async function pgMarkPublishedUpdate(
 
 export class PgReviewJobStore implements ReviewJobStore {
   readonly skipLatches: PgSkipLatchStore;
+  readonly escalations: PgEscalationClaimStore;
   readonly sits: PgRouterSitStore;
   readonly provenance: PgProvenanceStore;
   readonly firstPrPublications: PgPiFirstPrPublicationStore;
@@ -5113,6 +5140,7 @@ export class PgReviewJobStore implements ReviewJobStore {
 
   constructor(private readonly sql: SqlClient) {
     this.skipLatches = new PgSkipLatchStore(sql);
+    this.escalations = new PgEscalationClaimStore(sql);
     this.sits = new PgRouterSitStore(sql);
     this.provenance = new PgProvenanceStore(sql);
     this.firstPrPublications = new PgPiFirstPrPublicationStore(sql);
@@ -5150,6 +5178,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(`ALTER TABLE runner_cooldowns ADD COLUMN IF NOT EXISTS fingerprint TEXT`);
         await tx.unsafe(ISSUE_HANDOFFS_SCHEMA_SQL);
         await tx.unsafe(REVIEW_HANDOVER_PENDING_SCHEMA_SQL);
+        await migrateReviewEscalations(tx);
         await migrateStrictRefreshSlots(tx);
         await tx.unsafe(PI_FOLLOWUP_ABORT_RECOVERY_SCHEMA_SQL);
         await tx.unsafe(FOLLOW_UP_WAKE_CAUSES_SCHEMA_SQL);
@@ -5341,6 +5370,7 @@ export class PgReviewJobStore implements ReviewJobStore {
            AND ($5::timestamptz IS NULL OR pr_updated_at IS NULL OR pr_updated_at <= $5::timestamptz)`,
         [job.owner, job.repo, job.prNumber, key, prUpdatedAt, REVIEW_KIND]
       );
+      await releaseCancelledReviewEscalationClaimsTx(tx, job.owner, job.repo, job.prNumber, key);
       await this.clearSitTx(tx, job.owner, job.repo, job.prNumber);
       return { key, queued: true };
     });
@@ -5677,6 +5707,7 @@ export class PgReviewJobStore implements ReviewJobStore {
       );
       if (rows.length === 0) return false;
       const row = rows[0];
+      await releaseActiveEscalationClaimsTx(tx, [num(row.id)]);
       if (!isFollowUpKind(str(row.kind))) return true;
       const owner = str(row.owner);
       const repo = str(row.repo);
@@ -6412,6 +6443,7 @@ export class PgReviewJobStore implements ReviewJobStore {
             `UPDATE review_jobs SET state = 'cancelled', leased_by = NULL, leased_until = NULL, leased_started_at = NULL, cancel_requested = FALSE, updated_at = NOW() WHERE id = $1 AND state = 'leased' RETURNING *`,
             [row.id]
           );
+          await releaseActiveEscalationClaimsTx(tx, [row.id]);
           if (isFollowUpKind(rowKind(row))) {
             await settlePgCancelledFollowUp(
               tx,
@@ -6708,6 +6740,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         [owner, repo, prNumber]
       )
     );
+    await releaseCancelledReviewEscalationClaimsTx(this.sql, owner, repo, prNumber);
     return cancelled.filter((row) => str(row.state) === "cancelled").length;
   }
 
@@ -6755,6 +6788,7 @@ export class PgReviewJobStore implements ReviewJobStore {
       );
       if (rows.length === 0) return false;
       const row = rows[0];
+      await releaseActiveEscalationClaimsTx(tx, [id]);
       if (!isFollowUpKind(str(row.kind))) return true;
       await settlePgCancelledFollowUp(
         tx,

@@ -16,6 +16,7 @@ import {
 } from "./followup_ci_hold.ts";
 import { readHoldLatchGeneration } from "./followup_ci_hold_eligibility.ts";
 import { type HoldWorkerEnqueue, hasDurableWakeReader, releaseHoldDurably } from "./followup_ci_hold_release.ts";
+import { escalationClaimsFrom } from "./review_escalations.ts";
 import { clearSitBestEffort, type RouterSitStore, rememberSitBestEffort } from "./router_sits.ts";
 import { isQueueUnavailable } from "./sql_client.ts";
 import type { IssueJob } from "./types.ts";
@@ -268,6 +269,7 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: HoldRouterOpts): Pr
       results.push(admitted.result);
       continue;
     }
+    const escalationClaims = escalationClaimsFrom(opts.holdStore, opts.workerQueue);
     const decision = await decideHold({
       api: api as Record<string, unknown>,
       owner: partial.owner,
@@ -282,6 +284,7 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: HoldRouterOpts): Pr
       forgeKind: opts.forgeKind ?? opts.policy.forgeKind ?? "github",
       harnessMode: workerHarness,
       home: opts.home,
+      ...(escalationClaims ? { escalationClaims } : {}),
       log: logger,
       nowMs,
       ...(opts.sleep ? { sleep: opts.sleep } : {}),

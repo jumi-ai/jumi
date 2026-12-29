@@ -5,6 +5,7 @@ import { implementFollowUp } from "../src/followup.ts";
 import { FORGE_CAPABILITIES } from "../src/forge_capabilities.ts";
 import type { IssueApi } from "../src/gitea_issues.ts";
 import { QUOTA_MESSAGE, QUOTA_STUCK_TEXT } from "../src/quota.ts";
+import { MemoryReviewJobStore, WORKER_JOB_KINDS } from "../src/review_jobs.ts";
 import { probeWorkerMcpServer } from "../src/worker_mcp.ts";
 import type { GitRunner } from "../src/workspace.ts";
 import { forEachForge, makeIssueApi } from "./fakes/forge.ts";
@@ -793,9 +794,22 @@ describe("maintainer hold release", () => {
 
   test("legacy red-CI escalation handoff returning no-changes does not release the held head", async () => {
     await withDirs(async (home, workdir) => {
+      const store = new MemoryReviewJobStore();
+      await store.enqueueIssue(
+        makeIssueJob({
+          delivery: "legacy-escalation-worker",
+          owner: "kirmanak",
+          repo: "demo",
+          issueNumber: 12,
+          prNumber: 127,
+          headSha: HELD_SHA,
+          mode: "follow-up",
+        })
+      );
+      const worker = await store.lease("legacy-escalation-worker", 60_000, new Date(), WORKER_JOB_KINDS);
+      if (!worker) throw new Error("expected worker lease");
       const statuses: Array<{ state: string; description?: string; context?: string }> = [];
       const logged: string[] = [];
-      const queued: unknown[] = [];
       const human = makeComment({ id: 55, body: "looks good, thanks", user: makeUser({ login: "alice" }) });
       const api = followupApi({
         capabilities: FORGE_CAPABILITIES.gitea,
@@ -833,12 +847,8 @@ describe("maintainer hold release", () => {
         workdir,
         heartbeatIntervalMs: 0,
         gitRunner: cleanGitRunner(),
-        reviewQueue: {
-          enqueue: (job) => {
-            queued.push(job);
-            return { key: `${job.action}-${job.prNumber}`, queued: true };
-          },
-        },
+        reviewQueue: store,
+        escalationFence: { jobId: worker.id, leasedBy: "legacy-escalation-worker", generation: 0 },
         openCodeRunner: async (opts) => {
           const mcp = (opts as unknown as { workerMcp?: { url: string; token: string } }).workerMcp;
           if (mcp) {
@@ -858,8 +868,9 @@ describe("maintainer hold release", () => {
         logger: (line) => logged.push(line),
       });
       expect(result).toEqual({ status: "no-changes" });
-      expect(queued).toHaveLength(1);
-      expect((queued[0] as { headSha?: string }).headSha).toBe(HELD_SHA);
+      const reviewRows = store.rows.filter((row) => row.kind === "review");
+      expect(reviewRows).toHaveLength(1);
+      expect(reviewRows[0]?.headSha).toBe(HELD_SHA);
       expect(statuses.filter((status) => status.state === "success")).toHaveLength(0);
       expect(logged.some((line) => line.includes("escalated red-CI handoff"))).toBe(true);
     });

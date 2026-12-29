@@ -14,6 +14,7 @@ import {
 import type { ReviewApi, ReviewResult } from "./review.ts";
 import { publishReviewResult } from "./review.ts";
 import { type PublishedReviewOutcome, parsePublishedReviewOutcome } from "./review_effective.ts";
+import { outcomeMaintainerHold } from "./review_escalations.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import { consumeSuggestionHoldOrThrow, suggestionHoldLatchKey } from "./suggestion_hold.ts";
 import { errorMessage } from "./util/error.ts";
@@ -54,6 +55,17 @@ export async function publishPiPersistedReview(
   if (!markdown) {
     throw new Error(`pi recovery withholds writes for row ${row.id}: no durable outcome`);
   }
+  const settleClaim = async (held: boolean): Promise<void> => {
+    if (!store) return;
+    await store.escalations.settleClaim({
+      owner: row.owner,
+      repo: row.repo,
+      prNumber: row.prNumber,
+      headSha: row.headSha,
+      reviewJobId: row.id,
+      outcome: held ? "hold" : "release",
+    });
+  };
   let savedOutcome = parsePublishedReviewOutcome(row.recoveryOutcome);
   let ownerToken: string | null = row.leasedBy;
   const attributionBase = {
@@ -211,7 +223,10 @@ export async function publishPiPersistedReview(
   const verdictPresent = attribution.verdict !== undefined;
   const statusPresent = attribution.status !== undefined;
   const incompleteNoFindings = await settlePiIncompleteNoFindings({ api, row, logger, outcome, statusPresent });
-  if (incompleteNoFindings) return incompleteNoFindings;
+  if (incompleteNoFindings) {
+    await settleClaim(false);
+    return incompleteNoFindings;
+  }
   if (verdictPresent && statusPresent) {
     let headPr: Awaited<ReturnType<typeof assertPiRecoveryHead>>;
     try {
@@ -221,6 +236,7 @@ export async function publishPiPersistedReview(
       throw err;
     }
     await consumeRecoveredSuggestionHold(outcome, headPr);
+    await settleClaim(outcome ? outcomeMaintainerHold(outcome) : false);
     logger(
       `pi recovery row ${row.id} already published (${attribution.verdict?.kind} ${attribution.verdict?.id}, status ${attribution.status?.state}): no further writes`
     );
@@ -253,6 +269,8 @@ export async function publishPiPersistedReview(
     blockingQuestionAuthors: config.blockingQuestionAuthors,
     automergeRepos: config.automergeRepos,
     ...(store ? { skipLatches: store.skipLatches } : {}),
+    ...(store ? { escalationClaims: store.escalations } : {}),
+    reviewJobId: row.id,
     home: config.home,
     automergeEnabled: config.automergeEnabled,
     trustedSenderLogins: config.trustedSenderLogins,
