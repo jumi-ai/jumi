@@ -18,6 +18,7 @@ import { piFollowupAbortRateLimitDelayMs } from "./pi_followup_abort_schedule.ts
 import { isAbortFailureText, isAbortRetryDelivery } from "./pi_followup_abort_store.ts";
 import type { Check, Pull } from "./ports.ts";
 import { effectiveCiGateWait, loadRepoSettings, type RepoSettingsLoad } from "./repo_settings.ts";
+import { filterEscalationCoveredChecks } from "./review_escalations.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -581,7 +582,7 @@ type AbortRetryCiGate =
  * (including ambiguous 404s) defers with zero starts.
  */
 export async function checkAbortRetryCiGate(input: {
-  store: Pick<ReviewJobStore, "skipLatches">;
+  store: Pick<ReviewJobStore, "skipLatches" | "escalations">;
   api: AbortRetryGateApi;
   owner: string;
   repo: string;
@@ -670,7 +671,15 @@ export async function checkAbortRetryCiGate(input: {
       if (nonJumi.length === 0) return defer("pi-abort-retry CI empty");
       return settle("CI green");
     }
-    if (inspection.unhandled.length === 0) return settle("CI handled");
+    let unhandled = inspection.unhandled;
+    try {
+      const claims = await store.escalations.listCoverage({ owner, repo, prNumber, headSha: liveHead });
+      unhandled = filterEscalationCoveredChecks(unhandled, claims).remaining;
+    } catch (err) {
+      log(`pi-abort-retry escalation coverage read failed row ${input.rowId}: ${errorMessage(err)}`);
+      return deferWithError("pi-abort-retry escalation coverage failed", err, nowMs);
+    }
+    if (unhandled.length === 0) return settle("CI handled");
     return { action: "proceed" };
   } catch (err) {
     if (isForgeNotFound(err)) return defer("pi-abort-retry CI lookup ambiguous");

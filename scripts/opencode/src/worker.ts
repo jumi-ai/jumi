@@ -1104,6 +1104,14 @@ async function processWorkerTickLeased(
       if (!latchFenceFailure) latchFenceFailure = failure;
     },
   });
+  const escalationFence: import("./review_escalations.ts").WorkerEscalationFence = {
+    jobId: rowId,
+    leasedBy,
+    generation: payloadGenerationOf(row.payload),
+    recordFenceFailure: (failure) => {
+      if (!latchFenceFailure) latchFenceFailure = failure;
+    },
+  };
 
   try {
     let job: IssueJob;
@@ -1195,6 +1203,8 @@ async function processWorkerTickLeased(
       // Runner-local: runners see the fenced wrapper; operator kick/cancel
       // and settleObservedCancel keep the original unfenced store.
       skipLatches: workerSkipLatches,
+      escalationClaims: store.escalations,
+      escalationFence,
       ledger: store,
       handoffs: store.handoffs,
       sits: store.sits,
@@ -1381,6 +1391,8 @@ async function processWorkerTickLeased(
                   leaseMs: effectiveLease,
                 },
                 skipLatches: shared.skipLatches,
+                escalationClaims: store.escalations,
+                escalationFence,
                 sits: store.sits,
                 firstPrPublications: store.firstPrPublications,
                 generation: payloadGenerationOf(row.payload),

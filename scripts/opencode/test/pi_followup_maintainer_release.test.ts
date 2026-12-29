@@ -8,7 +8,7 @@ import { type PiJobSeams, runPiWorkerJob } from "../src/pi_jobs.ts";
 import { PI_GO_MODEL_ID, PI_GO_PROVIDER_ID } from "../src/pi_opencode_go.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import type { IssueApi } from "../src/ports.ts";
-import { MemoryReviewJobStore } from "../src/review_jobs.ts";
+import { MemoryReviewJobStore, WORKER_JOB_KINDS } from "../src/review_jobs.ts";
 import { MemoryRouterSitStore } from "../src/router_sits.ts";
 import { MemorySkipLatchStore } from "../src/skip_latches.ts";
 import type { ReviewJob } from "../src/types.ts";
@@ -346,6 +346,31 @@ async function runPiMaintainerFollowUp(opts: RunOpts) {
                   };
 
         const queued: ReviewJob[] = [];
+        const claimStore = new MemoryReviewJobStore();
+        let escalationFence: { jobId: number; leasedBy: string; generation: number } | undefined;
+        if (opts.redCi && opts.steps) {
+          await claimStore.enqueueIssue(
+            makeIssueJob({
+              delivery: "pi-hold-escalation-worker",
+              owner: OWNER,
+              repo: REPO,
+              issueNumber: ISSUE,
+              prNumber: PR,
+              headSha,
+              mode: "follow-up",
+            })
+          );
+          const worker = await claimStore.lease("pi-hold-escalation-worker", 60_000, new Date(), WORKER_JOB_KINDS);
+          if (!worker) throw new Error("expected worker lease");
+          escalationFence = { jobId: worker.id, leasedBy: "pi-hold-escalation-worker", generation: 0 };
+        }
+        const reviewQueue = {
+          enqueue: (job: ReviewJob) => {
+            queued.push(job);
+            return { key: `${job.action}-${job.prNumber}`, queued: true };
+          },
+          escalations: claimStore.escalations,
+        };
         const logs: string[] = [];
         let modelCalls = 0;
         const steps: LoopbackStep[] = opts.steps ?? [
@@ -406,12 +431,9 @@ async function runPiMaintainerFollowUp(opts: RunOpts) {
           forgeKind: opts.preset.name,
           skipLatches: latches,
           sits,
-          reviewQueue: {
-            enqueue: (job: ReviewJob) => {
-              queued.push(job);
-              return { key: `${job.action}-${job.prNumber}`, queued: true };
-            },
-          },
+          reviewQueue,
+          escalationClaims: claimStore.escalations,
+          ...(escalationFence ? { escalationFence } : {}),
           save: async () => undefined,
           seams,
         });
@@ -420,6 +442,8 @@ async function runPiMaintainerFollowUp(opts: RunOpts) {
           result,
           logs,
           queued,
+          claimStore,
+          claimRows: claimStore.rows.filter((row) => row.kind === "review"),
           modelCalls,
           postedStatuses,
           api,
@@ -548,7 +572,16 @@ test("pi red-CI escalation returning no-changes does not release the hold", asyn
   });
   await expectHeld(run);
   expect(run.api.callsTo("createCommitStatus")).toHaveLength(0);
-  expect(run.queued.length).toBeGreaterThan(0);
+  expect(run.claimRows).toHaveLength(1);
+  expect(run.claimRows[0]?.headSha).toBe(run.headSha);
+  expect(
+    await run.claimStore.escalations.listCoverage({
+      owner: OWNER,
+      repo: REPO,
+      prNumber: PR,
+      headSha: run.headSha,
+    })
+  ).toHaveLength(1);
   expect(run.logs.some((line) => line.includes("escalate from tool for checks"))).toBe(true);
 });
 

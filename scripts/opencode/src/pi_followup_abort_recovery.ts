@@ -78,6 +78,7 @@ export interface AbortRetryTickDeps {
     | "listRowsForNumber"
     | "listInflight"
     | "skipLatches"
+    | "escalations"
     | "sits"
     | "isCancelRequested"
     | "enqueueIssue"

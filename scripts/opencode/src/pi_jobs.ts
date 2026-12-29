@@ -140,12 +140,7 @@ import {
   reviewSkipReasonForCi,
 } from "./ci.ts";
 import { baseForMarkdown } from "./ci_base.ts";
-import {
-  escalationMatchingChecks,
-  escalationReviewNote,
-  escalationsForHead,
-  shouldBypassCiFailedForReview,
-} from "./ci_escalation.ts";
+import { bypassCiFailedForReviewIfEscalated } from "./ci_escalation.ts";
 import { stripSentinels } from "./claimed_worktree.ts";
 import type { ConflictResult } from "./conflict.ts";
 import type { FollowUpResult } from "./followup.ts";
@@ -205,6 +200,7 @@ import {
   skipReasonForHeadChange,
   skipReasonForPR,
 } from "./review.ts";
+import { escalationClaimsFrom } from "./review_escalations.ts";
 import { fillMissingVerdictPatches } from "./review_hunks.ts";
 import { checkReviewSandbox } from "./review_sandbox.ts";
 
@@ -515,6 +511,9 @@ export interface PiReviewJobOptions {
   headSha: string;
   /** Review action: followup-body reviews run despite red CI. */
   action?: string;
+  /** Durable escalation claim store and review job identity for the admitted bypass. */
+  escalationClaims?: import("./review_escalations.ts").EscalationClaimStore;
+  reviewJobId?: number;
   config: {
     workdir: string;
     home: string;
@@ -590,6 +589,9 @@ export interface PiReviewJobOptions {
  */
 export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewResult> {
   const log = opts.logger ?? (() => undefined);
+  const escalationClaims = escalationClaimsFrom(opts.escalationClaims, opts.findingLedger, opts.credit?.ledger);
+  const parsedJobId = /^(?:row-)?(\d+)$/.exec(String(opts.jobId ?? "").trim());
+  const reviewJobId = opts.reviewJobId ?? (parsedJobId?.[1] ? Number(parsedJobId[1]) : undefined);
   const persist = opts.persist ?? (async () => undefined);
   const persistPi = async (result: PersistReviewResult): Promise<void> => {
     await persist({ ...result, harnessMode: "pi" });
@@ -791,27 +793,29 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     if (!opts.assumeNoCi) {
       const ciSkip = await inspectHeadCi();
       if (ciSkip) {
-        // Fail closed: the bypass needs a stored escalation for this head
-        // naming a currently failing check. No escalation (or a latch blip)
-        // stays skipped.
-        let esc: import("./ci_escalation.ts").CiEscalation | undefined;
+        // Fail closed: only this review row's own admitted claim, matched by
+        // repository, pull, head and check while that check fails live, may
+        // bypass. A coverage read error retries without consuming the row.
+        let bypass: Awaited<ReturnType<typeof bypassCiFailedForReviewIfEscalated>>;
         try {
-          const stored = await escalationsForHead(
-            skipLatchesFor({ home: opts.config.home }),
-            { owner: opts.owner, repo: opts.repo, issueNumber: opts.prNumber },
-            opts.headSha
-          );
-          esc = escalationMatchingChecks(stored, headFailedCheckNames);
-        } catch {
-          if (ciSkip !== CI_ABSENT_REASON && ciSkip !== CI_LOOKUP_FAILED_REASON) {
-            log(`${opts.owner}/${opts.repo}#${opts.prNumber} skipped: ${ciSkip}`);
-            await persistPi({ kind: "skip", reason: ciSkip });
-          }
-          return { status: "skipped", reason: ciSkip };
+          bypass = await bypassCiFailedForReviewIfEscalated({
+            escalationClaims,
+            reviewJobId,
+            owner: opts.owner,
+            repo: opts.repo,
+            prNumber: opts.prNumber,
+            headSha: opts.headSha,
+            failedNames: headFailedCheckNames,
+            action: opts.action,
+            skipReason: ciSkip,
+          });
+        } catch (err) {
+          log(`escalation coverage read failed for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${errorMessage(err)}`);
+          return { status: "skipped", reason: CI_LOOKUP_FAILED_REASON };
         }
-        if (esc !== undefined && shouldBypassCiFailedForReview(opts.action, ciSkip, esc)) {
-          noCiNote = escalationReviewNote(esc);
-          escalationBypassCheck = esc.check;
+        if (bypass) {
+          noCiNote = bypass.note;
+          escalationBypassCheck = bypass.check;
           log(`${opts.owner}/${opts.repo}#${opts.prNumber} body-only review runs despite: ${ciSkip}`);
         } else {
           if (ciSkip !== CI_ABSENT_REASON && ciSkip !== CI_LOOKUP_FAILED_REASON) {
@@ -893,6 +897,8 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       ...(opts.automergeEnabled !== undefined ? { automergeEnabled: opts.automergeEnabled } : {}),
       ...(opts.config.trustedSenderLogins ? { trustedSenderLogins: opts.config.trustedSenderLogins } : {}),
       ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
+      ...(escalationClaims ? { escalationClaims } : {}),
+      ...(escalationClaims && reviewJobId != null ? { reviewJobId } : {}),
       ...(ciChecks ? { ciChecks } : {}),
       ...(ciPendingOptional && ciPendingOptional.length > 0 ? { ciPendingOptional } : {}),
       ...(opts.forgeKind ? { forgeKind: opts.forgeKind } : {}),
@@ -1216,6 +1222,8 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         ...(escalationBypassCheck ? { escalationBypassCheck } : {}),
         escalationRevokeLatches: skipLatchesFor({ home: opts.config.home }),
         ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
+        ...(escalationClaims ? { escalationClaims } : {}),
+        ...(escalationClaims && reviewJobId != null ? { reviewJobId } : {}),
         home: opts.config.home,
         // Pi Gitea idempotency: an ambiguous review POST must not fall back
         // to a sticky comment; recovery finishes only missing effects.
@@ -1405,6 +1413,9 @@ export interface PiWorkerJobOptions {
    * fence. Unset keeps the per-HOME memory fallback (tests, local/dev).
    */
   skipLatches?: import("./skip_latches.ts").SkipLatchStore;
+  /** Shared-ledger escalation claims and the current worker lease/generation fence. */
+  escalationClaims?: import("./review_escalations.ts").EscalationClaimStore;
+  escalationFence?: import("./review_escalations.ts").WorkerEscalationFence;
   /** Router sits for the guarded maintainer-wait clear on hold release. */
   sits?: import("./router_sits.ts").RouterSitStore;
   /** Ledger cancellation check for a visibility-deferred due follow-up. */
@@ -1488,6 +1499,7 @@ async function loadPiFollowUpFeedback(
     };
     const { skipLatchesFor } = await import("./skip_latches.ts");
     const skipLatches = opts.skipLatches ?? skipLatchesFor({ home: opts.config.home });
+    const escalationClaims = escalationClaimsFrom(opts.escalationClaims, opts.reviewQueue, opts.ledger);
     const { buildFollowUpSnapshot } = await import("./pr_snapshot.ts");
     const snapshot = await buildFollowUpSnapshot(
       {
@@ -1511,6 +1523,7 @@ async function loadPiFollowUpFeedback(
           ...(opts.ignoreConflictsLabel !== undefined ? { ignoreConflictsLabel: opts.ignoreConflictsLabel } : {}),
         },
         skipLatches,
+        ...(escalationClaims ? { escalationClaims } : {}),
       },
       { api: opts.api as unknown as never, log }
     );
@@ -1786,7 +1799,10 @@ export async function runPiWorkerJob(
   let followUpAutoRerun = true;
   let followUpBaseRef: string | undefined;
   let followUpBaseSha: string | undefined;
+  let followUpPrUpdatedAt: string | undefined;
   let followUpGateState: import("./pi_followup_gate.ts").PiFollowUpGateState | undefined;
+  const excludedCiHandling = new Set<string>();
+  const escalationClaims = escalationClaimsFrom(opts.escalationClaims, opts.reviewQueue, opts.ledger);
   let prSeed: string | null | undefined;
   if (opts.kind === "follow-up" && opts.prNumber !== undefined) {
     let prepared: Awaited<ReturnType<typeof preparePiWorkerPrSeed>>;
@@ -1844,8 +1860,11 @@ export async function runPiWorkerJob(
     followUpFeedback = loaded.markdown;
     followUpCi = loaded.ci;
     followUpAutoRerun = loaded.autoRerunEnabled;
+    for (const name of loaded.snapshot.ciCoveredCheckNames ?? []) excludedCiHandling.add(name.trim());
     followUpBaseRef = prepared.pr.base.ref || opts.defaultBranch;
     followUpBaseSha = prepared.pr.base.sha;
+    followUpPrUpdatedAt =
+      typeof prepared.pr.updated_at === "string" && prepared.pr.updated_at ? prepared.pr.updated_at : undefined;
     // A stored round-cap answer grant counts as feedback work on either
     // forge. Revalidate the grant against live evidence so a stale
     // checkout, head or trigger never forces model work through the
@@ -2374,10 +2393,22 @@ export async function runPiWorkerJob(
         ? followUpCi
         : undefined;
     // A red-CI escalation naming an unhandled failing check hands the round
-    // to a queued review; that handoff never releases the maintainer hold.
-    const escalationHandoff =
-      escalation !== undefined &&
-      (redCi?.unhandled.some((check) => check.name.trim() === escalation.check.trim()) ?? false);
+    // to a queued review; that handoff never releases the maintainer hold,
+    // and only a confirmed admission counts as the handoff/announcement.
+    let escalationHandoff = false;
+    let admittedEscalation: { check: string; reason: string } | undefined;
+    const redCiEscalationOpts = {
+      ...(escalation ? { escalation } : {}),
+      ...(opts.reviewQueue ? { reviewQueue: opts.reviewQueue } : {}),
+      ...(escalationClaims ? { escalationClaims } : {}),
+      ...(opts.escalationFence ? { fence: opts.escalationFence } : {}),
+      ...(followUpPrUpdatedAt ? { prUpdatedAt: followUpPrUpdatedAt } : {}),
+      excludedHandledChecks: excludedCiHandling,
+      onEscalationAdmitted: (check: string, reason: string) => {
+        escalationHandoff = true;
+        admittedEscalation = { check, reason };
+      },
+    };
     const settleCompletedHold = async (status: string): Promise<void> => {
       if (opts.kind !== "follow-up" || status !== "no-changes" || escalationHandoff) return;
       try {
@@ -2411,8 +2442,7 @@ export async function runPiWorkerJob(
           ci: redCi,
           autoRerunEnabled: followUpAutoRerun,
           noChangesReason: redactedSkipReason,
-          ...(escalation ? { escalation } : {}),
-          ...(opts.reviewQueue ? { reviewQueue: opts.reviewQueue } : {}),
+          ...redCiEscalationOpts,
           runnerLabel: hop.route.name,
           publishSecrets,
           ...(followUpBaseRef !== undefined ? { baseRef: followUpBaseRef } : {}),
@@ -2421,7 +2451,9 @@ export async function runPiWorkerJob(
         });
         const fallbackSave =
           redactedSkipReason ??
-          (escalation ? `escalated ${escalation.check}: ${escalation.reason}` : "pi worker: no changes");
+          (admittedEscalation
+            ? `escalated ${admittedEscalation.check}: ${admittedEscalation.reason}`
+            : "pi worker: no changes");
         const saveReason = redResult.status === "skipped" ? redResult.reason : fallbackSave;
         await savePi({ kind: "skip", reason: saveReason, piAttempt: stamp });
         await abandonPiWorkerNoPushIntent(piProvenanceOpts, saveReason, log);
@@ -2488,8 +2520,7 @@ export async function runPiWorkerJob(
           ci: redForNoChanges,
           autoRerunEnabled: followUpAutoRerun,
           noChangesReason: redactedSkipReason,
-          ...(escalation ? { escalation } : {}),
-          ...(opts.reviewQueue ? { reviewQueue: opts.reviewQueue } : {}),
+          ...redCiEscalationOpts,
           runnerLabel: hop.route.name,
           publishSecrets,
           ...(followUpBaseRef !== undefined ? { baseRef: followUpBaseRef } : {}),
@@ -2498,13 +2529,18 @@ export async function runPiWorkerJob(
         });
         const fallbackSave =
           redactedSkipReason ??
-          (escalation ? `escalated ${escalation.check}: ${escalation.reason}` : "pi worker: no changes");
+          (admittedEscalation
+            ? `escalated ${admittedEscalation.check}: ${admittedEscalation.reason}`
+            : "pi worker: no changes");
         const saveReason = redResult.status === "skipped" ? redResult.reason : fallbackSave;
         await savePi({ kind: "skip", reason: saveReason, piAttempt: stamp });
         result = redResult;
       } else {
         const fallbackSkip =
-          skipReason ?? (escalation ? `escalated ${escalation.check}: ${escalation.reason}` : "pi worker: no changes");
+          skipReason ??
+          (admittedEscalation
+            ? `escalated ${admittedEscalation.check}: ${admittedEscalation.reason}`
+            : "pi worker: no changes");
         await savePi({ kind: "skip", reason: fallbackSkip, piAttempt: stamp });
         result =
           intent === "follow-up" || opts.kind === "implement"
@@ -2555,8 +2591,7 @@ export async function runPiWorkerJob(
           ci: redForNoChanges,
           autoRerunEnabled: followUpAutoRerun,
           noChangesReason: redactedNoChangesReason,
-          ...(escalation ? { escalation } : {}),
-          ...(opts.reviewQueue ? { reviewQueue: opts.reviewQueue } : {}),
+          ...redCiEscalationOpts,
           runnerLabel: hop.route.name,
           publishSecrets,
           ...(followUpBaseRef !== undefined ? { baseRef: followUpBaseRef } : {}),
@@ -2581,6 +2616,8 @@ export async function runPiWorkerJob(
           forgeKind: opts.forgeKind,
           status: result.status,
           ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
+          ...(excludedCiHandling.size > 0 ? { excludeCiChecks: [...excludedCiHandling] } : {}),
+          ...(escalationClaims ? { escalationClaims } : {}),
         },
         followUpGateState
       );

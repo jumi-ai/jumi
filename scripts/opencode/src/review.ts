@@ -111,6 +111,7 @@ import {
   suggestionHoldEnabledFor,
   truncatedStatusDescription,
 } from "./review_effective.ts";
+import type { EscalationClaimStore } from "./review_escalations.ts";
 import { recordBlockingFindingOutcomes, resolveFindingWriterRunner } from "./review_findings_publish.ts";
 import { collectRecentHistory } from "./review_history.ts";
 import { fillMissingVerdictPatches, splitGitDiffByFile } from "./review_hunks.ts";
@@ -360,6 +361,9 @@ export interface ReviewOptions {
   inspectOtherChecks?: boolean;
   /** Review action: followup-body reviews run despite red CI. */
   reviewAction?: string;
+  /** Durable escalation claim store and review job identity for the admitted bypass/publication claim. */
+  escalationClaims?: EscalationClaimStore;
+  reviewJobId?: number;
   /** Escalated check the red-CI gate was bypassed for (forced to failure without a maintainer question). */
   escalationBypassCheck?: string;
   /** Inspected non-Jumi checks on the head, forwarded when the caller already ran the CI inspection. */
@@ -436,6 +440,9 @@ export interface PublishReviewOptions {
   resultRunner?: string | null;
   /** Escalated check the red-CI gate was bypassed for (falls back to the note in `resultMarkdown`). */
   escalationBypassCheck?: string;
+  /** Durable escalation claim store and review job identity for claim settlement. */
+  escalationClaims?: EscalationClaimStore;
+  reviewJobId?: number;
   // Latch store used only to revoke a rejected escalation (Pi passes its HOME store; other latch writes stay off).
   escalationRevokeLatches?: SkipLatchStore;
   /** HOME fallback for revoking a rejected escalation when no latch store is wired. */
@@ -1603,6 +1610,30 @@ export async function loadReviewExcludeMatchers(opts: {
 }
 
 export async function publishReviewResult(opts: PublishReviewOptions): Promise<ReviewResult> {
+  let maintainerHeld = false;
+  let finalStatusSeen = false;
+  const result = await publishReviewResultCore(opts, (held) => {
+    maintainerHeld = held;
+    finalStatusSeen = true;
+  });
+  if (opts.escalationClaims && opts.reviewJobId != null) {
+    const retained = finalStatusSeen && maintainerHeld;
+    await opts.escalationClaims.settleClaim({
+      owner: opts.owner,
+      repo: opts.repo,
+      prNumber: opts.prNumber,
+      headSha: opts.expectedHeadSha,
+      reviewJobId: opts.reviewJobId,
+      outcome: retained ? "hold" : "release",
+    });
+  }
+  return result;
+}
+
+async function publishReviewResultCore(
+  opts: PublishReviewOptions,
+  onFinalStatus?: (maintainerHeld: boolean) => void
+): Promise<ReviewResult> {
   const log = opts.logger ?? defaultLog;
   const forgeApi = opts.forge ?? opts.api;
   const pr = await forgeApi.getPR(opts.owner, opts.repo, opts.prNumber);
@@ -2134,6 +2165,7 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     });
   };
   const finalStatus = computeFinalStatus(suggestionHoldLatch);
+  onFinalStatus?.(finalStatus.maintainerHeld);
   if (finalStatus.suggestionHoldPending && opts.skipLatches) {
     holdLatchToConsume = holdSuggestionCount;
   }
@@ -2376,17 +2408,23 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
     }
     const ciSkip = reviewSkipReasonForCi(ci, ciWait);
     if (ciSkip) {
-      const bypass = await bypassCiFailedForReviewIfEscalated({
-        home: opts.home,
-        ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
-        owner: opts.owner,
-        repo: opts.repo,
-        prNumber: opts.prNumber,
-        headSha: reviewedHeadSha,
-        failedNames: ci.failed.map((check) => check.name),
-        action: opts.reviewAction,
-        skipReason: ciSkip,
-      });
+      let bypass: Awaited<ReturnType<typeof bypassCiFailedForReviewIfEscalated>>;
+      try {
+        bypass = await bypassCiFailedForReviewIfEscalated({
+          escalationClaims: opts.escalationClaims,
+          reviewJobId: opts.reviewJobId,
+          owner: opts.owner,
+          repo: opts.repo,
+          prNumber: opts.prNumber,
+          headSha: reviewedHeadSha,
+          failedNames: ci.failed.map((check) => check.name),
+          action: opts.reviewAction,
+          skipReason: ciSkip,
+        });
+      } catch (err) {
+        log(`escalation coverage read failed for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${errorMessage(err)}`);
+        return { status: "skipped", reason: CI_LOOKUP_FAILED_REASON };
+      }
       if (bypass) {
         opts.noCiNote = bypass.note;
         opts.escalationBypassCheck ??= bypass.check;
@@ -2820,6 +2858,8 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
             ...(opts.trustedSenderLogins !== undefined ? { trustedSenderLogins: opts.trustedSenderLogins } : {}),
             resultMarkdown: withEscalationNote(markdown, opts.noCiNote),
             ...(opts.escalationBypassCheck ? { escalationBypassCheck: opts.escalationBypassCheck } : {}),
+            ...(opts.escalationClaims ? { escalationClaims: opts.escalationClaims } : {}),
+            ...(opts.reviewJobId != null ? { reviewJobId: opts.reviewJobId } : {}),
             ...(opts.home ? { home: opts.home } : {}),
             logger: log,
             forgeKind: opts.forgeKind,
@@ -3353,6 +3393,8 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
         resultMarkdown: withFallback,
         resultRunner: runner,
         ...(opts.escalationBypassCheck ? { escalationBypassCheck: opts.escalationBypassCheck } : {}),
+        ...(opts.escalationClaims ? { escalationClaims: opts.escalationClaims } : {}),
+        ...(opts.reviewJobId != null ? { reviewJobId: opts.reviewJobId } : {}),
         ...(opts.home ? { home: opts.home } : {}),
         logger: log,
         forgeKind: opts.forgeKind,

@@ -1,6 +1,7 @@
 import { type CiInspection, inspectCi, resolveRequiredCiContexts as resolveRequiredCiContextsImpl } from "./ci.ts";
 import { inspectBaseCi } from "./ci_base.ts";
 import { type ConflictState, readConflictLatch } from "./conflict.ts";
+import { EngineFailedError } from "./engine.ts";
 import type { FollowUpState } from "./followup.ts";
 import {
   briefInlines,
@@ -42,6 +43,7 @@ import {
   isSuggestionFollowupEnabled,
   type SettingsSnapshot,
 } from "./repo_settings.ts";
+import { type EscalationClaimStore, filterEscalationCoveredChecks } from "./review_escalations.ts";
 import type { ReviewTrustCtx } from "./review_facts.ts";
 import type { SkipLatchKey, SkipLatchStore } from "./skip_latches.ts";
 import {
@@ -131,6 +133,8 @@ export interface PrSnapshotOpts {
   /** Single pre-loaded settings read; when absent the builder loads once. */
   settings?: SettingsSnapshot;
   skipLatches: SkipLatchStore;
+  /** Durable escalation claim store; unset keeps the ledger-free path. */
+  escalationClaims?: EscalationClaimStore | undefined;
   /** Signed-block verification coordinates for wake/latch inputs. */
   trust?: ReviewTrustCtx;
 }
@@ -177,6 +181,8 @@ export interface PrSnapshot {
   requiredContexts: readonly string[] | undefined;
   ci: CiInspection;
   ciWake: boolean;
+  /** Check names covered by an admitted escalation claim on this pull/head. */
+  ciCoveredCheckNames?: string[];
   reviewBodyForIdentity: string | undefined;
   findingIdentityHash: string | undefined;
   currentFingerprint: { kind: "action"; hash: string } | { kind: "ci"; hash: string } | undefined;
@@ -464,29 +470,25 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
       log?.(`base CI inspect failed for ${opts.owner}/${opts.repo}#${opts.issueNumber}: ${errorMessage(err)}`);
     }
   }
-  try {
-    const { escalationsForHead, normalizeEscalationCheckName } = await import("./ci_escalation.ts");
-    if (!ci.pending && ci.unhandled.length > 0) {
-      const stored = await escalationsForHead(
-        opts.skipLatches,
-        { owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber },
-        opts.pr.head.sha
+  let ciCoveredCheckNames: string[] = [];
+  if (ci.unhandled.length > 0 && opts.escalationClaims) {
+    let claims: Awaited<ReturnType<EscalationClaimStore["listCoverage"]>>;
+    try {
+      claims = await opts.escalationClaims.listCoverage({
+        owner: opts.owner,
+        repo: opts.repo,
+        prNumber: opts.pr.number,
+        headSha: opts.pr.head.sha,
+      });
+    } catch (err) {
+      throw new EngineFailedError(
+        `escalation coverage unavailable for ${opts.owner}/${opts.repo}#${opts.pr.number}: ${errorMessage(err)}`,
+        true
       );
-      // Scope the clear to the escalated check name: only unhandled checks
-      // named by a stored escalation for this head are treated as handled.
-      // An escalation naming a green/absent check changes nothing.
-      const names = new Set(
-        stored.map((entry) => normalizeEscalationCheckName(entry.check)).filter((name) => name.length > 0)
-      );
-      if ([...names].some((name) => ci.unhandled.some((check) => normalizeEscalationCheckName(check.name) === name))) {
-        ci = {
-          ...ci,
-          unhandled: ci.unhandled.filter((check) => !names.has(normalizeEscalationCheckName(check.name))),
-        };
-      }
     }
-  } catch {
-    /* fail-open: escalation never blocks the snapshot */
+    const filtered = filterEscalationCoveredChecks(ci.unhandled, claims);
+    if (filtered.coveredNames.length > 0) ci = { ...ci, unhandled: filtered.remaining };
+    ciCoveredCheckNames = filtered.coveredNames;
   }
   const ciWake = !ci.pending && ci.unhandled.length > 0;
 
@@ -616,6 +618,7 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
     requiredContexts,
     ci,
     ciWake,
+    ...(ciCoveredCheckNames.length > 0 ? { ciCoveredCheckNames } : {}),
     reviewBodyForIdentity,
     findingIdentityHash,
     currentFingerprint,

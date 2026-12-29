@@ -11,12 +11,20 @@ import {
 import { FOLLOWUP_CI_HOLD_RETIRE_MARKER } from "../src/followup_ci_hold_release.ts";
 import { enqueueWorkflowFollowUpsWithHold, recoverFollowUpCiHolds } from "../src/followup_ci_hold_router.ts";
 import { FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS, FOLLOWUP_CI_HOLD_MAX_DELAY_MS } from "../src/followup_ci_hold_schedule.ts";
-import { MemoryReviewJobStore } from "../src/review_jobs.ts";
+import { MemoryReviewJobStore, WORKER_JOB_KINDS } from "../src/review_jobs.ts";
 import { workerMailboxApi } from "../src/server_mailbox.ts";
 import { MemorySkipLatchStore } from "../src/skip_latches.ts";
 import type { IssueJob } from "../src/types.ts";
 import { createWorkerFetchHandler } from "../src/worker_server.ts";
-import { encodeJson, makeRepo, makeUser, makeWorkerConfig, makeWorkflowJobPayload, signBody } from "./fixtures.ts";
+import {
+  encodeJson,
+  makeIssueJob,
+  makeRepo,
+  makeUser,
+  makeWorkerConfig,
+  makeWorkflowJobPayload,
+  signBody,
+} from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
 
 const HEAD = "a".repeat(40);
@@ -332,7 +340,7 @@ describe("ordinary follow-up CI hold", () => {
 });
 
 describe("ordinary follow-up CI hold live predicate", () => {
-  function liveApi(state: { ci: "pending" | "success"; feedback: boolean }) {
+  function liveApi(state: { ci: "pending" | "success" | "failure"; feedback: boolean }) {
     return {
       getPR: async (owner: string, repo: string, prNumber: number) => openPr(owner, repo, prNumber),
       getIssue: async () => ({ state: "open", labels: [{ name: "jumi" }] }),
@@ -357,7 +365,9 @@ describe("ordinary follow-up CI hold live predicate", () => {
       listCheckRuns: async () =>
         state.ci === "pending"
           ? [{ id: 1, context: "build", state: "pending" }]
-          : [{ id: 1, context: "build", state: "success", conclusion: "success" }],
+          : state.ci === "failure"
+            ? [{ id: 1, context: "build", state: "failure", conclusion: "failure" }]
+            : [{ id: 1, context: "build", state: "success", conclusion: "success" }],
       listActionJobs: async () => [],
       getBranch: async () => ({ protected: false }),
       listPullCommits: async () => [],
@@ -377,6 +387,7 @@ describe("ordinary follow-up CI hold live predicate", () => {
       prNumber: 100,
       issueNumber: 12,
       pr: {
+        number: 100,
         head: { sha: HEAD, ref: "feature", repo: { full_name: "o/r" } },
         base: { ref: "main" },
       } as never,
@@ -393,6 +404,45 @@ describe("ordinary follow-up CI hold live predicate", () => {
       sleep: async () => {},
     };
   }
+
+  async function seedActiveEscalationClaim(store: MemoryReviewJobStore): Promise<void> {
+    await store.enqueueIssue(
+      makeIssueJob({
+        delivery: "seed-covered-worker",
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 100,
+        headSha: HEAD,
+        mode: "follow-up",
+      })
+    );
+    const worker = await store.lease("seed-worker", 60_000, new Date(NOW), WORKER_JOB_KINDS);
+    if (!worker) throw new Error("expected seed worker lease");
+    const admitted = await store.escalations.admitEscalationReview({
+      fence: { jobId: worker.id, leasedBy: "seed-worker", generation: 0 },
+      owner: "o",
+      repo: "r",
+      prNumber: 100,
+      issueNumber: 12,
+      headSha: HEAD,
+      check: "build",
+      reason: "covered upstream",
+    });
+    if (admitted.status !== "admitted") throw new Error("expected active escalation claim");
+    await store.markPublished(worker.id, "seed-worker", { state: "skipped", reason: "seeded" });
+  }
+
+  test("settled covered-only failure with an active claim reports settled and does not admit", async () => {
+    const store = new MemoryReviewJobStore();
+    await seedActiveEscalationClaim(store);
+    const decision = await decideFollowUpCiHold({
+      ...decideArgs(liveApi({ ci: "failure", feedback: false }), "/tmp/jumi-hold-predicate-covered"),
+      detailed: true,
+      escalationClaims: store.escalations,
+    });
+    expect(decision).toMatchObject({ hold: false, outcome: "settled" });
+  });
 
   test("real predicate holds pending-no-feedback but admits settled and feedback-during-pending", async () => {
     const pending = await decideFollowUpCiHold(

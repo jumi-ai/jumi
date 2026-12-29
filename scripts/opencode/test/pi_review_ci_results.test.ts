@@ -3,11 +3,12 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CI_ABSENT_NOTE } from "../src/ci.ts";
-import { recordEscalation } from "../src/ci_escalation.ts";
 import { forgePreset, makeReviewApi } from "../src/forge_fake.ts";
 import { type PiJobSeams, piReviewPrompt, runPiReviewJob } from "../src/pi_jobs.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import type { Check, Pull, PullFile, Repo } from "../src/ports.ts";
+import { MemoryReviewJobStore, WORKER_JOB_KINDS } from "../src/review_jobs.ts";
+import { makeIssueJob } from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
 import { git } from "./harness/git.ts";
 import { contextText, type LoopbackStep, makeLoopback } from "./harness/loopback.ts";
@@ -127,21 +128,29 @@ interface RunCaseResult {
   headSha: string;
 }
 
+async function seedEscalationClaim(headSha: string) {
+  const store = new MemoryReviewJobStore();
+  await store.enqueueIssue(makeIssueJob({ owner: "o", repo: "r", issueNumber: 1495, prNumber: 1495, headSha }));
+  const row = await store.lease("worker-1", 60_000, new Date(), WORKER_JOB_KINDS);
+  if (!row) throw new Error("expected worker lease");
+  const admitted = await store.escalations.admitEscalationReview({
+    fence: { jobId: row.id, leasedBy: "worker-1", generation: 0 },
+    owner: "o",
+    repo: "r",
+    prNumber: 1495,
+    issueNumber: 1495,
+    headSha,
+    check: "build",
+    reason: ESCALATION_REASON,
+  });
+  if (admitted.status !== "admitted") throw new Error(`expected admission, got ${admitted.why}`);
+  return { escalationClaims: store.escalations, reviewJobId: admitted.reviewJobId };
+}
+
 async function runCase(opts: RunCaseOpts): Promise<RunCaseResult> {
   const { seed, baseSha, headSha } = await seedRepo();
   try {
-    if (opts.escalateBuild) {
-      await recordEscalation({
-        home: seed,
-        owner: "o",
-        repo: "r",
-        issueNumber: 1495,
-        prNumber: 1495,
-        sha: headSha,
-        check: "build",
-        reason: ESCALATION_REASON,
-      });
-    }
+    const escalation = opts.escalateBuild ? await seedEscalationClaim(headSha) : undefined;
     const host = opts.forge === "github" ? "github.example" : "gitea.example";
     const pr = pullFixture(opts.forge, headSha, baseSha);
     const api = makeReviewApi({
@@ -189,6 +198,7 @@ async function runCase(opts: RunCaseOpts): Promise<RunCaseResult> {
       prNumber: 1495,
       headSha,
       ...(opts.action ? { action: opts.action } : {}),
+      ...(escalation ?? {}),
       ...(opts.assumeNoCi ? { assumeNoCi: true } : {}),
       config: {
         workdir: seed,
