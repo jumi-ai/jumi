@@ -471,7 +471,7 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
     }
   }
   let ciCoveredCheckNames: string[] = [];
-  if (!ci.pending && ci.unhandled.length > 0 && opts.escalationClaims) {
+  if (ci.unhandled.length > 0 && opts.escalationClaims) {
     let claims: Awaited<ReturnType<EscalationClaimStore["listCoverage"]>>;
     try {
       claims = await opts.escalationClaims.listCoverage({

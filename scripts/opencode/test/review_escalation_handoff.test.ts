@@ -154,11 +154,20 @@ function workerApi(
     comments?: Array<{ id: number; body: string; user: { login: string }; created_at: string; updated_at: string }>;
     reviews?: unknown[];
     statusState?: "failure" | "success";
+    pendingSibling?: boolean;
   } = {}
 ) {
   const headSha = opts.headSha ?? HEAD;
   const pr = pullFor(forge, headSha);
-  const statuses = opts.statusState === "success" ? [] : [redStatus(forge)];
+  const statuses =
+    opts.statusState === "success"
+      ? []
+      : [
+          redStatus(forge),
+          ...(opts.pendingSibling
+            ? [{ id: 2, context: "lint", state: "pending", status: "pending", description: "lint running" }]
+            : []),
+        ];
   const posted: string[] = [];
   const api = makeIssueApi({
     capabilities: forgePreset(forge).capabilities,
@@ -937,6 +946,52 @@ describe("durable escalation handoff (issue #1497)", () => {
             user: makeUser({ login: "alice" }),
           },
         ],
+      });
+      let turns = 0;
+      const result = await runLegacyWorkerEscalation({
+        store,
+        home: home!,
+        work: work!,
+        api,
+        engine: async (opts) => {
+          turns++;
+          const out = await probeWorkerMcpServer(opts.workerMcp!.url, opts.workerMcp!.token, "no_changes", {
+            reason: "nothing changed",
+          });
+          expect(out.ok).toBe(true);
+          return { status: "ok" };
+        },
+      });
+      expect(result.result).toBe("processed");
+      expect(turns).toBe(1);
+      const ci = (await store.skipLatches.get({ owner: OWNER, repo: REPO, issueNumber: ISSUE })).ci as {
+        handled?: Array<{ checkName: string }>;
+      };
+      expect(ci.handled?.some((entry) => entry.checkName === "build") ?? false).toBe(false);
+      const coverage = await store.escalations.listCoverage({
+        owner: OWNER,
+        repo: REPO,
+        prNumber: PR,
+        headSha: HEAD,
+      });
+      expect(coverage).toHaveLength(1);
+      expect(coverage[0]?.state).toBe("active");
+    });
+  });
+
+  test("an unrelated feedback round settling during pending CI does not mark the covered check handled", async () => {
+    HEAD = "a".repeat(40);
+    await withTempDirs(["jumi-fb-pending-home-", "jumi-fb-pending-work-"], async (home, work) => {
+      const store = new MemoryReviewJobStore();
+      await seedClaim(store, { check: "build", reason: "covered upstream" });
+      const api = workerApi("gitea", {
+        comments: [
+          {
+            ...makeComment("please fix the tests", 55),
+            user: makeUser({ login: "alice" }),
+          },
+        ],
+        pendingSibling: true,
       });
       let turns = 0;
       const result = await runLegacyWorkerEscalation({
