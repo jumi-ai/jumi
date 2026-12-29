@@ -1728,7 +1728,7 @@ function leasesWorkerKinds(kinds: readonly JobKind[]): boolean {
 /**
  * Worker tiers (issue #1543): follow-up/conflict first, plus implements due
  * at least `WORKER_PRIORITY_IMPLEMENT_AGE_MS`; oldest first within a tier.
- * SQL twin: the `CASE` ordering in the Postgres queries below.
+ * Postgres twin: `workerPriorityOrderBy`, built from the same constant.
  */
 function workerPriorityTier(row: Pick<ReviewJobRecord, "kind" | "createdAt" | "leasedUntil">, nowMs: number): number {
   const kind = rowKind(row);
@@ -1738,6 +1738,12 @@ function workerPriorityTier(row: Pick<ReviewJobRecord, "kind" | "createdAt" | "l
     return dueSinceMs <= nowMs - WORKER_PRIORITY_IMPLEMENT_AGE_MS ? 0 : 1;
   }
   return 1;
+}
+
+/** Postgres worker-tier `ORDER BY` (#1543) shared by `lease` (`$3` = now) and `peekRunnable` (`$2` = now).
+ * Threshold interpolates `WORKER_PRIORITY_IMPLEMENT_AGE_MS`, matching `workerPriorityTier`. */
+function workerPriorityOrderBy(nowParam: "$2" | "$3"): string {
+  return `ORDER BY CASE WHEN kind IN ('follow-up', 'conflict') OR (kind = 'implement' AND COALESCE(leased_until, created_at) <= ${nowParam}::timestamptz - (${WORKER_PRIORITY_IMPLEMENT_AGE_MS} * interval '1 millisecond')) THEN 0 ELSE 1 END ASC, created_at ASC, id ASC`;
 }
 
 /** Queue comparison shared by the in-memory `lease`/`peekRunnable`. */
@@ -5772,10 +5778,7 @@ export class PgReviewJobStore implements ReviewJobStore {
     const until = new Date(now.getTime() + leaseMs).toISOString();
     const serializeWorkers = leasesWorkerKinds(allowed);
     const workerPriority = allowed.every((kind) => isWorkerKind(kind));
-    // Worker tiers (issue #1543): SQL twin of `workerPriorityTier` ($3 = now).
-    const orderBy = workerPriority
-      ? `ORDER BY CASE WHEN kind IN ('follow-up', 'conflict') OR (kind = 'implement' AND COALESCE(leased_until, created_at) <= $3::timestamptz - interval '24 hours') THEN 0 ELSE 1 END ASC, created_at ASC, id ASC`
-      : `ORDER BY created_at ASC, id ASC`;
+    const orderBy = workerPriority ? workerPriorityOrderBy("$3") : `ORDER BY created_at ASC, id ASC`;
     const runnable = `(leased_until IS NULL OR leased_until <= $3::timestamptz)`;
     const query = serializeWorkers
       ? `UPDATE review_jobs
@@ -5972,11 +5975,7 @@ export class PgReviewJobStore implements ReviewJobStore {
     const nowIso = now.toISOString();
     const serializeWorkers = leasesWorkerKinds(allowed);
     const workerPriority = allowed.every((kind) => isWorkerKind(kind));
-    // Worker tiers (issue #1543): SQL twin of `workerPriorityTier` ($2 = now);
-    // the review-only branch below keeps plain oldest-first.
-    const orderBy = workerPriority
-      ? `ORDER BY CASE WHEN kind IN ('follow-up', 'conflict') OR (kind = 'implement' AND COALESCE(leased_until, created_at) <= $2::timestamptz - interval '24 hours') THEN 0 ELSE 1 END ASC, created_at ASC, id ASC`
-      : `ORDER BY created_at ASC, id ASC`;
+    const orderBy = workerPriority ? workerPriorityOrderBy("$2") : `ORDER BY created_at ASC, id ASC`;
     const valid = (exclude ?? []).filter(
       (entry) =>
         Number.isInteger(entry.id) &&
