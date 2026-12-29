@@ -10,7 +10,8 @@
 // coverage or announcement and leaves every red check on that normal path.
 
 import type { FailedCheck } from "./ci.ts";
-import { buildEscalationSticky, type EscalationReviewQueue, normalizeEscalationCheckName } from "./ci_escalation.ts";
+import { buildEscalationSticky, type EscalationReviewQueue } from "./ci_escalation.ts";
+import { matchingEscalationChecks } from "./escalation_checks.ts";
 import {
   admitEscalationWithRetry,
   type EscalationClaimStore,
@@ -46,9 +47,7 @@ export interface FollowupEscalationInput {
 
 /** Unhandled red checks named by the escalation (empty when it names none). */
 function escalatedRedChecksFor(redChecks: readonly FailedCheck[], escalationCheck: string): FailedCheck[] {
-  return redChecks.filter(
-    (check) => normalizeEscalationCheckName(check.name) === normalizeEscalationCheckName(escalationCheck)
-  );
+  return matchingEscalationChecks(redChecks, escalationCheck);
 }
 
 export interface EscalatedRedCiOutcome {

@@ -310,14 +310,15 @@ export function isOwnerConfigRepo(owner: string, repo: string): boolean {
   return needle === OWNER_SETTINGS_REPO.toLowerCase() || needle === OWNER_SETTINGS_REPO_ALIAS.toLowerCase();
 }
 
-function normalizePolicyPath(value: unknown): string | undefined {
+export function normalizePolicyPath(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim().replace(/\\/g, "/");
   if (!trimmed) return undefined;
   // `filename` values are repository-relative; strip a leading `./` or `/`.
+  // A path that is empty after stripping is no usable path.
   const withoutDot = trimmed.startsWith("./") ? trimmed.slice(2) : trimmed;
   const withoutSlash = withoutDot.startsWith("/") ? withoutDot.slice(1) : withoutDot;
-  return withoutSlash;
+  return withoutSlash === "" ? undefined : withoutSlash;
 }
 
 export type PolicyFileEntry = {

@@ -63,6 +63,7 @@ import {
   tipTracksAttachments,
   tipTracksEngineScratch,
 } from "./engine_scratch.ts";
+import { escalationCheckGuardFromCi } from "./escalation_checks.ts";
 import {
   CLEAN_BASE_MERGE_ONLY_REASON,
   isCleanBaseMergeOnlyResult,
@@ -3274,7 +3275,7 @@ export async function implementFollowUp(
     owner,
     repo
   );
-  let workerStore = new WorkerResultStore();
+  let workerStore = new WorkerResultStore(escalationCheckGuardFromCi(ci));
   const workerServer = await startWorkerMcpServer({
     store: workerStore,
     prBodyFenced: hasJumiPrBodyFence(pr.body),

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { GiteaAPI } from "../src/api.ts";
 import {
   AUTOMERGE_NOTE_MARKER,
   AUTOMERGE_REFUSED_MARKER,
@@ -9,6 +10,7 @@ import {
   scheduleAutomergeForPr,
 } from "../src/automerge.ts";
 import { JUMI_REVIEW_CONTEXT } from "../src/ci.ts";
+import { GithubAPI } from "../src/github_api.ts";
 import type { IssueApi } from "../src/ports.ts";
 import { makeIssueApi } from "./fakes/forge.ts";
 import { makeBranch, makeComment, makePR, makeUser } from "./fixtures.ts";
@@ -1379,6 +1381,464 @@ describe("automerge settings after push", () => {
     await ensureAutomergeAfterPush(restoreInput(api, { forgeKind: "gitea" as const, wasScheduled: false }));
     expect(api.calls).toContain("cancelAutoMerge");
     expect(api.notes).toEqual([]);
+  });
+});
+
+describe("automerge settings renames", () => {
+  type FakeApi = ReturnType<typeof automergeApi>;
+  const cancelCount = (api: FakeApi) => api.calls.filter((call) => call === "cancelAutoMerge").length;
+
+  function withFiles(api: FakeApi, files: unknown) {
+    (api as unknown as Record<string, unknown>)["getPRFiles"] = async () => {
+      api.calls.push("getPRFiles");
+      return files;
+    };
+  }
+
+  async function githubAdapterFiles(wire: unknown[]) {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async () => Response.json(wire)) as unknown as typeof fetch;
+      return await new GithubAPI({ token: "token-1" }).getPRFiles("kirmanak", "demo", 3);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }
+
+  async function giteaAdapterFiles(wire: unknown[]) {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async () => Response.json(wire)) as unknown as typeof fetch;
+      return await new GiteaAPI("https://gitea.example.test", "token-1").getPRFiles("kirmanak", "demo", 3);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }
+
+  function restoreRenameInput(api: FakeApi, overrides: Record<string, unknown> = {}) {
+    return {
+      api,
+      forgeKind: "github" as const,
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 3,
+      wasScheduled: true,
+      automergeRepos: ["kirmanak/demo"],
+      botUsername: "jumi",
+      log: () => undefined,
+      ...overrides,
+    };
+  }
+
+  const renameAway = {
+    filename: "renamed.yml",
+    previous_filename: ".jumi.yml",
+    status: "renamed",
+    additions: 0,
+    deletions: 0,
+    changes: 0,
+  };
+  const renameTo = {
+    filename: ".jumi.yml",
+    previous_filename: "old.yml",
+    status: "renamed",
+    additions: 0,
+    deletions: 0,
+    changes: 0,
+  };
+
+  test("schedule: a rename away from the settings file (GitHub adapter output) refuses, cancels once, and notes the settings change", async () => {
+    const api = automergeApi();
+    withFiles(api, await githubAdapterFiles([renameAway]));
+    const result = await scheduleAutomergeForPr(scheduleInput(api));
+    expect(result).toEqual({ scheduled: false });
+    expect(api.calls).not.toContain("scheduleAutoMerge");
+    expect(cancelCount(api)).toBe(1);
+    expect(api.notes).toHaveLength(1);
+    expect(api.notes[0]).toContain("changes the repository settings file");
+    expect(api.notes[0]).not.toContain("could not be read");
+  });
+
+  test("schedule: a rename to the settings file with no source (Gitea adapter output) is a settings touch, not unreadable evidence", async () => {
+    const api = automergeApi();
+    withFiles(
+      api,
+      await giteaAdapterFiles([{ filename: ".jumi.yml", status: "renamed", additions: 0, deletions: 0, changes: 0 }])
+    );
+    const result = await scheduleAutomergeForPr(scheduleInput(api));
+    expect(result).toEqual({ scheduled: false });
+    expect(api.calls).not.toContain("scheduleAutoMerge");
+    expect(cancelCount(api)).toBe(1);
+    expect(api.notes).toHaveLength(1);
+    expect(api.notes[0]).toContain("changes the repository settings file");
+    expect(api.notes[0]).not.toContain("could not be read");
+  });
+
+  test("schedule: a plain settings edit keeps the early note with no cancellation attempt", async () => {
+    const api = automergeApi();
+    withFiles(api, [{ filename: ".jumi.yml", status: "modified", additions: 1, deletions: 0, changes: 1 }]);
+    const result = await scheduleAutomergeForPr(scheduleInput(api));
+    expect(result).toEqual({ scheduled: false });
+    expect(cancelCount(api)).toBe(0);
+    expect(api.notes).toHaveLength(1);
+    expect(api.notes[0]).toContain("changes the repository settings file");
+  });
+
+  test("schedule: a rename away with a ./-prefixed settings source refuses via the shared normalizer", async () => {
+    const api = automergeApi();
+    withFiles(api, [
+      {
+        filename: "renamed.yml",
+        previous_filename: "./.jumi.yml",
+        status: "renamed",
+        additions: 0,
+        deletions: 0,
+        changes: 0,
+      },
+    ]);
+    const result = await scheduleAutomergeForPr(scheduleInput(api));
+    expect(result).toEqual({ scheduled: false });
+    expect(api.calls).not.toContain("scheduleAutoMerge");
+    expect(cancelCount(api)).toBe(1);
+    expect(api.notes).toHaveLength(1);
+    expect(api.notes[0]).toContain("changes the repository settings file");
+  });
+
+  test("schedule: a plain settings edit alongside a settings rename cancels once via the owner gate", async () => {
+    const api = automergeApi();
+    withFiles(api, [renameAway, { filename: ".jumi.yml", status: "modified", additions: 1, deletions: 0, changes: 1 }]);
+    const result = await scheduleAutomergeForPr(scheduleInput(api));
+    expect(result).toEqual({ scheduled: false });
+    expect(api.calls).not.toContain("scheduleAutoMerge");
+    expect(cancelCount(api)).toBe(1);
+    expect(api.notes).toHaveLength(1);
+    expect(api.notes[0]).toContain("changes the repository settings file");
+  });
+
+  test("schedule: an unrelated rename with two known paths and an ordinary edit schedule as usual", async () => {
+    const api = automergeApi();
+    withFiles(api, [
+      {
+        filename: "docs/new.md",
+        previous_filename: "docs/old.md",
+        status: "renamed",
+        additions: 0,
+        deletions: 0,
+        changes: 0,
+      },
+      { filename: "src/app.ts", status: "modified", additions: 1, deletions: 1, changes: 2 },
+    ]);
+    const result = await scheduleAutomergeForPr(scheduleInput(api));
+    expect(result).toEqual({ scheduled: true });
+    expect(api.calls).toContain("scheduleAutoMerge");
+    expect(cancelCount(api)).toBe(0);
+    expect(api.notes).toEqual([]);
+  });
+
+  test("schedule: missing, blank, and invalid rename sources are unreadable evidence", async () => {
+    for (const file of [
+      { filename: "docs/new.md", status: "renamed", additions: 0, deletions: 0, changes: 0 },
+      { filename: "docs/new.md", previous_filename: "  ", status: "renamed", additions: 0, deletions: 0, changes: 0 },
+      { filename: "docs/new.md", previous_filename: 42, status: "renamed", additions: 0, deletions: 0, changes: 0 },
+    ]) {
+      const api = automergeApi();
+      withFiles(api, [file]);
+      const result = await scheduleAutomergeForPr(scheduleInput(api));
+      expect(result).toEqual({ scheduled: false });
+      expect(api.calls).not.toContain("scheduleAutoMerge");
+      expect(api.calls).not.toContain("getRepoFile");
+      expect(cancelCount(api)).toBe(1);
+      expect(api.notes).toHaveLength(1);
+      expect(api.notes[0]).toContain("could not be read");
+    }
+  });
+
+  test("schedule: unresolved evidence stays unreadable even alongside a known settings rename", async () => {
+    const api = automergeApi();
+    withFiles(api, [
+      renameAway,
+      { filename: "docs/new.md", status: "renamed", additions: 0, deletions: 0, changes: 0 },
+    ]);
+    const result = await scheduleAutomergeForPr(scheduleInput(api));
+    expect(result).toEqual({ scheduled: false });
+    expect(cancelCount(api)).toBe(1);
+    expect(api.notes).toHaveLength(1);
+    expect(api.notes[0]).toContain("could not be read");
+    expect(api.notes[0]).not.toContain("changes the repository settings file");
+  });
+
+  test("schedule: successful empty lists and thrown reads keep their existing outcomes", async () => {
+    const emptyApi = automergeApi();
+    withFiles(emptyApi, []);
+    expect(await scheduleAutomergeForPr(scheduleInput(emptyApi))).toEqual({ scheduled: true });
+
+    const api = automergeApi();
+    api.getPRFiles = async () => {
+      api.calls.push("getPRFiles");
+      throw new Error("forge down");
+    };
+    const result = await scheduleAutomergeForPr(scheduleInput(api));
+    expect(result).toEqual({ scheduled: false });
+    expect(cancelCount(api)).toBe(1);
+    expect(api.notes).toHaveLength(1);
+    expect(api.notes[0]).toContain("could not be read");
+  });
+
+  test("schedule: owner denial wins over a readable settings rename", async () => {
+    const api = automergeApi();
+    withFiles(api, [renameAway]);
+    const result = await scheduleAutomergeForPr(
+      scheduleInput(api, { ownerLoad: { state: "invalid", error: "bad owner file" }, ownerRequired: false })
+    );
+    expect(result).toEqual({ scheduled: false });
+    expect(cancelCount(api)).toBe(1);
+    expect(api.notes).toHaveLength(1);
+    expect(api.notes[0]).toContain("did not start work");
+    expect(api.notes[0]).not.toContain("changes the repository settings file");
+  });
+
+  test("schedule: unresolved evidence posts the unreadable note even when the owner is denied", async () => {
+    const api = automergeApi();
+    withFiles(api, [{ filename: "docs/new.md", status: "renamed", additions: 0, deletions: 0, changes: 0 }]);
+    const result = await scheduleAutomergeForPr(
+      scheduleInput(api, { ownerLoad: { state: "invalid", error: "bad owner file" }, ownerRequired: false })
+    );
+    expect(result).toEqual({ scheduled: false });
+    expect(cancelCount(api)).toBe(1);
+    expect(api.notes).toHaveLength(1);
+    expect(api.notes[0]).toContain("could not be read");
+    expect(api.notes[0]).not.toContain("did not start work");
+  });
+
+  test("schedule: the owner-config repository rule wins over a settings rename", async () => {
+    const api = automergeApi();
+    withFiles(api, [renameTo]);
+    const result = await scheduleAutomergeForPr(
+      scheduleInput(api, { repo: ".jumi", automergeRepos: ["kirmanak/.jumi"] })
+    );
+    expect(result).toEqual({ scheduled: false });
+    expect(cancelCount(api)).toBe(1);
+    expect(api.notes).toHaveLength(1);
+    expect(api.notes[0]).toContain("owner settings repository");
+    expect(api.notes[0]).not.toContain("changes the repository settings file");
+  });
+
+  test("schedule: a failed cancellation is logged once and the settings note still posts", async () => {
+    const api = automergeApi();
+    const logs: string[] = [];
+    withFiles(api, [renameAway]);
+    api.cancelAutoMerge = async () => {
+      api.calls.push("cancelAutoMerge");
+      throw new Error("cancel boom");
+    };
+    const result = await scheduleAutomergeForPr(scheduleInput(api, { log: (m: string) => logs.push(m) }));
+    expect(result).toEqual({ scheduled: false });
+    expect(cancelCount(api)).toBe(1);
+    expect(logs.some((m) => m.includes("cancel failed"))).toBe(true);
+    expect(api.notes).toHaveLength(1);
+    expect(api.notes[0]).toContain("changes the repository settings file");
+  });
+
+  test("schedule: fresh evidence on a later evaluation schedules after an unresolved rename", async () => {
+    const api = automergeApi();
+    let current: unknown = [{ filename: "docs/new.md", status: "renamed", additions: 0, deletions: 0, changes: 0 }];
+    withFiles(api, current);
+    (api as unknown as Record<string, unknown>)["getPRFiles"] = async () => {
+      api.calls.push("getPRFiles");
+      return current;
+    };
+    expect(await scheduleAutomergeForPr(scheduleInput(api))).toEqual({ scheduled: false });
+    expect(api.notes[0]).toContain("could not be read");
+    current = [{ filename: "src/app.ts", status: "modified", additions: 1, deletions: 0, changes: 1 }];
+    expect(await scheduleAutomergeForPr(scheduleInput(api))).toEqual({ scheduled: true });
+    expect(api.calls).toContain("scheduleAutoMerge");
+    expect(cancelCount(api)).toBe(1);
+  });
+
+  test("restore: a GitHub rename to the settings file cancels with the edit note, like the plain edit control", async () => {
+    for (const files of [
+      [renameTo],
+      [{ filename: ".jumi.yml", status: "modified", additions: 2, deletions: 0, changes: 2 }],
+    ]) {
+      const api = automergeApi();
+      withFiles(api, files);
+      await ensureAutomergeAfterPush(restoreRenameInput(api));
+      expect(api.calls).not.toContain("scheduleAutoMerge");
+      expect(cancelCount(api)).toBe(1);
+      expect(api.notes).toHaveLength(1);
+      expect(api.notes[0]).toContain("cancelled");
+      expect(api.notes[0]).toContain(".jumi.yml");
+    }
+  });
+
+  test("restore: a GitHub rename away from the settings file (adapter output) cancels with the edit note", async () => {
+    const api = automergeApi();
+    withFiles(api, await githubAdapterFiles([renameAway]));
+    await ensureAutomergeAfterPush(restoreRenameInput(api));
+    expect(api.calls).not.toContain("scheduleAutoMerge");
+    expect(cancelCount(api)).toBe(1);
+    expect(api.notes).toHaveLength(1);
+    expect(api.notes[0]).toContain("cancelled");
+    expect(api.notes[0]).toContain(".jumi.yml");
+  });
+
+  test("restore: a destination-only rename to the settings file is readable settings evidence", async () => {
+    const api = automergeApi();
+    withFiles(
+      api,
+      await giteaAdapterFiles([{ filename: ".jumi.yml", status: "renamed", additions: 0, deletions: 0, changes: 0 }])
+    );
+    await ensureAutomergeAfterPush(restoreRenameInput(api));
+    expect(cancelCount(api)).toBe(1);
+    expect(api.notes).toHaveLength(1);
+    expect(api.notes[0]).toContain("cancelled");
+  });
+
+  test("restore: an unrelated rename with two known paths restores as ordinary evidence", async () => {
+    const api = automergeApi();
+    withFiles(api, [
+      {
+        filename: "docs/new.md",
+        previous_filename: "docs/old.md",
+        status: "renamed",
+        additions: 0,
+        deletions: 0,
+        changes: 0,
+      },
+    ]);
+    api.getPR = async (_o: string, _r: string, index: number) => {
+      api.calls.push("getPR");
+      return makePR({ number: index });
+    };
+    api.getRepo = async () => {
+      api.calls.push("getRepo");
+      return {
+        name: "demo",
+        full_name: "kirmanak/demo",
+        html_url: "https://github.com/kirmanak/demo",
+        clone_url: "https://github.com/kirmanak/demo.git",
+        default_branch: "main",
+        owner: { login: "kirmanak" },
+        allowAutoMerge: true,
+        allowSquashMerge: true,
+      };
+    };
+    await ensureAutomergeAfterPush(restoreRenameInput(api));
+    expect(api.calls).toContain("scheduleAutoMerge");
+    expect(cancelCount(api)).toBe(0);
+    expect(api.notes).toEqual([]);
+  });
+
+  test("restore: unresolved evidence cancels once, stays silent, and skips the strict-refresh exception", async () => {
+    const api = automergeApi();
+    withFiles(api, [{ filename: "docs/new.md", status: "renamed", additions: 0, deletions: 0, changes: 0 }]);
+    api.getPR = async (_o: string, _r: string, index: number) => {
+      api.calls.push("getPR");
+      return {
+        ...makePR({ number: index }),
+        autoMergeEnabled: true,
+        autoMergeEnabledBy: { login: "alice", type: "User" },
+      };
+    };
+    await ensureAutomergeAfterPush(restoreRenameInput(api, { strictRefreshMergeOnly: true }));
+    expect(api.calls).not.toContain("scheduleAutoMerge");
+    expect(cancelCount(api)).toBe(1);
+    expect(api.notes).toEqual([]);
+  });
+
+  test("restore: unresolved evidence keeps the owner-denial note when the owner is denied", async () => {
+    const api = automergeApi();
+    withFiles(api, [{ filename: "docs/new.md", status: "renamed", additions: 0, deletions: 0, changes: 0 }]);
+    await ensureAutomergeAfterPush(
+      restoreRenameInput(api, { ownerLoad: { state: "invalid", error: "bad owner file" }, ownerRequired: false })
+    );
+    expect(cancelCount(api)).toBe(1);
+    expect(api.notes).toHaveLength(1);
+    expect(api.notes[0]).toContain("did not start work");
+  });
+
+  test("restore: a previously unarmed GitHub pull returns silently before any file read", async () => {
+    for (const files of [
+      [renameAway],
+      [{ filename: "docs/new.md", status: "renamed", additions: 0, deletions: 0, changes: 0 }],
+    ]) {
+      const api = automergeApi();
+      withFiles(api, files);
+      await ensureAutomergeAfterPush(restoreRenameInput(api, { wasScheduled: false }));
+      expect(api.calls).toEqual([]);
+      expect(api.notes).toEqual([]);
+    }
+  });
+
+  test("restore: the owner-config repository rule wins over a settings rename before the strict-refresh check", async () => {
+    const api = automergeApi();
+    withFiles(api, [renameAway]);
+    await ensureAutomergeAfterPush(
+      restoreRenameInput(api, {
+        repo: ".jumi",
+        automergeRepos: ["kirmanak/.jumi"],
+        strictRefreshMergeOnly: true,
+      })
+    );
+    expect(api.calls).not.toContain("scheduleAutoMerge");
+    expect(cancelCount(api)).toBe(1);
+    expect(api.notes).toEqual([]);
+  });
+
+  test("restore: Gitea posts the settings note only on confirmed removal of a rename-away schedule", async () => {
+    const removedApi = automergeApi();
+    withFiles(removedApi, [renameAway]);
+    removedApi.cancelAutoMerge = async () => {
+      removedApi.calls.push("cancelAutoMerge");
+      return true;
+    };
+    await ensureAutomergeAfterPush(restoreRenameInput(removedApi, { forgeKind: "gitea", wasScheduled: false }));
+    expect(cancelCount(removedApi)).toBe(1);
+    expect(removedApi.notes).toHaveLength(1);
+    expect(removedApi.notes[0]).toContain("cancelled");
+
+    const absentApi = automergeApi();
+    withFiles(absentApi, [renameAway]);
+    absentApi.cancelAutoMerge = async () => {
+      absentApi.calls.push("cancelAutoMerge");
+      return false;
+    };
+    await ensureAutomergeAfterPush(restoreRenameInput(absentApi, { forgeKind: "gitea", wasScheduled: false }));
+    expect(cancelCount(absentApi)).toBe(1);
+    expect(absentApi.notes).toEqual([]);
+  });
+
+  test("restore: a failed Gitea cancellation for a settings rename stays silent and is logged", async () => {
+    const api = automergeApi();
+    const logs: string[] = [];
+    withFiles(api, [renameAway]);
+    api.cancelAutoMerge = async () => {
+      api.calls.push("cancelAutoMerge");
+      throw new Error("cancel boom");
+    };
+    await ensureAutomergeAfterPush(
+      restoreRenameInput(api, { forgeKind: "gitea", wasScheduled: false, log: (m: string) => logs.push(m) })
+    );
+    expect(cancelCount(api)).toBe(1);
+    expect(api.notes).toEqual([]);
+    expect(logs.some((m) => m.includes("cancel failed"))).toBe(true);
+  });
+
+  test("restore: fresh evidence on a later evaluation handles a settings rename after an unresolved one", async () => {
+    const api = automergeApi();
+    let current: unknown = [{ filename: "docs/new.md", status: "renamed", additions: 0, deletions: 0, changes: 0 }];
+    (api as unknown as Record<string, unknown>)["getPRFiles"] = async () => {
+      api.calls.push("getPRFiles");
+      return current;
+    };
+    await ensureAutomergeAfterPush(restoreRenameInput(api));
+    expect(cancelCount(api)).toBe(1);
+    expect(api.notes).toEqual([]);
+    current = [renameAway];
+    await ensureAutomergeAfterPush(restoreRenameInput(api));
+    expect(cancelCount(api)).toBe(2);
+    expect(api.notes).toHaveLength(1);
+    expect(api.notes[0]).toContain("cancelled");
   });
 });
 

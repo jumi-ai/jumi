@@ -8,6 +8,7 @@ import {
   prBaseRefOf,
   resolveLabelNames,
 } from "./automerge_decision.ts";
+import { classifyAutomergeFileEvidence } from "./automerge_file_evidence.ts";
 import { shouldPreservePersonsGiteaNoAutomergeSchedule } from "./automerge_gitea_preserve.ts";
 import { excludedFilenames, isAutomergeLabelAdmitted, isAutomergeOptedIn } from "./automerge_label_admission.ts";
 import {
@@ -23,6 +24,7 @@ import {
   unverifiedIssueOptOutNote,
   unverifiedIssuePreferenceNote,
 } from "./automerge_open.ts";
+import { type CancelAutomergeAfterPiPushInput, cancelAutomergeForPiPush } from "./automerge_pi_cancel.ts";
 import { postReviewLastTurnNote, type ReviewLastSlotCarrying, reviewLastTurnBlocked } from "./automerge_review_last.ts";
 import { shouldPreservePersonsSettingsSchedule } from "./automerge_settings_preserve.ts";
 import { branchRequiresReviewCheck, JUMI_REVIEW_CONTEXT } from "./ci.ts";
@@ -48,7 +50,6 @@ import {
   isOwnerFileUnreadableError,
   isRepoUnreadableMergedLoad,
   isReviewLastEnabled,
-  prTouchesRepoSettings,
   REPO_SETTINGS_PATH,
   type RepoSettingsLoad,
   repoMode,
@@ -740,7 +741,10 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
   }
 
   const files = await loadPrFiles(api, input.owner, input.repo, input.prNumber, log);
-  if (files === undefined) {
+  const evidence = files === undefined ? undefined : classifyAutomergeFileEvidence(files);
+  // Unresolved rename evidence is unreadable evidence: refuse, cancel once,
+  // and post the unreadable-files note exactly like a failed file read.
+  if (files === undefined || evidence?.unreadable) {
     await cancelForUnreadableFiles(api, input.owner, input.repo, input.prNumber, log);
     log(`automerge pull files unreadable for ${input.owner}/${input.repo}#${input.prNumber}: failing closed`);
     await postAutomergeNote(
@@ -753,7 +757,14 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
     );
     return { scheduled: false };
   }
-  if (prTouchesRepoSettings(files)) {
+  // Plain settings edits keep their existing early note with no
+  // cancellation. A settings rename (alone or alongside a plain touch)
+  // falls through to the owner gate: its policy half already denies a
+  // root `.jumi.yml` at either end of a rename with one cancellation and
+  // the settings-change note, after owner denial and the owner-config
+  // repository rule. Both use the shared `normalizePolicyPath`, so there
+  // is no separate settings-rename block here.
+  if (evidence?.hasPlainSettingsTouch && !evidence?.hasSettingsRename) {
     log(`automerge skipped for ${input.owner}/${input.repo}#${input.prNumber}: pull changes ${REPO_SETTINGS_PATH}`);
     await postAutomergeNote(api, input.owner, input.repo, input.prNumber, input.botUsername, touchedSettingsNote());
     return { scheduled: false };
@@ -1296,6 +1307,15 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
   // further forge calls.
   if (forgeCapabilities(input.forgeKind).readableAutoMergeSchedule && !input.wasScheduled) return;
   const files = await loadPrFiles(noteApi, input.owner, input.repo, input.prNumber, log);
+  const evidence = files === undefined ? undefined : classifyAutomergeFileEvidence(files);
+  // Unresolved rename evidence takes the unreadable-files path inside
+  // `applyRestoreFileGates` (owner-denial note when applicable, otherwise
+  // silent, one cancellation, no strict-refresh exception). Fresh evidence
+  // is read on a later normal evaluation; nothing is latched here.
+  const readableFiles = files === undefined || evidence?.unreadable ? undefined : files;
+  if (evidence?.unreadable) {
+    log(`automerge pull files unreadable for ${input.owner}/${input.repo}#${input.prNumber}: failing closed`);
+  }
   if (
     await applyRestoreFileGates({
       api: noteApi,
@@ -1303,15 +1323,16 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
       repo: input.repo,
       prNumber: input.prNumber,
       botUsername: input.botUsername,
-      files: files as Array<{ filename: string; previous_filename?: string }> | undefined,
+      files: readableFiles as Array<{ filename: string; previous_filename?: string }> | undefined,
       gate: input,
       log,
     })
   )
     return;
   // `applyRestoreFileGates` above returns true for unreadable files, so
-  // `files` is defined from here on.
-  if (prTouchesRepoSettings(files as Array<{ filename: string; previous_filename?: string }>)) {
+  // `files` is defined from here on. Settings renames (to or from the root
+  // settings file) are handled exactly like plain settings edits below.
+  if (evidence?.touchesSettings) {
     if (forgeCapabilities(input.forgeKind).readableAutoMergeSchedule) {
       if (input.strictRefreshMergeOnly === true) {
         const preserve = await shouldPreservePersonsSettingsSchedule({
@@ -1725,6 +1746,43 @@ export async function readAutomergeScheduled(
   } catch {
     return false;
   }
+}
+
+function cancelledOwnerConfigForPushNote(): string {
+  return (
+    `Jumi cancelled the auto-merge schedule on this pull request because it is in the owner settings repository. ` +
+    `A person needs to merge.`
+  );
+}
+
+function cancelledExcludedFilesForPushNote(excludedFiles: readonly string[]): string {
+  const names = [...new Set(excludedFiles)];
+  const tail = formatExcludedFileList(names);
+  const filesWord = names.length === 1 ? "file" : "files";
+  const verb = names.length === 1 ? "matches" : "match";
+  return (
+    `Jumi cancelled the auto-merge schedule on this pull request because ${names.length} changed ${filesWord} ${verb} ` +
+    `\`.jumi.yml\` \`review_exclude\`: ${tail}. A person needs to merge.`
+  );
+}
+
+/**
+ * Cancellation-only post-push file-policy check for Pi follow-up and conflict
+ * publication (jumi#1596): never schedules or restores, and posts a
+ * reason-specific sticky only for a known file veto the forge confirmed removed.
+ */
+export async function cancelAutomergeAfterPiPush(input: CancelAutomergeAfterPiPushInput): Promise<void> {
+  await cancelAutomergeForPiPush(input, {
+    postFileVetoNote: async (veto) => {
+      const body =
+        veto.kind === "owner-config"
+          ? cancelledOwnerConfigForPushNote()
+          : veto.kind === "settings"
+            ? cancelledSettingsNote()
+            : cancelledExcludedFilesForPushNote(veto.files);
+      await postAutomergeNote(input.api, input.owner, input.repo, input.prNumber, input.botUsername, body, input.log);
+    },
+  });
 }
 
 export interface PushWithAutomergeRestoreInput extends ReviewLastSlotCarrying {

@@ -36,7 +36,7 @@ export async function runNoChangesContinuation(deps: {
   const firstEscalation = first.getEscalation();
   const firstResponses = first.getFindingResponses();
   const mergeFirstTurn = (continuedReason: string | undefined): WorkerResultStore => {
-    const merged = new WorkerResultStore();
+    const merged = new WorkerResultStore(first.escalationGuard);
     const restore = (result: { ok: boolean }, label: string) => {
       if (!result.ok) deps.log(`worker result: no_changes continuation restore failed for ${label}`);
     };
