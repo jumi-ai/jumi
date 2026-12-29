@@ -206,6 +206,8 @@ export async function tryPublishPiCarry(opts: {
   automergeEnabled?: boolean;
   trustedSenderLogins?: readonly string[];
   skipLatches?: SkipLatchStore;
+  escalationClaims?: import("./review_escalations.ts").EscalationClaimStore;
+  reviewJobId?: number;
   ciChecks?: CiCheckSummary[];
   ciPendingOptional?: readonly string[];
   forgeKind?: string;
@@ -257,6 +259,8 @@ export async function tryPublishPiCarry(opts: {
     previousFindings: carry.findings,
     changedFiles: opts.pullFiles,
     skipLatches: opts.skipLatches ?? skipLatchesFor({ home: opts.home }),
+    ...(opts.escalationClaims ? { escalationClaims: opts.escalationClaims } : {}),
+    ...(opts.reviewJobId != null ? { reviewJobId: opts.reviewJobId } : {}),
     home: opts.home,
     logger: log,
     ...(opts.forgeKind ? { forgeKind: opts.forgeKind } : {}),

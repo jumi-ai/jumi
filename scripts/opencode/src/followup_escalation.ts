@@ -1,12 +1,13 @@
 // Legacy red-CI escalation branch for a follow-up that left the tree clean.
 // Extracted from `followup.ts` to keep the file-size ratchet green. A worker
 // escalation naming a currently unhandled failing check skips the rerun and
-// the `stuck:` latch for that check only, records the escalation, marks only
-// that check handled, and queues one same-head `followup-body` review. Any
-// other unhandled red check on the same head still goes through today's
-// rerun/stuck handling in the same round. An escalation naming no unhandled
-// failure is ignored so the round falls through to today's rerun/stuck
-// handling.
+// the `stuck:` latch for that check only, admits one durable claim bound to
+// one same-head `followup-body` review in the shared job ledger, and marks
+// only that check covered. Any other unhandled red check on the same head
+// still goes through today's rerun/stuck handling in the same round. An
+// escalation naming no unhandled failure is ignored so the round falls
+// through to today's rerun/stuck handling, and a refused admission adds no
+// coverage or announcement and leaves every red check on that normal path.
 
 import { type FailedCheck, recordCiHandled } from "./ci.ts";
 import {
@@ -17,6 +18,7 @@ import {
   recordEscalation,
   removeEscalation,
 } from "./ci_escalation.ts";
+import { admitEscalationWithRetry, type WorkerEscalationFence } from "./review_escalations.ts";
 import type { SkipLatchStore } from "./skip_latches.ts";
 
 export interface FollowupEscalationInput {
@@ -32,6 +34,8 @@ export interface FollowupEscalationInput {
   sha: string;
   prUpdatedAt?: string;
   reviewQueue: EscalationReviewQueue | undefined;
+  fence?: WorkerEscalationFence | undefined;
+  excludedHandledChecks?: Set<string> | undefined;
   latches: SkipLatchStore;
   redact: (value: string) => string;
   log: (message: string) => void;
@@ -59,12 +63,12 @@ export interface EscalatedRedCiOutcome {
 }
 
 /**
- * Run the escalation branch. Records the escalation and queues the review,
- * then reports the checks still needing rerun/stuck handling. When the
- * escalation covers every red check the sticky/teardown run here and the
- * caller returns `no-changes`; when other red checks remain, the caller
- * continues with rerun/stuck handling for `remaining` and prepends
- * `escalationSticky` to its own sticky.
+ * Run the escalation branch. Admits the durable claim and the same-head
+ * review together under the worker fence, then reports the checks still
+ * needing rerun/stuck handling. When the escalation covers every red check
+ * the sticky/teardown run here and the caller returns `no-changes`; when
+ * other red checks remain, the caller continues with rerun/stuck handling for
+ * `remaining` and prepends `escalationSticky` to its own sticky.
  */
 export async function tryHandleEscalatedRedCi(input: FollowupEscalationInput): Promise<EscalatedRedCiOutcome> {
   const { redChecks, escalation, isCleanBaseMergeOnly } = input;
@@ -79,6 +83,47 @@ export async function tryHandleEscalatedRedCi(input: FollowupEscalationInput): P
   }
   input.log(`worker result: escalate from tool for ${escalation.check}`);
   const redactedEscalation = input.redact(escalation.reason);
+  const claimStore = input.reviewQueue?.escalations;
+  if (claimStore) {
+    if (!input.fence) throw new Error("escalation admission requires the current worker lease fence");
+    const admission = await admitEscalationWithRetry(
+      claimStore,
+      {
+        fence: input.fence,
+        owner: input.owner,
+        repo: input.repo,
+        prNumber: input.prNumber,
+        issueNumber: input.issueNumber,
+        headSha: input.headSha,
+        check: escalation.check,
+        reason: redactedEscalation,
+        ...(input.prUpdatedAt ? { prUpdatedAt: input.prUpdatedAt } : {}),
+      },
+      input.log
+    );
+    if (admission.status === "refused") {
+      input.log(
+        `escalation for \`${escalation.check}\` refused (${admission.why}): ${admission.message}; using normal red-CI handling`
+      );
+      return { escalated: false, remaining: [...redChecks] };
+    }
+    input.excludedHandledChecks?.add(admission.check.trim());
+    await input.refreshBody();
+    await input.refreshTitle();
+    const escalationSticky = buildEscalationSticky(admission.check, admission.reason);
+    const remaining = redChecks.filter((check) => !matched.includes(check));
+    if (remaining.length > 0) {
+      const rest = remaining.map((check) => `\`${check.name}\``).join(", ");
+      input.log(
+        `escalation covers \`${admission.check}\`; ${remaining.length} other red check(s) (${rest}) still need rerun/stuck handling`
+      );
+      return { escalated: true, remaining, escalationSticky };
+    }
+    await input.sticky(escalationSticky, input.prNumber);
+    await input.recordAttempt(input.sha);
+    await input.destroyWorkspace();
+    return { escalated: true, remaining: [] as FailedCheck[], escalationSticky };
+  }
   const refreshedUpdatedAt = await input.refreshBody();
   await input.refreshTitle();
   const prUpdatedAt = refreshedUpdatedAt ?? input.prUpdatedAt;
@@ -93,10 +138,6 @@ export async function tryHandleEscalatedRedCi(input: FollowupEscalationInput): P
     reason: redactedEscalation,
     skipLatches: input.latches,
   });
-  // Fail closed: the stored escalation alone suppresses future CI wakes
-  // for this check (snapshot filters unhandled by stored escalations), so
-  // a lost queue write must not leave it behind. Remove it best-effort
-  // before surfacing the enqueue failure so the next round retries.
   try {
     await queueEscalationReview(
       input.reviewQueue,

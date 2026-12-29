@@ -5,6 +5,11 @@
 
 import { CI_FAILED_REASON, type CiFollowUpState, parseCiState } from "./ci.ts";
 import { BODY_ONLY_REVIEW_ACTION } from "./review.ts";
+import {
+  bypassCiFailedForAdmittedReview,
+  type EscalationClaimRecord,
+  type EscalationClaimStore,
+} from "./review_escalations.ts";
 import type { SkipLatchKey, SkipLatchStore } from "./skip_latches.ts";
 import { skipLatchesFor } from "./skip_latches.ts";
 import type { ReviewJob } from "./types.ts";
@@ -233,13 +238,13 @@ function resolveRejectedEscalationBypass(input: {
   });
 }
 
-/** Red-CI bypass decision for one `CI failed` skip. Returns the parent note
- * and check to record when a stored escalation for this head names a
- * currently failing check, else undefined. Short-circuits before any latch
- * read unless the action and reason are already the bypass shape, so a bare
- * body-only action never bypasses the gate. */
+/** Red-CI bypass decision for one `CI failed` skip. Only the review row's
+ * own admitted escalation claim, matched by repository, pull, head and
+ * check while that check fails on the live head, may bypass. A coverage read
+ * error propagates so the caller retries without consuming the review. */
 export async function bypassCiFailedForReviewIfEscalated(input: {
-  home?: string;
+  escalationClaims?: EscalationClaimStore;
+  reviewJobId?: number;
   owner: string;
   repo: string;
   prNumber: number;
@@ -247,12 +252,22 @@ export async function bypassCiFailedForReviewIfEscalated(input: {
   failedNames: readonly string[];
   action: string | undefined;
   skipReason: string | undefined;
-  skipLatches?: SkipLatchStore;
-}): Promise<{ note: string; check: string } | undefined> {
-  if (input.action !== BODY_ONLY_REVIEW_ACTION || input.skipReason !== CI_FAILED_REASON) return undefined;
-  const esc = await loadEscalationForCiSkip(input);
-  if (esc === undefined || !shouldBypassCiFailedForReview(input.action, input.skipReason, esc)) return undefined;
-  return { note: escalationReviewNote(esc), check: esc.check };
+}): Promise<{ note: string; check: string; reason: string; claim: EscalationClaimRecord } | undefined> {
+  const claim = await bypassCiFailedForAdmittedReview({
+    store: input.escalationClaims,
+    reviewJobId: input.reviewJobId,
+    owner: input.owner,
+    repo: input.repo,
+    prNumber: input.prNumber,
+    headSha: input.headSha,
+    failedNames: input.failedNames,
+    action: input.action,
+    skipReason: input.skipReason,
+    bodyOnlyAction: BODY_ONLY_REVIEW_ACTION,
+    ciFailedReason: CI_FAILED_REASON,
+  });
+  if (!claim) return undefined;
+  return { note: escalationReviewNote(claim), check: claim.check, reason: claim.reason, claim };
 }
 
 /** Effective verdict with the escalated red-CI bypass folded in. Keeps the
@@ -311,33 +326,6 @@ export function selectEffectiveVerdictWithEscalationBypass(input: {
   return { rejectedBypass, state: "success", description: input.publishedSuccessDescription, incomplete: false };
 }
 
-/** Stored escalation for this head naming a currently failing check, if any. Fails closed. */
-async function loadEscalationForCiSkip(input: {
-  home?: string;
-  owner: string;
-  repo: string;
-  prNumber: number;
-  headSha: string;
-  failedNames: readonly string[];
-  skipLatches?: SkipLatchStore;
-}): Promise<CiEscalation | undefined> {
-  if (!input.home) return undefined;
-  try {
-    const store = skipLatchesFor({
-      home: input.home,
-      ...(input.skipLatches ? { skipLatches: input.skipLatches } : {}),
-    });
-    const stored = await escalationsForHead(
-      store,
-      { owner: input.owner, repo: input.repo, issueNumber: input.prNumber },
-      input.headSha
-    );
-    return escalationMatchingChecks(stored, input.failedNames);
-  } catch {
-    return undefined;
-  }
-}
-
 /**
  * Whether a red-CI skip must not apply. The body-only re-review runs
  * despite CI failed only when a stored escalation for this head names a
@@ -355,6 +343,7 @@ export function shouldBypassCiFailedForReview(
 
 export interface EscalationReviewQueue {
   enqueue(job: ReviewJob): Promise<unknown> | unknown;
+  escalations?: EscalationClaimStore;
 }
 
 /**

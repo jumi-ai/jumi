@@ -549,6 +549,9 @@ export interface ImplementOptions extends PickupPolicy {
     | "recordSharedFailures"
     | "recordFindingResponse"
   >;
+  /** Shared-ledger escalation claims and the current worker lease/generation fence. */
+  escalationClaims?: import("./review_escalations.ts").EscalationClaimStore;
+  escalationFence?: import("./review_escalations.ts").WorkerEscalationFence;
   /** Board sit ledger for hold-settlement clears. Unset keeps legacy no-clear behaviour in tests. */
   sits?: import("./router_sits.ts").RouterSitStore;
 }

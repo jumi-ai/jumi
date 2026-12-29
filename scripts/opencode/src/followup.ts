@@ -2571,6 +2571,10 @@ export async function implementFollowUp(
   }
   // Per-wake decision inputs, gathered once. The single `.jumi.yml` read is
   // `settingsSnapshot` above; every input below comes from `snapshot.*`.
+  const escalationClaims =
+    opts.escalationClaims ??
+    (opts.reviewQueue as { escalations?: import("./review_escalations.ts").EscalationClaimStore } | undefined)
+      ?.escalations;
   const snapshot = await buildFollowUpSnapshot(
     {
       owner,
@@ -2592,10 +2596,12 @@ export async function implementFollowUp(
       },
       settings: settingsSnapshot,
       skipLatches: latches,
+      ...(escalationClaims ? { escalationClaims } : {}),
       ...(opts.reviewTrust ? { trust: reviewTrustForPr(opts, owner, repo, pr.number, pr.head.sha, log) } : {}),
     },
     { api: opts.api, log, sleep: opts.sleep ?? sleep, now }
   );
+  const excludedCiHandling = new Set<string>(snapshot.ciCoveredCheckNames ?? []);
   const pendingItems = snapshot.items;
   const pendingTriggerBody = snapshot.pendingTriggerBody;
   const pendingLastReview = snapshot.pendingLastReview;
@@ -3019,7 +3025,7 @@ export async function implementFollowUp(
       issueNumber,
       prNumber: pr.number,
       sha: pr.head.sha,
-      checks: ci.failed,
+      checks: ci.failed.filter((check) => !excludedCiHandling.has(check.name.trim())),
       now,
       skipLatches: latches,
     });
@@ -3915,7 +3921,10 @@ export async function implementFollowUp(
             prNumber: pr.number,
             headSha: pr.head.sha,
             sha: sha || pr.head.sha,
+            prUpdatedAt: pr.updated_at,
             reviewQueue: opts.reviewQueue,
+            fence: opts.escalationFence,
+            excludedHandledChecks: excludedCiHandling,
             latches,
             redact: (value) => redactGitSecrets(value, workerPublishSecrets(loop.auth.token, secretChain)),
             log,

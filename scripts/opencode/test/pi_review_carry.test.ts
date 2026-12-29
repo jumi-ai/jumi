@@ -4,10 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { recordEscalation } from "../src/ci_escalation.ts";
 import { makeReviewApi } from "../src/forge_fake.ts";
 import { type PiJobSeams, runPiReviewJob } from "../src/pi_jobs.ts";
 import type { ReviewApi } from "../src/ports.ts";
+import { MemoryReviewJobStore, WORKER_JOB_KINDS } from "../src/review_jobs.ts";
+import { makeIssueJob } from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
 
 const MARKER = "<!-- jumi-review:o/r#7 -->";
@@ -527,22 +528,29 @@ describe("pi review carry", () => {
         bodies,
         commitStatuses: [{ id: 1, context: "build", status: "failure" }],
       });
-      await recordEscalation({
-        home: dir,
+      const store = new MemoryReviewJobStore();
+      await store.enqueueIssue(makeIssueJob({ owner: "o", repo: "r", issueNumber: 7, prNumber: 7, headSha: head }));
+      const workerRow = await store.lease("worker-1", 60_000, new Date(), WORKER_JOB_KINDS);
+      if (!workerRow) throw new Error("expected worker lease");
+      const admitted = await store.escalations.admitEscalationReview({
+        fence: { jobId: workerRow.id, leasedBy: "worker-1", generation: 0 },
         owner: "o",
         repo: "r",
-        issueNumber: 7,
         prNumber: 7,
-        sha: head,
+        issueNumber: 7,
+        headSha: head,
         check: "build",
         reason: "upstream Koin crash; hold or pin 2.4.21",
       });
+      if (admitted.status !== "admitted") throw new Error(`expected admission, got ${admitted.why}`);
       const result = await runPiReviewJob({
         owner: "o",
         repo: "r",
         prNumber: 7,
         headSha: head,
         action: "followup-body",
+        escalationClaims: store.escalations,
+        reviewJobId: admitted.reviewJobId,
         config: { workdir: dir, home: dir, giteaUrl: "https://gitea.example", giteaToken: "t", botUsername: "jumi" },
         api,
         logger: () => undefined,
