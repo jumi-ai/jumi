@@ -114,7 +114,7 @@ export function piWorkerPrompt(
     return (
       `${header}${pr} Address the follow-up feedback below in the worktree. ` +
       `Do not commit, push, or open pulls; the parent owns releases. ` +
-      `Use jumi_no_changes when the tree stays clean. When a failing check cannot be fixed in this repo without narrowing the PR, leave the tree unchanged and call jumi_escalate with the check and a reason citing evidence and maintainer options, plus jumi_set_pr_body.\n${task}${feedback}${taskCheck}` +
+      `Use jumi_no_changes when the tree stays clean. When a failing check cannot be fixed in this repo without narrowing the PR, leave the tree unchanged and call jumi_escalate: copy the exact check name from its heading in the CI section, not a step or a log line. Some failures shown there are already handled, so the section is a guide to spelling, not the list of accepted names. Put details such as the failing step in reason with evidence and maintainer options, and call jumi_set_pr_body.\n${task}${feedback}${taskCheck}` +
       `JUMI_FEEDBACK.md in the worktree holds the same feedback when present; JUMI_CI.md holds the same failing-check log tail when CI is red; read them before editing.`
     );
   }
