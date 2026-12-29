@@ -23,6 +23,16 @@ import { conventionsFromLoad, type RepoSettingsLoad } from "./repo_settings.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import { errorMessage } from "./util/error.ts";
 
+type IssueWorkClockMs = number | (() => number);
+
+function resolveIssueWorkClockMs(value: IssueWorkClockMs): number {
+  return typeof value === "function" ? value() : value;
+}
+
+function lazyIssueWorkDate(nowMs: IssueWorkClockMs): () => Date {
+  return () => new Date(resolveIssueWorkClockMs(nowMs));
+}
+
 interface IssueWorkAdmissionContext {
   store: ReviewJobStore;
   api: Pick<IssueApi, "listOpenPulls"> & { listPulls?: unknown };
@@ -106,6 +116,7 @@ export function bindIssueWorkAdmissionForWorker(
 ): void {
   if (row.kind !== "implement") return;
   const branchPrefix = conventionsFromLoad(settingsLoad).branchPrefix;
+  const limits = effectiveIssueWorkLimits(resolveIssueWorkDeploymentLimits(config), settingsLoad);
   const ctx: IssueWorkAdmissionContext = {
     store,
     api,
@@ -116,7 +127,7 @@ export function bindIssueWorkAdmissionForWorker(
     jobKey: row.jobKey,
     botUsername: config.botUsername,
     ...(branchPrefix !== undefined ? { branchPrefix } : {}),
-    limits: effectiveIssueWorkLimits(resolveIssueWorkDeploymentLimits(config), settingsLoad),
+    limits,
     modelRunLimit: resolveModelRunLimit(config, {}),
     nowMs,
   };
@@ -124,6 +135,7 @@ export function bindIssueWorkAdmissionForWorker(
     owner: row.owner,
     repo: row.repo,
     issueNumber: row.issueNumber,
+    useInjectedClock: limits.maxOpenPrs != null || limits.maxNewIssuesPerDay != null,
     ensure: async () => admitForContext(ctx),
     markPrOpened: () =>
       store.markIssueWorkPrOpened
@@ -168,7 +180,7 @@ export function disableIssueWorkAdmissionForExistingWork(): void {
 export async function releaseIssueWorkOnLimitWait(opts: {
   store: Pick<ReviewJobStore, "releaseIssueWorkPlaceIfNoModelStart">;
   row: Pick<ReviewJobRecord, "id" | "jobKey" | "kind">;
-  nowMs: number;
+  nowMs: IssueWorkClockMs;
   logger?: (message: string) => void;
 }): Promise<void> {
   if (opts.row.kind !== "implement") return;
@@ -176,7 +188,7 @@ export async function releaseIssueWorkOnLimitWait(opts: {
     await opts.store.releaseIssueWorkPlaceIfNoModelStart?.({
       jobId: opts.row.id,
       jobKey: opts.row.jobKey,
-      now: new Date(opts.nowMs),
+      now: lazyIssueWorkDate(opts.nowMs),
     });
   } catch (err) {
     opts.logger?.(`issue work place release failed ${opts.row.jobKey}: ${errorMessage(err)}`);
@@ -187,7 +199,7 @@ export async function releaseIssueWorkOnLimitWait(opts: {
 export async function settleIssueWorkTerminal(opts: {
   store: Pick<ReviewJobStore, "get" | "releaseIssueWorkPlace">;
   row: Pick<ReviewJobRecord, "id" | "jobKey" | "kind">;
-  nowMs: number;
+  nowMs: IssueWorkClockMs;
   logger?: (message: string) => void;
 }): Promise<void> {
   if (opts.row.kind !== "implement") return;
@@ -202,7 +214,7 @@ export async function settleIssueWorkTerminal(opts: {
     await opts.store.releaseIssueWorkPlace?.({
       jobId: opts.row.id,
       jobKey: opts.row.jobKey,
-      now: new Date(opts.nowMs),
+      now: lazyIssueWorkDate(opts.nowMs),
     });
   } catch (err) {
     opts.logger?.(`issue work place release failed ${opts.row.jobKey}: ${errorMessage(err)}`);
@@ -227,7 +239,7 @@ export async function syncIssueWorkDeploymentForTick(
         maxOpenPrsPerRepo: limits.maxOpenPrsPerRepo ?? null,
         maxNewIssuesPerDay: limits.maxNewIssuesPerDay ?? null,
       },
-      new Date(nowMs())
+      () => new Date(nowMs())
     );
     deploymentSyncCache.set(store, key);
   } catch (err) {

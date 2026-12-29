@@ -1750,7 +1750,7 @@ async function processWorkerTickLeased(
       await releaseIssueWorkOnLimitWait({
         store,
         row,
-        nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+        nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
         logger,
       });
       await settleModelRunLimitWait({
@@ -2027,7 +2027,7 @@ async function processWorkerTickLeased(
     await settleIssueWorkTerminal({
       store,
       row,
-      nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+      nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
       logger,
     });
   }

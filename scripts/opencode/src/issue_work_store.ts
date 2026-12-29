@@ -132,6 +132,14 @@ export type IssueWorkAdmissionResult =
       newIssueCount?: number;
     };
 
+/** A clock instant or a lazy provider evaluated only when a write or wake needs it. */
+export type IssueWorkNow = Date | (() => Date);
+
+function resolveIssueWorkNow(now: IssueWorkNow | undefined): Date {
+  if (now === undefined) return new Date();
+  return typeof now === "function" ? now() : now;
+}
+
 export interface IssueWorkReleaseResult {
   released: boolean;
   woken: number;
@@ -141,15 +149,19 @@ export interface IssueWorkCapacityStore {
   admitIssueWork?(input: IssueWorkAdmissionInput): Promise<IssueWorkAdmissionResult>;
   wakeIssueWorkWaiters?(owner: string, repo: string, now?: Date): Promise<number>;
   markIssueWorkPrOpened?(input: { jobId: number | null; jobKey: string }): Promise<boolean>;
-  releaseIssueWorkPlace?(input: { jobId: number | null; jobKey: string; now?: Date }): Promise<IssueWorkReleaseResult>;
+  releaseIssueWorkPlace?(input: {
+    jobId: number | null;
+    jobKey: string;
+    now?: IssueWorkNow;
+  }): Promise<IssueWorkReleaseResult>;
   releaseIssueWorkPlaceIfNoModelStart?(input: {
     jobId: number | null;
     jobKey: string;
-    now?: Date;
+    now?: IssueWorkNow;
   }): Promise<IssueWorkReleaseResult>;
   syncIssueWorkDeploymentLimits?(
     limits: { maxOpenPrsPerRepo: number | null; maxNewIssuesPerDay: number | null },
-    now?: Date
+    now?: IssueWorkNow
   ): Promise<IssueWorkSyncResult>;
 }
 
@@ -588,7 +600,7 @@ export async function memoryMarkIssueWorkPrOpened(
 
 async function memoryReleaseLocked(
   host: IssueWorkMemoryHost,
-  input: { jobId: number | null; jobKey: string; now: Date },
+  input: { jobId: number | null; jobKey: string; now?: IssueWorkNow },
   onlyWhenNoModelStart: boolean
 ): Promise<IssueWorkReleaseResult> {
   const key = placeKeyOf(input.jobId, input.jobKey);
@@ -602,13 +614,14 @@ async function memoryReleaseLocked(
   }
   host.issueWorkPlaces = host.issueWorkPlaces.filter((p) => p !== place);
   bumpMemoryRepoRevision(host, place.owner, place.repo);
-  const woken = memoryWakeQueuedLocked(host, place.owner, place.repo, input.now.getTime());
+  const chronoNow = resolveIssueWorkNow(input.now).getTime();
+  const woken = memoryWakeQueuedLocked(host, place.owner, place.repo, chronoNow);
   return { released: true, woken };
 }
 
 export async function memoryReleaseIssueWorkPlace(
   host: IssueWorkMemoryHost,
-  input: { jobId: number | null; jobKey: string; now: Date },
+  input: { jobId: number | null; jobKey: string; now?: IssueWorkNow },
   runExclusive: <T>(fn: () => T | Promise<T>) => Promise<T>
 ): Promise<IssueWorkReleaseResult> {
   return runExclusive(() => memoryReleaseLocked(host, input, false));
@@ -616,7 +629,7 @@ export async function memoryReleaseIssueWorkPlace(
 
 export async function memoryReleaseIssueWorkPlaceIfNoModelStart(
   host: IssueWorkMemoryHost,
-  input: { jobId: number | null; jobKey: string; now: Date },
+  input: { jobId: number | null; jobKey: string; now?: IssueWorkNow },
   runExclusive: <T>(fn: () => T | Promise<T>) => Promise<T>
 ): Promise<IssueWorkReleaseResult> {
   return runExclusive(() => memoryReleaseLocked(host, input, true));
@@ -625,7 +638,7 @@ export async function memoryReleaseIssueWorkPlaceIfNoModelStart(
 export async function memorySyncIssueWorkDeploymentLimits(
   host: IssueWorkMemoryHost,
   limits: { maxOpenPrsPerRepo: number | null; maxNewIssuesPerDay: number | null },
-  now: Date,
+  now: IssueWorkNow | undefined,
   runExclusive: <T>(fn: () => T | Promise<T>) => Promise<T>
 ): Promise<IssueWorkSyncResult> {
   return runExclusive(() => {
@@ -648,7 +661,7 @@ export async function memorySyncIssueWorkDeploymentLimits(
       revision: previous.revision + 1,
       recorded: true,
     };
-    const woken = memoryWakeQueuedLocked(host, null, null, now.getTime());
+    const woken = memoryWakeQueuedLocked(host, null, null, resolveIssueWorkNow(now).getTime());
     return { changed: true, woken };
   });
 }
@@ -981,7 +994,7 @@ export async function pgMarkIssueWorkPrOpened(
 
 async function pgReleaseIssueWorkPlaceImpl(
   sql: SqlClient,
-  input: { jobId: number | null; jobKey: string; now: Date },
+  input: { jobId: number | null; jobKey: string; now?: IssueWorkNow },
   onlyWhenNoModelStart: boolean
 ): Promise<IssueWorkReleaseResult> {
   const key = placeKeyOf(input.jobId, input.jobKey);
@@ -1023,7 +1036,7 @@ async function pgReleaseIssueWorkPlaceImpl(
       );
       if (deleted.length === 0) return { released: false, woken: 0 };
       await pgBumpRepoRevision(tx, owner, repo);
-      const woken = await pgWakeQueuedTx(tx, owner, repo, input.now);
+      const woken = await pgWakeQueuedTx(tx, owner, repo, resolveIssueWorkNow(input.now));
       return { released: true, woken };
     });
   } catch (err) {
@@ -1033,14 +1046,14 @@ async function pgReleaseIssueWorkPlaceImpl(
 
 export function pgReleaseIssueWorkPlace(
   sql: SqlClient,
-  input: { jobId: number | null; jobKey: string; now: Date }
+  input: { jobId: number | null; jobKey: string; now?: IssueWorkNow }
 ): Promise<IssueWorkReleaseResult> {
   return pgReleaseIssueWorkPlaceImpl(sql, input, false);
 }
 
 export function pgReleaseIssueWorkPlaceIfNoModelStart(
   sql: SqlClient,
-  input: { jobId: number | null; jobKey: string; now: Date }
+  input: { jobId: number | null; jobKey: string; now?: IssueWorkNow }
 ): Promise<IssueWorkReleaseResult> {
   return pgReleaseIssueWorkPlaceImpl(sql, input, true);
 }
@@ -1048,7 +1061,7 @@ export function pgReleaseIssueWorkPlaceIfNoModelStart(
 export async function pgSyncIssueWorkDeploymentLimits(
   sql: SqlClient,
   limits: { maxOpenPrsPerRepo: number | null; maxNewIssuesPerDay: number | null },
-  now = new Date()
+  now: IssueWorkNow = new Date()
 ): Promise<IssueWorkSyncResult> {
   try {
     return await sql.begin(async (tx) => {
@@ -1078,7 +1091,7 @@ export async function pgSyncIssueWorkDeploymentLimits(
          WHERE id = 1`,
         [limits.maxOpenPrsPerRepo, limits.maxNewIssuesPerDay]
       );
-      const woken = await pgWakeQueuedTx(tx, null, null, now);
+      const woken = await pgWakeQueuedTx(tx, null, null, resolveIssueWorkNow(now));
       return { changed: true, woken };
     });
   } catch (err) {

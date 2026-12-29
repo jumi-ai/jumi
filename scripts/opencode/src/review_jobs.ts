@@ -2933,15 +2933,13 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     issueWorkStore.memoryWakeIssueWorkWaiters(this, owner, repo, now, (fn) => this.locked(fn));
   markIssueWorkPrOpened = (input: { jobId: number | null; jobKey: string }) =>
     issueWorkStore.memoryMarkIssueWorkPrOpened(this, input, (fn) => this.locked(fn));
-  releaseIssueWorkPlace = (input: { jobId: number | null; jobKey: string; now?: Date }) =>
-    issueWorkStore.memoryReleaseIssueWorkPlace(this, { ...input, now: input.now ?? new Date() }, (fn) =>
-      this.locked(fn)
-    );
+  releaseIssueWorkPlace = (input: { jobId: number | null; jobKey: string; now?: issueWorkStore.IssueWorkNow }) =>
+    issueWorkStore.memoryReleaseIssueWorkPlace(this, input, (fn) => this.locked(fn));
   // biome-ignore format: compact durable issue-work adapter
-  releaseIssueWorkPlaceIfNoModelStart = (input: { jobId: number | null; jobKey: string; now?: Date }) => issueWorkStore.memoryReleaseIssueWorkPlaceIfNoModelStart(this, { ...input, now: input.now ?? new Date() }, (fn) => this.locked(fn));
+  releaseIssueWorkPlaceIfNoModelStart = (input: { jobId: number | null; jobKey: string; now?: issueWorkStore.IssueWorkNow }) => issueWorkStore.memoryReleaseIssueWorkPlaceIfNoModelStart(this, input, (fn) => this.locked(fn));
   syncIssueWorkDeploymentLimits = (
     limits: { maxOpenPrsPerRepo: number | null; maxNewIssuesPerDay: number | null },
-    now = new Date()
+    now?: issueWorkStore.IssueWorkNow
   ) => issueWorkStore.memorySyncIssueWorkDeploymentLimits(this, limits, now, (fn) => this.locked(fn));
   recordRunnerQuotaReading = (reading: QuotaReading) => {
     this.quotaReadings.restore(reading);
@@ -6986,13 +6984,16 @@ export class PgReviewJobStore implements ReviewJobStore {
     issueWorkStore.pgWakeIssueWorkWaiters(this.sql, owner, repo, now);
   markIssueWorkPrOpened = (input: { jobId: number | null; jobKey: string }) =>
     issueWorkStore.pgMarkIssueWorkPrOpened(this.sql, input);
-  releaseIssueWorkPlace = (input: { jobId: number | null; jobKey: string; now?: Date }) =>
-    issueWorkStore.pgReleaseIssueWorkPlace(this.sql, { ...input, now: input.now ?? new Date() });
-  releaseIssueWorkPlaceIfNoModelStart = (input: { jobId: number | null; jobKey: string; now?: Date }) =>
-    issueWorkStore.pgReleaseIssueWorkPlaceIfNoModelStart(this.sql, { ...input, now: input.now ?? new Date() });
+  releaseIssueWorkPlace = (input: { jobId: number | null; jobKey: string; now?: issueWorkStore.IssueWorkNow }) =>
+    issueWorkStore.pgReleaseIssueWorkPlace(this.sql, input);
+  releaseIssueWorkPlaceIfNoModelStart = (input: {
+    jobId: number | null;
+    jobKey: string;
+    now?: issueWorkStore.IssueWorkNow;
+  }) => issueWorkStore.pgReleaseIssueWorkPlaceIfNoModelStart(this.sql, input);
   syncIssueWorkDeploymentLimits = (
     limits: { maxOpenPrsPerRepo: number | null; maxNewIssuesPerDay: number | null },
-    now = new Date()
+    now?: issueWorkStore.IssueWorkNow
   ) => issueWorkStore.pgSyncIssueWorkDeploymentLimits(this.sql, limits, now);
   recordRunnerQuotaReading = (reading: QuotaReading) => quotaLedger.pgRecordRunnerQuotaReading(this.sql, reading);
   listRunnerQuotaReadings = () => quotaLedger.pgListRunnerQuotaReadings(this.sql);

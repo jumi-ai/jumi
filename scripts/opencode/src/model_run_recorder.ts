@@ -25,6 +25,8 @@ export interface ActiveIssueWorkState {
   owner: string;
   repo: string;
   issueNumber: number | null;
+  /** Whether admission/records need the injected seam clock (a limit is active). */
+  useInjectedClock: boolean;
   ensure: () => Promise<{ countsAsNewIssue: boolean; existingWork?: boolean }>;
   markPrOpened?: () => Promise<boolean>;
   checked: boolean;
@@ -113,7 +115,8 @@ async function beginModelRun(input?: {
   }
   // Without a limit or API-key accounting the record only timestamps the run;
   // skip the injected seam clock so existing flows keep their clock budget.
-  const nowMs = state.limit != null || apiKey || issueWork ? state.now() : Date.now();
+  const needsClock = state.limit != null || apiKey || issueWork?.useInjectedClock === true;
+  const nowMs = needsClock ? state.now() : Date.now();
   const now = new Date(nowMs);
   let runId: number | null = null;
   if (!lease.admitted || apiKey) {
