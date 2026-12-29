@@ -130,7 +130,12 @@ export interface BranchProtection {
 
 export interface PullFile {
   filename: string;
-  /** Previous path for renames (GitHub `previous_filename`, Gitea future field). */
+  /**
+   * Previous path for renames, preserved verbatim from a nonblank string
+   * `previous_filename` and absent otherwise. Both forges report the
+   * destination in `filename` and, when available, the source in
+   * `previous_filename` with `status: "renamed"`.
+   */
   previous_filename?: string;
   status: "added" | "modified" | "changed" | "deleted" | "renamed";
   additions: number;
