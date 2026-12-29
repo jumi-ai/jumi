@@ -360,39 +360,47 @@ describe("runPiRepoSetupForWorker", () => {
         expectedReason: "cannot restore worktree",
       },
     ];
+    const scripts: Array<{ name: string; result: SetupScriptResult }> = [
+      { name: "ok", result: OK_SCRIPT },
+      { name: "failed", result: FAILED_SCRIPT },
+      { name: "timeout", result: TIMEOUT_SCRIPT },
+    ];
     const kinds = ["implement", "follow-up", "conflict"] as const;
     let caseIndex = 0;
     for (const scenario of cases) {
       for (const policy of ["continue", "fail"] as const) {
-        const kind = kinds[caseIndex % kinds.length]!;
-        caseIndex += 1;
-        await withWorkdir(async (workdir) => {
-          const logs: string[] = [];
-          const { git, calls } = recordedGit(scenario.script);
-          const result = await runPiRepoSetupForWorker(
-            setupOptions(workdir, kind, setupConfig(policy), {
-              git,
-              log: (line) => logs.push(line),
-              runScript: scriptFor(OK_SCRIPT),
-            })
-          );
-          expect(result.ran).toBe(true);
-          expect(result.promptBlock).toContain('<repo_setup state="failed"');
-          expect(result.failureReason, `${scenario.name}/${policy} must fail`).toBeDefined();
-          expect(result.failureReason).toContain(scenario.expectedReason);
-          if (scenario.secret) expect(result.failureReason).not.toContain(scenario.secret);
-          expect(calls.map((call) => call.args[0])).toEqual(scenario.expectedCalls);
-          expect(
-            logs.some(
-              (line) =>
-                line.includes("[diag]") &&
-                line.includes("event=repo_setup") &&
-                line.includes(`kind=${kind}`) &&
-                line.includes("state=failed")
-            ),
-            `${scenario.name}/${policy} diagnostic missing`
-          ).toBe(true);
-        });
+        for (const script of scripts) {
+          const kind = kinds[caseIndex % kinds.length]!;
+          const label = `${scenario.name}/${script.name}/${policy}`;
+          caseIndex += 1;
+          await withWorkdir(async (workdir) => {
+            const logs: string[] = [];
+            const { git, calls } = recordedGit(scenario.script);
+            const result = await runPiRepoSetupForWorker(
+              setupOptions(workdir, kind, setupConfig(policy), {
+                git,
+                log: (line) => logs.push(line),
+                runScript: scriptFor(script.result),
+              })
+            );
+            expect(result.ran).toBe(true);
+            expect(result.promptBlock).toContain('<repo_setup state="failed"');
+            expect(result.failureReason, `${label} must fail`).toBeDefined();
+            expect(result.failureReason).toContain(scenario.expectedReason);
+            if (scenario.secret) expect(result.failureReason).not.toContain(scenario.secret);
+            expect(calls.map((call) => call.args[0])).toEqual(scenario.expectedCalls);
+            expect(
+              logs.some(
+                (line) =>
+                  line.includes("[diag]") &&
+                  line.includes("event=repo_setup") &&
+                  line.includes(`kind=${kind}`) &&
+                  line.includes("state=failed")
+              ),
+              `${label} diagnostic missing`
+            ).toBe(true);
+          });
+        }
       }
     }
   });
