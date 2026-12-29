@@ -31,6 +31,15 @@ CREATE INDEX IF NOT EXISTS jumi_model_runs_api_key_month
   ON jumi_model_runs (api_key, started_at);
 `;
 
+/** The columns `API_KEY_SPEND_SCHEMA_SQL` adds to `jumi_model_runs`; the ledger schema check requires them. */
+export const API_KEY_SPEND_COLUMNS = [
+  "api_key",
+  "cost_usd",
+  "cost_reported",
+  "session_id",
+  "reported_total_usd",
+] as const;
+
 function cleanUsd(value: unknown): number | undefined {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return undefined;
   return value;

@@ -2565,4 +2565,23 @@ describePg("PgReviewJobStore against real postgres", () => {
     await store.migrate();
     await assertLedgerSchema(sql);
   });
+
+  test("job-mode schema check covers the API-key spend columns on jumi_model_runs", async () => {
+    if (!pgDatabaseUrl) return;
+    await sql.unsafe(
+      `ALTER TABLE jumi_model_runs
+       DROP COLUMN IF EXISTS api_key,
+       DROP COLUMN IF EXISTS cost_usd,
+       DROP COLUMN IF EXISTS cost_reported,
+       DROP COLUMN IF EXISTS session_id,
+       DROP COLUMN IF EXISTS reported_total_usd`
+    );
+    await expect(assertLedgerSchema(sql)).rejects.toThrow(
+      "jumi_model_runs missing columns: api_key, cost_usd, cost_reported, session_id, reported_total_usd"
+    );
+
+    // The router migration restores the columns and index; the job-mode check passes.
+    await store.migrate();
+    await assertLedgerSchema(sql);
+  });
 });

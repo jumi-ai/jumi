@@ -5108,6 +5108,21 @@ export async function assertLedgerSchema(sql: SqlClient): Promise<void> {
       `ledger schema is outdated (pi_pool_holds missing columns: ${missingPoolColumns.join(", ")}); router must migrate first`
     );
   }
+  const modelRunColumns = asRows<{ name: unknown }>(
+    await sql.unsafe(
+      `SELECT column_name AS name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'jumi_model_runs' AND column_name = ANY($1::text[])`,
+      [pgTextArrayLiteral([...apiKeySpendStore.API_KEY_SPEND_COLUMNS])]
+    )
+  );
+  const presentModelRunColumns = new Set(modelRunColumns.map((row) => str(row.name)));
+  const missingModelRunColumns = apiKeySpendStore.API_KEY_SPEND_COLUMNS.filter(
+    (col) => !presentModelRunColumns.has(col)
+  );
+  if (missingModelRunColumns.length > 0) {
+    throw new Error(
+      `ledger schema is outdated (jumi_model_runs missing columns: ${missingModelRunColumns.join(", ")}); router must migrate first`
+    );
+  }
 }
 
 /**
