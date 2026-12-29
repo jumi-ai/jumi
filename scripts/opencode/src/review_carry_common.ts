@@ -198,8 +198,6 @@ export interface CleanMergeOptions {
   pullRenamed?: boolean;
   /** When true, a rename score in the merge diff declines as ambiguous. */
   strictRenames?: boolean;
-  /** Retained for callers of the earlier Pi-only guard; PR files are now required on both paths. */
-  requirePullFiles?: boolean;
   /** When true, the merge diff passes `--no-renames` (Pi path). */
   useNoRenames?: boolean;
   /** Log prefix for the git half of the gate (`carry`, `pi carry`). */

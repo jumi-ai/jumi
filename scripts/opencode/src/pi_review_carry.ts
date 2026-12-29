@@ -170,7 +170,6 @@ async function evaluatePiCarry(opts: {
     targetTipSha: opts.targetTipSha,
     pullRenamed,
     strictRenames: true,
-    requirePullFiles: true,
     useNoRenames: true,
     label: "pi carry",
     redeliverCarried: true,
