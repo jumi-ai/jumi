@@ -200,6 +200,7 @@ import {
   skipReasonForHeadChange,
   skipReasonForPR,
 } from "./review.ts";
+import { escalationClaimsFrom } from "./review_escalations.ts";
 import { fillMissingVerdictPatches } from "./review_hunks.ts";
 import { checkReviewSandbox } from "./review_sandbox.ts";
 
@@ -588,12 +589,7 @@ export interface PiReviewJobOptions {
  */
 export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewResult> {
   const log = opts.logger ?? (() => undefined);
-  const escalationClaims =
-    opts.escalationClaims ??
-    (opts.findingLedger as { escalations?: import("./review_escalations.ts").EscalationClaimStore } | undefined)
-      ?.escalations ??
-    (opts.credit?.ledger as { escalations?: import("./review_escalations.ts").EscalationClaimStore } | undefined)
-      ?.escalations;
+  const escalationClaims = escalationClaimsFrom(opts.escalationClaims, opts.findingLedger, opts.credit?.ledger);
   const parsedJobId = /^(?:row-)?(\d+)$/.exec(String(opts.jobId ?? "").trim());
   const reviewJobId = opts.reviewJobId ?? (parsedJobId?.[1] ? Number(parsedJobId[1]) : undefined);
   const persist = opts.persist ?? (async () => undefined);
@@ -1503,12 +1499,7 @@ async function loadPiFollowUpFeedback(
     };
     const { skipLatchesFor } = await import("./skip_latches.ts");
     const skipLatches = opts.skipLatches ?? skipLatchesFor({ home: opts.config.home });
-    const escalationClaims =
-      opts.escalationClaims ??
-      (opts.reviewQueue as { escalations?: import("./review_escalations.ts").EscalationClaimStore } | undefined)
-        ?.escalations ??
-      (opts.ledger as { escalations?: import("./review_escalations.ts").EscalationClaimStore } | undefined)
-        ?.escalations;
+    const escalationClaims = escalationClaimsFrom(opts.escalationClaims, opts.reviewQueue, opts.ledger);
     const { buildFollowUpSnapshot } = await import("./pr_snapshot.ts");
     const snapshot = await buildFollowUpSnapshot(
       {
@@ -1811,6 +1802,7 @@ export async function runPiWorkerJob(
   let followUpPrUpdatedAt: string | undefined;
   let followUpGateState: import("./pi_followup_gate.ts").PiFollowUpGateState | undefined;
   const excludedCiHandling = new Set<string>();
+  const escalationClaims = escalationClaimsFrom(opts.escalationClaims, opts.reviewQueue, opts.ledger);
   let prSeed: string | null | undefined;
   if (opts.kind === "follow-up" && opts.prNumber !== undefined) {
     let prepared: Awaited<ReturnType<typeof preparePiWorkerPrSeed>>;
@@ -2405,16 +2397,10 @@ export async function runPiWorkerJob(
     // and only a confirmed admission counts as the handoff/announcement.
     let escalationHandoff = false;
     let admittedEscalation: { check: string; reason: string } | undefined;
-    const redCiEscalationClaims =
-      opts.escalationClaims ??
-      (opts.reviewQueue as { escalations?: import("./review_escalations.ts").EscalationClaimStore } | undefined)
-        ?.escalations ??
-      (opts.ledger as { escalations?: import("./review_escalations.ts").EscalationClaimStore } | undefined)
-        ?.escalations;
     const redCiEscalationOpts = {
       ...(escalation ? { escalation } : {}),
       ...(opts.reviewQueue ? { reviewQueue: opts.reviewQueue } : {}),
-      ...(redCiEscalationClaims ? { escalationClaims: redCiEscalationClaims } : {}),
+      ...(escalationClaims ? { escalationClaims } : {}),
       ...(opts.escalationFence ? { fence: opts.escalationFence } : {}),
       ...(followUpPrUpdatedAt ? { prUpdatedAt: followUpPrUpdatedAt } : {}),
       excludedHandledChecks: excludedCiHandling,
@@ -2631,6 +2617,7 @@ export async function runPiWorkerJob(
           status: result.status,
           ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
           ...(excludedCiHandling.size > 0 ? { excludeCiChecks: [...excludedCiHandling] } : {}),
+          ...(escalationClaims ? { escalationClaims } : {}),
         },
         followUpGateState
       );

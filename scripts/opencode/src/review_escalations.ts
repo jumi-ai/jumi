@@ -74,6 +74,13 @@ export interface EscalationCoverageInput {
   headSha: string;
 }
 
+export interface EscalationIssueHeadCoverageInput {
+  owner: string;
+  repo: string;
+  issueNumber: number;
+  headSha: string;
+}
+
 export interface AdmittedClaimInput extends EscalationCoverageInput {
   reviewJobId: number;
   failedNames: readonly string[];
@@ -87,6 +94,7 @@ export interface SettleEscalationClaimInput extends EscalationCoverageInput {
 export interface EscalationClaimStore {
   admitEscalationReview(input: EscalationAdmissionInput): Promise<EscalationAdmissionResult>;
   listCoverage(input: EscalationCoverageInput): Promise<EscalationClaimRecord[]>;
+  listIssueHeadCoverage(input: EscalationIssueHeadCoverageInput): Promise<EscalationClaimRecord[]>;
   findAdmittedClaim(input: AdmittedClaimInput): Promise<EscalationClaimRecord | undefined>;
   settleClaim(input: SettleEscalationClaimInput): Promise<void>;
 }
@@ -109,6 +117,9 @@ CREATE TABLE IF NOT EXISTS review_escalations (
 
 CREATE INDEX IF NOT EXISTS review_escalations_identity
   ON review_escalations (owner, repo, pr_number, head_sha, check_name);
+
+CREATE INDEX IF NOT EXISTS review_escalations_issue_head
+  ON review_escalations (owner, repo, issue_number, head_sha);
 `;
 
 export async function migrateReviewEscalations(tx: SqlClient): Promise<void> {
@@ -405,6 +416,21 @@ export class MemoryEscalationClaimStore implements EscalationClaimStore {
             claim.owner === input.owner &&
             claim.repo === input.repo &&
             claim.prNumber === input.prNumber &&
+            claim.headSha === input.headSha &&
+            this.effectiveClaim(claim)
+        )
+        .map((claim) => ({ ...claim }))
+    );
+  }
+
+  listIssueHeadCoverage(input: EscalationIssueHeadCoverageInput): Promise<EscalationClaimRecord[]> {
+    return this.host.runExclusive(() =>
+      [...this.claims.values()]
+        .filter(
+          (claim) =>
+            claim.owner === input.owner &&
+            claim.repo === input.repo &&
+            claim.issueNumber === input.issueNumber &&
             claim.headSha === input.headSha &&
             this.effectiveClaim(claim)
         )
@@ -905,6 +931,25 @@ export class PgEscalationClaimStore implements EscalationClaimStore {
     return rows.map((row) => pgClaim(row));
   }
 
+  async listIssueHeadCoverage(input: EscalationIssueHeadCoverageInput): Promise<EscalationClaimRecord[]> {
+    const rows = pgRows(
+      await this.sql.unsafe(
+        `SELECT e.* FROM review_escalations e
+         JOIN review_jobs r ON r.id = e.review_job_id
+         LEFT JOIN issue_skip_latches l
+           ON l.owner = e.owner AND l.repo = e.repo AND l.issue_number = e.issue_number
+         WHERE e.owner = $1 AND e.repo = $2 AND e.issue_number = $3 AND e.head_sha = $4
+           AND e.state IN ('active', 'held')
+           AND COALESCE(l.generation, 0) = e.generation
+           AND r.state <> 'cancelled'
+           AND (e.state = 'held' OR r.state IN ('queued', 'leased'))
+         ORDER BY e.review_job_id`,
+        [input.owner, input.repo, input.issueNumber, input.headSha]
+      )
+    );
+    return rows.map((row) => pgClaim(row));
+  }
+
   async findAdmittedClaim(input: AdmittedClaimInput): Promise<EscalationClaimRecord | undefined> {
     const rows = pgRows(
       await this.sql.unsafe(
@@ -936,6 +981,54 @@ export class PgEscalationClaimStore implements EscalationClaimStore {
          AND state IN ('active', 'held')`,
       [input.reviewJobId, input.owner, input.repo, input.prNumber, input.headSha, nextState]
     );
+  }
+}
+
+function isEscalationClaimStore(value: unknown): value is EscalationClaimStore {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.admitEscalationReview === "function" &&
+    typeof candidate.listCoverage === "function" &&
+    typeof candidate.listIssueHeadCoverage === "function" &&
+    typeof candidate.findAdmittedClaim === "function" &&
+    typeof candidate.settleClaim === "function"
+  );
+}
+
+/**
+ * Resolve the shared escalation claim store from the first candidate that is
+ * a claim store itself or carries one under `.escalations`. Keeps the
+ * documented option > ledger > queue precedence in one place for every
+ * wiring site.
+ */
+export function escalationClaimsFrom(...candidates: unknown[]): EscalationClaimStore | undefined {
+  for (const candidate of candidates) {
+    if (isEscalationClaimStore(candidate)) return candidate;
+    if (!candidate || typeof candidate !== "object") continue;
+    const nested = (candidate as { escalations?: unknown }).escalations;
+    if (isEscalationClaimStore(nested)) return nested;
+  }
+  return undefined;
+}
+
+/**
+ * Check names covered by effective claims for one issue head across all
+ * pulls. Settlement uses this so the shared issue CI latch never marks a
+ * check another pull's claim covers handled during unrelated work. An
+ * unreadable store returns undefined so the caller leaves checks unmarked
+ * instead of treating a lookup error as empty coverage.
+ */
+export async function issueHeadCoverageChecks(
+  store: EscalationClaimStore | undefined,
+  input: EscalationIssueHeadCoverageInput
+): Promise<string[] | undefined> {
+  if (!store) return [];
+  try {
+    const claims = await store.listIssueHeadCoverage(input);
+    return claims.map((claim) => normalizeEscalationCheck(claim.check)).filter((name) => name.length > 0);
+  } catch {
+    return undefined;
   }
 }
 

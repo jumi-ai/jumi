@@ -14,6 +14,7 @@ import { buildEscalationSticky, type EscalationReviewQueue, normalizeEscalationC
 import {
   admitEscalationWithRetry,
   type EscalationClaimStore,
+  escalationClaimsFrom,
   requireEscalationAdmission,
   type WorkerEscalationFence,
 } from "./review_escalations.ts";
@@ -81,7 +82,7 @@ export async function tryHandleEscalatedRedCi(input: FollowupEscalationInput): P
   input.log(`worker result: escalate from tool for ${escalation.check}`);
   const redactedEscalation = input.redact(escalation.reason);
   const { claimStore, fence } = requireEscalationAdmission(
-    input.escalationClaims ?? input.reviewQueue?.escalations,
+    escalationClaimsFrom(input.escalationClaims, input.reviewQueue),
     input.fence
   );
   const admission = await admitEscalationWithRetry(

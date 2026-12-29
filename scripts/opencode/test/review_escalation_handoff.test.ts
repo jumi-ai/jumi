@@ -95,7 +95,7 @@ async function seedBare(bare: string, seed: string): Promise<string> {
   return head;
 }
 
-function pullFor(forge: "github" | "gitea", headSha = HEAD) {
+function pullFor(forge: "github" | "gitea", headSha = HEAD, prNumber = PR) {
   const host = forge === "github" ? "github.example" : "gitea.kirmanak.stream";
   const repo = makeRepo({
     owner: makeUser({ login: OWNER }),
@@ -107,11 +107,11 @@ function pullFor(forge: "github" | "gitea", headSha = HEAD) {
     default_branch: "main",
   });
   return makePR({
-    number: PR,
+    number: prNumber,
     title: "Fix the thing",
     body: `Fixes #${ISSUE}`,
     user: makeUser({ login: BOT }),
-    html_url: `https://${host}/${OWNER}/${REPO}/${forge === "github" ? "pull" : "pulls"}/${PR}`,
+    html_url: `https://${host}/${OWNER}/${REPO}/${forge === "github" ? "pull" : "pulls"}/${prNumber}`,
     head: {
       label: `${OWNER}:feature`,
       ref: forge === "github" ? "jumi/issue-12-fix-the-thing" : "jumi/issue-12-fix-the-thing",
@@ -154,10 +154,11 @@ function workerApi(
     reviews?: unknown[];
     statusState?: "failure" | "success";
     pendingSibling?: boolean;
+    prNumber?: number;
   } = {}
 ) {
   const headSha = opts.headSha ?? HEAD;
-  const pr = pullFor(forge, headSha);
+  const pr = pullFor(forge, headSha, opts.prNumber ?? PR);
   const statuses =
     opts.statusState === "success"
       ? []
@@ -388,6 +389,7 @@ async function runPiWorkerEscalation(opts: {
   steps: LoopbackStep[];
   api?: IssueApi;
   delivery?: string;
+  prNumber?: number;
 }) {
   ensureUnsandboxed();
   const job = makeIssueJob({
@@ -395,7 +397,7 @@ async function runPiWorkerEscalation(opts: {
     owner: OWNER,
     repo: REPO,
     issueNumber: ISSUE,
-    prNumber: PR,
+    prNumber: opts.prNumber ?? PR,
     headSha: HEAD,
     mode: "follow-up",
     trigger: { event: "workflow_job", sender: "workflow_job" },
@@ -482,13 +484,14 @@ async function runLegacyWorkerEscalation(opts: {
   delivery?: string;
   logs?: string[];
   maxWaitMs?: number;
+  prNumber?: number;
 }) {
   const job = makeIssueJob({
     delivery: opts.delivery ?? `legacy-${Math.random()}`,
     owner: OWNER,
     repo: REPO,
     issueNumber: ISSUE,
-    prNumber: PR,
+    prNumber: opts.prNumber ?? PR,
     headSha: HEAD,
     mode: "follow-up",
     trigger: { event: "workflow_job", sender: "workflow_job" },
@@ -1022,6 +1025,124 @@ describe("durable escalation handoff (issue #1497)", () => {
       expect(coverage).toHaveLength(1);
       expect(coverage[0]?.state).toBe("active");
     });
+  });
+
+  test("a sibling pull's unrelated feedback round settling while another pull's claim covers the check does not mark it handled", async () => {
+    HEAD = "a".repeat(40);
+    await withTempDirs(["jumi-sib-home-", "jumi-sib-work-"], async (home, work) => {
+      const store = new MemoryReviewJobStore();
+      const seeded = await seedClaim(store, { prNumber: PR, check: "build", reason: "covered on sibling pull" });
+      if (seeded.status !== "admitted") throw new Error("expected admission");
+      const api = workerApi("gitea", {
+        prNumber: PR + 1,
+        comments: [
+          {
+            ...makeComment("please fix the tests", 55),
+            user: makeUser({ login: "alice" }),
+          },
+        ],
+      });
+      let turns = 0;
+      const result = await runLegacyWorkerEscalation({
+        store,
+        home: home!,
+        work: work!,
+        api,
+        prNumber: PR + 1,
+        engine: async (opts) => {
+          turns++;
+          const out = await probeWorkerMcpServer(opts.workerMcp!.url, opts.workerMcp!.token, "no_changes", {
+            reason: "nothing changed",
+          });
+          expect(out.ok).toBe(true);
+          return { status: "ok" };
+        },
+      });
+      expect(result.result).toBe("processed");
+      expect(turns).toBe(1);
+      const ci = (await store.skipLatches.get({ owner: OWNER, repo: REPO, issueNumber: ISSUE })).ci as
+        | { handled?: Array<{ checkName: string }> }
+        | undefined;
+      expect(ci?.handled?.some((entry) => entry.checkName === "build") ?? false).toBe(false);
+      const coverage = await store.escalations.listCoverage({
+        owner: OWNER,
+        repo: REPO,
+        prNumber: PR,
+        headSha: HEAD,
+      });
+      expect(coverage).toHaveLength(1);
+      expect(coverage[0]?.state).toBe("active");
+
+      // Once the claim releases, the covered pull still gets fresh CI work.
+      await store.escalations.settleClaim({
+        owner: OWNER,
+        repo: REPO,
+        prNumber: PR,
+        headSha: HEAD,
+        reviewJobId: seeded.reviewJobId,
+        outcome: "release",
+      });
+      let freshTurns = 0;
+      const fresh = await runLegacyWorkerEscalation({
+        store,
+        home: home!,
+        work: work!,
+        api: workerApi("gitea", { comments: [] }),
+        engine: async (opts) => {
+          freshTurns++;
+          const out = await probeWorkerMcpServer(opts.workerMcp!.url, opts.workerMcp!.token, "no_changes", {
+            reason: "nothing changed",
+          });
+          expect(out.ok).toBe(true);
+          return { status: "ok" };
+        },
+      });
+      expect(fresh.result).toBe("processed");
+      expect(freshTurns).toBeGreaterThan(0);
+    });
+  });
+
+  test("a sibling pull's Pi settling round while another pull's claim covers the check does not mark it handled", async () => {
+    await withTempDirs(
+      ["jumi-sib-pi-home-", "jumi-sib-pi-work-", "jumi-sib-pi-bare-", "jumi-sib-pi-seed-"],
+      async (home, work, bare, seed) => {
+        const store = new MemoryReviewJobStore();
+        HEAD = await seedBare(bare!, seed!);
+        const seeded = await seedClaim(store, { prNumber: PR, check: "build", reason: "covered on sibling pull" });
+        if (seeded.status !== "admitted") throw new Error("expected admission");
+        const api = workerApi("github", {
+          prNumber: PR + 1,
+          comments: [
+            {
+              ...makeComment("please fix the tests", 55),
+              user: makeUser({ login: "alice" }),
+            },
+          ],
+        });
+        const result = await runPiWorkerEscalation({
+          store,
+          home: home!,
+          work: work!,
+          bare: bare!,
+          api,
+          prNumber: PR + 1,
+          steps: [{ tool: "jumi_no_changes", args: { reason: "nothing to change" } }],
+        });
+        expect(result.result).toBe("processed");
+        const ci = (await store.skipLatches.get({ owner: OWNER, repo: REPO, issueNumber: ISSUE })).ci as
+          | { handled?: Array<{ checkName: string }> }
+          | undefined;
+        expect(ci?.handled?.some((entry) => entry.checkName === "build") ?? false).toBe(false);
+        const coverage = await store.escalations.listCoverage({
+          owner: OWNER,
+          repo: REPO,
+          prNumber: PR,
+          headSha: HEAD,
+        });
+        expect(coverage).toHaveLength(1);
+        expect(coverage[0]?.state).toBe("active");
+      }
+    );
   });
 
   const skipScenarios: Array<{

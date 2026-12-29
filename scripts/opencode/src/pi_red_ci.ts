@@ -29,6 +29,7 @@ import type { IssueApi } from "./ports.ts";
 import {
   admitEscalationWithRetry,
   type EscalationClaimStore,
+  escalationClaimsFrom,
   requireEscalationAdmission,
   type WorkerEscalationFence,
 } from "./review_escalations.ts";
@@ -109,7 +110,7 @@ export async function handlePiRedCiNoChanges(opts: {
     const redactedEsc = redactGitSecrets(opts.escalation.reason, opts.publishSecrets);
     opts.log(`worker result: escalate from tool for ${opts.escalation.check}`);
     const { claimStore, fence } = requireEscalationAdmission(
-      opts.escalationClaims ?? opts.reviewQueue?.escalations,
+      escalationClaimsFrom(opts.escalationClaims, opts.reviewQueue),
       opts.fence
     );
     const admission = await admitEscalationWithRetry(

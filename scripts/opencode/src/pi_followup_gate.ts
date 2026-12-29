@@ -7,6 +7,7 @@ import {
   readFollowUpLatch,
 } from "./followup.ts";
 import type { PrSnapshot } from "./pr_snapshot.ts";
+import { type EscalationClaimStore, issueHeadCoverageChecks } from "./review_escalations.ts";
 import { type SkipLatchStore, skipLatchesFor } from "./skip_latches.ts";
 
 const JUMI_REVIEW_MARKER = "<!-- jumi-review:";
@@ -296,6 +297,7 @@ async function recordPiFollowUpHandledIfNeeded(opts: {
   skipLatches?: SkipLatchStore | undefined;
   answerGrant?: { kind: "comment" | "review"; id: number } | undefined;
   excludeCiChecks?: readonly string[] | undefined;
+  escalationClaims?: EscalationClaimStore | undefined;
 }): Promise<void> {
   if (opts.kind !== "follow-up" || opts.prNumber === undefined) return;
   if (!opts.snapshot || opts.status === "skipped") return;
@@ -313,6 +315,7 @@ async function recordPiFollowUpHandledIfNeeded(opts: {
     ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
     ...(opts.answerGrant ? { answerGrant: opts.answerGrant, failClosed: true as const } : {}),
     ...(opts.excludeCiChecks ? { excludeCiChecks: opts.excludeCiChecks } : {}),
+    ...(opts.escalationClaims ? { escalationClaims: opts.escalationClaims } : {}),
   });
 }
 
@@ -332,6 +335,7 @@ export async function recordPiFollowUpGateStateIfNeeded(
     status?: string | undefined;
     skipLatches?: SkipLatchStore | undefined;
     excludeCiChecks?: readonly string[] | undefined;
+    escalationClaims?: EscalationClaimStore | undefined;
   },
   state: PiFollowUpGateState | undefined
 ): Promise<void> {
@@ -346,6 +350,7 @@ export async function recordPiFollowUpGateStateIfNeeded(
     skipLatches: state.skipLatches ?? base.skipLatches,
     ...(state.answerGrant ? { answerGrant: state.answerGrant } : {}),
     ...(base.excludeCiChecks ? { excludeCiChecks: base.excludeCiChecks } : {}),
+    ...(base.escalationClaims ? { escalationClaims: base.escalationClaims } : {}),
   });
 }
 
@@ -385,6 +390,7 @@ async function recordPiFollowUpHandled(opts: {
   answerGrant?: { kind: "comment" | "review"; id: number } | undefined;
   failClosed?: true | undefined;
   excludeCiChecks?: readonly string[] | undefined;
+  escalationClaims?: EscalationClaimStore | undefined;
 }): Promise<void> {
   const store = opts.skipLatches ?? skipLatchesFor({ home: opts.home });
   const key = { owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber };
@@ -455,8 +461,18 @@ async function recordPiFollowUpHandled(opts: {
       ...preservedFollowUpExtras(current),
     },
   });
+  if (opts.snapshot.ci.failed.length === 0) return;
+  // The shared issue CI latch keys handled entries by head and check only, so
+  // another pull's active claim on the same issue head must stay unmarked too.
+  const issueCovered = await issueHeadCoverageChecks(opts.escalationClaims, {
+    owner: opts.owner,
+    repo: opts.repo,
+    issueNumber: opts.issueNumber,
+    headSha: opts.liveHeadSha,
+  });
+  if (issueCovered === undefined) return;
   const excludedChecks = new Set(
-    [...(opts.snapshot.ciCoveredCheckNames ?? []), ...(opts.excludeCiChecks ?? [])]
+    [...(opts.snapshot.ciCoveredCheckNames ?? []), ...(opts.excludeCiChecks ?? []), ...issueCovered]
       .map((name) => name.trim())
       .filter((name) => name.length > 0)
   );

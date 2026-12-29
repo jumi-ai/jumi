@@ -29,7 +29,7 @@ import {
   nextFollowUpHoldDueMs,
 } from "./followup_ci_hold_schedule.ts";
 import { githubRateLimitDelayMs, isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
-import type { EscalationClaimStore } from "./review_escalations.ts";
+import { escalationClaimsFrom } from "./review_escalations.ts";
 import { clearSitBestEffort, type RouterSitStore } from "./router_sits.ts";
 import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
@@ -342,9 +342,7 @@ async function processDueHold(
   }
 
   const head = isRecord(eligibility.pr.head) ? eligibility.pr.head : undefined;
-  const escalationClaims =
-    (store as { escalations?: EscalationClaimStore }).escalations ??
-    (opts.workerQueue as { escalations?: EscalationClaimStore }).escalations;
+  const escalationClaims = escalationClaimsFrom(store, opts.workerQueue);
   const decision = await decideFollowUpCiHold({
     api: opts.api,
     owner: hold.owner,

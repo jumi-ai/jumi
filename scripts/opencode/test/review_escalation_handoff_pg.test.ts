@@ -524,4 +524,64 @@ describePg("escalation claims against real postgres", () => {
       state: "active",
     });
   });
+
+  test("issue-head coverage reads effective sibling claims across pulls and drops on release or reset", async () => {
+    await store.enqueueIssue(workerJob());
+    const worker1 = await store.lease("worker-1", 60_000, new Date(), WORKER_JOB_KINDS);
+    if (!worker1) throw new Error("expected first lease");
+    const first = await store.escalations.admitEscalationReview({
+      fence: { jobId: worker1.id, leasedBy: "worker-1", generation: 0 },
+      owner: OWNER,
+      repo: REPO,
+      prNumber: PR,
+      issueNumber: ISSUE,
+      headSha: HEAD,
+      check: "build",
+      reason: "pull 19 coverage",
+    });
+    if (first.status !== "admitted") throw new Error("expected first admission");
+    await store.markPublished(worker1.id, "worker-1", { state: "skipped", reason: "seeded" });
+
+    await store.enqueueIssue({
+      ...workerJob("worker-2"),
+      delivery: "worker-2",
+      prNumber: PR + 1,
+    });
+    const worker2 = await store.lease("worker-2", 60_000, new Date(), WORKER_JOB_KINDS);
+    if (!worker2) throw new Error("expected second lease");
+    const sibling = await store.escalations.admitEscalationReview({
+      fence: { jobId: worker2.id, leasedBy: "worker-2", generation: 0 },
+      owner: OWNER,
+      repo: REPO,
+      prNumber: PR + 1,
+      issueNumber: ISSUE,
+      headSha: HEAD,
+      check: "build",
+      reason: "sibling pull coverage",
+    });
+    if (sibling.status !== "admitted") throw new Error("expected sibling admission");
+
+    const input = { owner: OWNER, repo: REPO, issueNumber: ISSUE, headSha: HEAD };
+    const acrossPulls = await store.escalations.listIssueHeadCoverage(input);
+    expect(acrossPulls.map((claim) => [claim.prNumber, claim.reviewJobId])).toEqual([
+      [PR, first.reviewJobId],
+      [PR + 1, sibling.reviewJobId],
+    ]);
+    expect(await store.escalations.listIssueHeadCoverage({ ...input, issueNumber: ISSUE + 1 })).toEqual([]);
+    expect(await store.escalations.listIssueHeadCoverage({ ...input, headSha: "c".repeat(40) })).toEqual([]);
+
+    await store.escalations.settleClaim({
+      owner: OWNER,
+      repo: REPO,
+      prNumber: PR,
+      headSha: HEAD,
+      reviewJobId: first.reviewJobId,
+      outcome: "release",
+    });
+    const remaining = await store.escalations.listIssueHeadCoverage(input);
+    expect(remaining.map((claim) => claim.reviewJobId)).toEqual([sibling.reviewJobId]);
+
+    await store.clearIssueSkipLatch(OWNER, REPO, ISSUE);
+    expect(await store.escalations.listIssueHeadCoverage(input)).toEqual([]);
+  });
 });
