@@ -11,7 +11,12 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { type ApiKeySpendSnapshot, isApiKeyClaudeRunner, isApiKeySpendResting } from "./api_key_spend.ts";
+import {
+  type ApiKeySpendSnapshot,
+  isApiKeyClaudeRunner,
+  isApiKeySpendResting,
+  MAX_API_KEY_USD_PER_MONTH_ENV,
+} from "./api_key_spend.ts";
 
 export const MAX_QUOTA_PERCENT_5H_ENV = "MAX_QUOTA_PERCENT_5H";
 export const MAX_QUOTA_PERCENT_WEEKLY_ENV = "MAX_QUOTA_PERCENT_WEEKLY";
@@ -94,6 +99,16 @@ export function quotaLimitNames(): string[] {
   return [MAX_QUOTA_PERCENT_5H_ENV, MAX_QUOTA_PERCENT_WEEKLY_ENV];
 }
 
+/**
+ * Every limit a quota recovery may wake (jumi#1602): a waiting job stores only
+ * the earliest-ending limit, so a recovery of one runner must reach jobs
+ * parked on any of the subscription or API-key spend limits. The 24-hour
+ * model-run limit is deliberately absent: its waiters keep their deadline.
+ */
+export function quotaRecoveryLimitNames(): string[] {
+  return [...quotaLimitNames(), MAX_API_KEY_USD_PER_MONTH_ENV];
+}
+
 export interface QuotaReading {
   account: QuotaAccount;
   window: QuotaWindow;
@@ -151,14 +166,15 @@ export class SubscriptionQuotaStore {
     return { ...reading };
   }
 
-  /** Hydrate a persisted row: newest observed reading wins, expired rows stay readable for status. */
-  restore(raw: QuotaReading): void {
+  /** Hydrate a persisted row: newest observed reading wins, expired rows stay readable for status. Returns true when stored. */
+  restore(raw: QuotaReading): boolean {
     const reading = normalizeQuotaReading(raw);
-    if (!reading) return;
+    if (!reading) return false;
     const key = readingKey(reading.account, reading.window);
     const previous = this.readings.get(key);
-    if (previous && reading.observedAtMs < previous.observedAtMs) return;
+    if (previous && reading.observedAtMs < previous.observedAtMs) return false;
     this.readings.set(key, { ...reading });
+    return true;
   }
 
   get(account: QuotaAccount, window: QuotaWindow): QuotaReading | undefined {
@@ -322,6 +338,8 @@ export interface QuotaRuntime {
   now: () => number;
   persist?: (reading: QuotaReading) => Promise<void> | void;
   wakeWaiters?: (options: { limitNames: string[] }) => Promise<void> | void;
+  /** Durable quota recovery revision, captured before a rest decision so a recovery landing before park is not lost. */
+  getQuotaRecoveryRevision?: () => Promise<string | undefined>;
   /** Reload the newest persisted readings into `store` (newest observation wins). */
   refresh?: () => Promise<void> | void;
   log?: (message: string) => void;
@@ -391,7 +409,7 @@ async function ingestQuotaReading(runtime: QuotaRuntime, raw: QuotaReading, refr
   // below-limit reading is then the newest shared state.
   if ((beforeResting || refreshFailed) && !after.resting && runtime.wakeWaiters) {
     try {
-      await runtime.wakeWaiters({ limitNames: quotaLimitNames() });
+      await runtime.wakeWaiters({ limitNames: quotaRecoveryLimitNames() });
     } catch (err) {
       // Best-effort: a failed wake leaves the row to its due time, but log it
       // so a broken wake query is visible instead of silently waiting for days.

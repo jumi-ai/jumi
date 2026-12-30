@@ -20,6 +20,7 @@ import {
   type ModelRunRow,
   parseLimitWaitMarker,
 } from "./model_run_limit.ts";
+import { pgLockQuotaRecoveryRevision } from "./quota_recovery_ledger.ts";
 import { pgTextArrayLiteral, type SqlClient, wrapSqlError } from "./sql_client.ts";
 
 export const ISSUE_WORK_RUNS_SCHEMA_SQL = `
@@ -283,9 +284,41 @@ export async function pgInsertApiKeyModelRun(
   return Number.isFinite(id) && id > 0 ? id : 0;
 }
 
+/** Park a leased job as a due queued waiter; the single UPDATE site for every PG park path (jumi#1602). */
+export async function pgParkQueuedModelRunWait(
+  sql: SqlClient,
+  args: { id: number; leasedBy: string; marker: string; dueAt: Date }
+): Promise<boolean> {
+  const rows = asPgRows<{ id: unknown }>(
+    await sql.unsafe(
+      `UPDATE review_jobs
+       SET state = 'queued',
+           leased_by = NULL,
+           leased_until = $4::timestamptz,
+           leased_started_at = NULL,
+           error = $3,
+           updated_at = NOW()
+       WHERE id = $1 AND leased_by = $2 AND state = 'leased'
+         AND cancel_requested = FALSE
+         AND result_markdown IS NULL AND result_reason IS NULL
+       RETURNING id`,
+      [args.id, args.leasedBy, args.marker, args.dueAt.toISOString()]
+    )
+  );
+  return rows.length > 0;
+}
+
 export async function pgParkModelRunWaitWithWake(
   sql: SqlClient,
-  args: { id: number; leasedBy: string; marker: string; dueAt: Date; now?: Date; issueWorkWakeToken: string }
+  args: {
+    id: number;
+    leasedBy: string;
+    marker: string;
+    dueAt: Date;
+    now?: Date;
+    issueWorkWakeToken: string;
+    quotaRecoveryRevision?: string;
+  }
 ): Promise<boolean> {
   return await sql.begin(async (tx) => {
     const rowRows = asPgRows<{ owner: unknown; repo: unknown }>(
@@ -301,29 +334,16 @@ export async function pgParkModelRunWaitWithWake(
     // Serialize token-check + park with the wake paths (deployment sync takes
     // the deployment lock, per-repo wake takes the repo lock) so a wake that
     // commits while this row is still leased cannot be lost.
+    const quotaChanged =
+      args.quotaRecoveryRevision !== undefined &&
+      (await pgLockQuotaRecoveryRevision(tx)) !== args.quotaRecoveryRevision;
     await pgLockIssueWorkDeployment(tx);
     await pgLockIssueWorkRepo(tx, owner, repo);
     const token = await pgIssueWorkWakeToken(tx, owner, repo);
-    const wakeChanged = token !== args.issueWorkWakeToken;
+    const wakeChanged = token !== args.issueWorkWakeToken || quotaChanged;
     const now = args.now ?? new Date();
     const dueAt = wakeChanged ? now : args.dueAt;
-    const rows = asPgRows<{ id: unknown }>(
-      await tx.unsafe(
-        `UPDATE review_jobs
-         SET state = 'queued',
-             leased_by = NULL,
-             leased_until = $4::timestamptz,
-             leased_started_at = NULL,
-             error = $3,
-             updated_at = NOW()
-         WHERE id = $1 AND leased_by = $2 AND state = 'leased'
-           AND cancel_requested = FALSE
-           AND result_markdown IS NULL AND result_reason IS NULL
-         RETURNING id`,
-        [args.id, args.leasedBy, args.marker, dueAt.toISOString()]
-      )
-    );
-    return rows.length > 0;
+    return pgParkQueuedModelRunWait(tx, { id: args.id, leasedBy: args.leasedBy, marker: args.marker, dueAt });
   });
 }
 

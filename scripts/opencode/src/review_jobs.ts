@@ -99,6 +99,7 @@ import { PgPushConfirmStore } from "./push_confirm_store_pg.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { QUOTA_WAIT_PREFIX } from "./quota.ts";
 import * as quotaLedger from "./quota_ledger.ts";
+import * as quotaRecoveryLedger from "./quota_recovery_ledger.ts";
 import { canonicalKickCoords, type RequeueForgeSnapshot, requeueForgeRefusal } from "./requeue_gate.ts";
 import { BODY_ONLY_REVIEW_ACTION, isTerminalSkipReason, type PersistReviewResult, reviewJobKey } from "./review.ts";
 import {
@@ -1796,6 +1797,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   private nextRunUsageId = 1;
   readonly runUsage: Array<NewRunUsageRow & { id: number }> = [];
   readonly modelRuns: modelRunLimit.ModelRunRow[] = [];
+  quotaRecoveryRevision = 0;
   issueWorkPlaces: issueWorkStore.IssueWorkPlaceRow[] = [];
   readonly issueWorkRepoRevisions = new Map<string, number>();
   issueWorkDeployment: issueWorkStore.IssueWorkDeploymentState = {
@@ -2879,7 +2881,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   releaseModelRun = (input: modelRunLimit.ModelRunReleaseInput) => apiKeySpendStore.memoryReleaseModelRun(this, input);
   getApiKeyMonthlySpend = (now?: Date) => apiKeySpendStore.memoryGetApiKeyMonthlySpend(this, now);
   // biome-ignore format: compact durable issue-work adapter
-  parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date, opts?: { issueWorkWakeToken?: string }) => mrs.memoryParkModelRunWait(this, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}), ...opts });
+  parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date, opts?: { issueWorkWakeToken?: string; quotaRecoveryRevision?: string }) => mrs.memoryParkModelRunWait(this, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}), ...opts });
   countModelRunsInWindow = (now?: Date) => mrs.memoryCountModelRunsInWindow(this, now);
   countModelRunWaiters = (limitName?: string) => mrs.memoryCountModelRunWaiters(this, limitName);
   admitIssueWork = (input: issueWorkStore.IssueWorkAdmissionInput) =>
@@ -2897,12 +2899,15 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     now?: issueWorkStore.IssueWorkNow
   ) => issueWorkStore.memorySyncIssueWorkDeploymentLimits(this, limits, now, (fn) => this.locked(fn));
   recordRunnerQuotaReading = (reading: QuotaReading) => {
-    this.quotaReadings.restore(reading);
+    // An accepted newer reading may end a rest; advance the recovery revision
+    // so a job between refusal and park rechecks instead of sleeping (#1602).
+    if (this.quotaReadings.restore(reading)) this.quotaRecoveryRevision++;
     return Promise.resolve();
   };
   listRunnerQuotaReadings = () => Promise.resolve(this.quotaReadings.list());
   wakeQuotaRestWaiters = (limitNames: readonly string[], now = new Date()) =>
-    this.locked(() => quotaLedger.memoryWakeQuotaRestWaiters(this.rows, limitNames, now.getTime()));
+    this.locked(() => quotaLedger.memoryWakeQuotaRestWaiters(this, limitNames, now.getTime()));
+  getQuotaRecoveryRevision = () => Promise.resolve(String(this.quotaRecoveryRevision));
 
   getRunUsageTokenTotals(): Promise<TokenTotalRow[]> {
     return this.locked(() => {
@@ -5017,6 +5022,7 @@ export const REQUIRED_LEDGER_TABLES = [
   "pi_pool_holds",
   "jumi_model_runs",
   "runner_quota_readings",
+  "jumi_quota_recovery_state",
   "jumi_issue_work_places",
   "jumi_issue_work_state",
   "jumi_issue_work_deployment",
@@ -5238,6 +5244,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(issueWorkStore.ISSUE_WORK_SCHEMA_SQL);
         await tx.unsafe(apiKeySpendStore.API_KEY_SPEND_SCHEMA_SQL);
         await tx.unsafe(quotaLedger.RUNNER_QUOTA_READINGS_SCHEMA_SQL);
+        await tx.unsafe(quotaRecoveryLedger.QUOTA_RECOVERY_SCHEMA_SQL);
         await tx.unsafe(PI_POOL_HOLDS_SCHEMA_SQL);
         // Recovery-board repair suppressions share this ledger: create them
         // here so board reads and in-tx deletes never hit a missing table.
@@ -6948,7 +6955,7 @@ export class PgReviewJobStore implements ReviewJobStore {
   releaseModelRun = (input: modelRunLimit.ModelRunReleaseInput) => apiKeySpendStore.pgReleaseModelRun(this.sql, input);
   getApiKeyMonthlySpend = (now?: Date) => apiKeySpendStore.pgGetApiKeyMonthlySpend(this.sql, now);
   // biome-ignore format: compact durable issue-work adapter
-  parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date, opts?: { issueWorkWakeToken?: string }) => mrs.pgParkModelRunWait(this.sql, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}), ...opts });
+  parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date, opts?: { issueWorkWakeToken?: string; quotaRecoveryRevision?: string }) => mrs.pgParkModelRunWait(this.sql, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}), ...opts });
   countModelRunsInWindow = (now?: Date) => mrs.pgCountModelRunsInWindow(this.sql, now);
   countModelRunWaiters = (limitName?: string) => mrs.pgCountModelRunWaiters(this.sql, limitName);
   admitIssueWork = (input: issueWorkStore.IssueWorkAdmissionInput) => issueWorkStore.pgAdmitIssueWork(this.sql, input);
@@ -6971,6 +6978,7 @@ export class PgReviewJobStore implements ReviewJobStore {
   listRunnerQuotaReadings = () => quotaLedger.pgListRunnerQuotaReadings(this.sql);
   wakeQuotaRestWaiters = (limitNames: readonly string[], now = new Date()) =>
     quotaLedger.pgWakeQuotaRestWaiters(this.sql, limitNames, now);
+  getQuotaRecoveryRevision = () => quotaRecoveryLedger.pgGetQuotaRecoveryRevision(this.sql);
 
   async getRunUsageTokenTotals(): Promise<TokenTotalRow[]> {
     const rows = asRows<{
