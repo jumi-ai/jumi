@@ -41,10 +41,12 @@ export function parsePiClaudeEffort(effort: string | undefined): string | undefi
  * Production helper argv. Pi owns tools, so the helper gets none: `--tools ""`
  * removes built-ins, `--strict-mcp-config` with no `--mcp-config` drops every
  * MCP server (including claude.ai connectors), and `--disable-slash-commands`
- * drops skills and slash commands. `--no-session-persistence` keeps the helper
- * stateless per turn; Pi replays history and owns compaction. Never `--bare`:
- * bare mode skips subscription sign-in. Effort defaults to `high` and rides
- * on every invocation, matching the legacy Gitea Claude runner.
+ * drops skills and slash commands. Only user settings from the fresh empty
+ * HOME load (`--setting-sources user`), never checkout project/local files.
+ * `--no-session-persistence` keeps the helper stateless per turn; Pi replays
+ * history and owns compaction. Never `--bare`: bare mode skips subscription
+ * sign-in. Effort defaults to `high` and rides on every invocation, matching
+ * the legacy Gitea Claude runner.
  */
 export function buildPiClaudeArgv(opts: { model?: string; effort?: string } = {}): string[] {
   const model = opts.model?.trim() || PI_CLAUDE_MODEL;
@@ -59,6 +61,8 @@ export function buildPiClaudeArgv(opts: { model?: string; effort?: string } = {}
   return [
     PI_CLAUDE_COMMAND,
     "-p",
+    "--setting-sources",
+    "user",
     "--model",
     model,
     // Command-line settings outrank checkout/user files: a safety-flagged

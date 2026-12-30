@@ -67,7 +67,7 @@ function modelUsage(models: readonly string[]): Record<string, unknown> {
   );
 }
 
-function reviewResultEvent(models: readonly string[], text = "Looks good"): string {
+function reviewResultEvent(models: readonly string[], text = JSON.stringify({ final: "Looks good" })): string {
   return emit({
     type: "result",
     subtype: "success",

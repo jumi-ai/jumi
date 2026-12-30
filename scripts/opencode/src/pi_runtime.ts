@@ -216,7 +216,14 @@ export async function createPiGoSessionDeps(opts: {
 export async function createPiSessionDepsForRoute(
   route: { provider: string; model: string; endpoint: string },
   sessionId: string,
-  opts: { env?: Record<string, string | undefined>; readFile?: (path: string) => string } = {}
+  opts: {
+    env?: Record<string, string | undefined>;
+    readFile?: (path: string) => string;
+    /** Claude test/probe seam: loopback endpoint for the local helper. Production omits it. */
+    anthropicBaseUrl?: string;
+    /** Claude test/probe seam: fresh HOME root to clean up after the attempt. */
+    homeDir?: string;
+  } = {}
 ): Promise<{ modelRuntime: unknown; model: unknown; allowedFetchHosts: readonly string[] }> {
   if (route.provider === PI_GROK_PROVIDER && route.model === PI_GROK_MODEL) {
     const deps = await createPiGrokSessionDeps({
@@ -249,6 +256,8 @@ export async function createPiSessionDepsForRoute(
   if (route.provider === PI_CLAUDE_PROVIDER && isPiClaudeModel(route.model)) {
     const deps = await createPiClaudeSessionDeps({
       ...(opts.env !== undefined ? { env: opts.env } : {}),
+      ...(opts.anthropicBaseUrl !== undefined ? { anthropicBaseUrl: opts.anthropicBaseUrl } : {}),
+      ...(opts.homeDir !== undefined ? { homeDir: opts.homeDir } : {}),
       sessionId,
       model: route.model,
     });
