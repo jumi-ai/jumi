@@ -1,6 +1,7 @@
 import type { Check, Comment, PullReview } from "./ports.ts";
 import type { ReviewApi } from "./review.ts";
 import { CHECK_CONTEXT as REVIEW_CHECK_CONTEXT } from "./review.ts";
+import { isReviewLimitWaitDescription } from "./review_limit_wait.ts";
 import { errorMessage } from "./util/error.ts";
 
 /** Verdict status context shared with `review.ts` (`CHECK_CONTEXT`). */
@@ -199,6 +200,10 @@ export async function findPiRecoveryStatus(opts: {
     if (state === "pending" && opts.expectedState !== "pending") continue;
     const description = (status.description ?? "").trim();
     if (description === RUNNING_STATUS_DESCRIPTION) continue;
+    // A limit-wait pending is a queue notice, never a verdict or a hold:
+    // recovery must not claim it, mismatch on it, or let it shadow the
+    // row's committed hold/verdict status behind it.
+    if (isReviewLimitWaitDescription(description)) continue;
     const target = (status.target_url ?? "").trim();
     const rowFragment = ROW_TARGET_RE.exec(target)?.[1];
     if (rowFragment !== wantRowId) continue;

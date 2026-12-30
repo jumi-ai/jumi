@@ -14,6 +14,7 @@ import { EngineFailedError } from "../src/engine.ts";
 import type { IssueApi } from "../src/gitea_issues.ts";
 import { implementIssue } from "../src/implement.ts";
 import { encodeInfraMarker, INFRA_SPAWN_REASON, InfraCircuitBreaker } from "../src/infra.ts";
+import { encodeLimitWaitMarker, MAX_MODEL_RUNS_PER_24H_ENV } from "../src/model_run_limit.ts";
 import {
   decideQuotaRetry,
   encodeQuotaWaitMarker,
@@ -24,7 +25,9 @@ import {
   QuotaCooldown,
   QuotaWaitError,
 } from "../src/quota.ts";
+import { REPO_MODE_OFF_REASON } from "../src/repo_settings.ts";
 import { MemoryReviewJobStore, WORKER_JOB_KINDS } from "../src/review_jobs.ts";
+import { reconcileReviewLimitWaitForRow } from "../src/review_limit_wait.ts";
 import { isQuotaStuck, readStuckLatch, readStuckState, writeStuckState } from "../src/stuck.ts";
 import { markSuggestionHoldConsumed } from "../src/suggestion_hold.ts";
 import {
@@ -48,6 +51,7 @@ import { makeIssueApi } from "./fakes/forge.ts";
 import {
   makeComment,
   makeIssueJob,
+  makeJob,
   makePR,
   makeRepo,
   makeUser,
@@ -1868,5 +1872,151 @@ describe("processWorkerTick", () => {
       expect(store.rows[0]?.leasedBy).toBeNull();
       expect(api.comments.some((body) => /fail/i.test(body))).toBe(false);
     });
+  });
+});
+
+describe("processWorkerTick off review wait", () => {
+  test("off mode through a worker tick finishes a parked review wait in the same repository", async () => {
+    const store = new MemoryReviewJobStore();
+    const t0 = Date.UTC(2026, 11, 31, 6, 0, 0);
+    const dueAt = t0 + 24 * 60 * 60 * 1000;
+    await store.enqueue(makeJob());
+    const reviewRow = store.rows[0]!;
+    reviewRow.error = encodeLimitWaitMarker({
+      limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+      dueAtMs: dueAt,
+      parkedAtMs: t0,
+      limit: 10,
+    });
+    reviewRow.leasedUntil = dueAt;
+    const statuses: Array<{
+      id: number;
+      sha: string;
+      context?: string;
+      state: string;
+      description?: string;
+    }> = [];
+    let nextId = 1;
+    const api = {
+      ...workerApi(),
+      getRepoFile: async () => ({ found: true, content: "mode: off\n" }),
+      createCommitStatus: async (
+        _owner: string,
+        _repo: string,
+        sha: string,
+        status: { state: string; context?: string; description?: string; target_url?: string }
+      ) => {
+        statuses.push({
+          id: nextId++,
+          sha,
+          context: status.context,
+          state: status.state,
+          description: status.description,
+        });
+        return status;
+      },
+      listCommitStatuses: async (_owner: string, _repo: string, sha: string) =>
+        statuses.filter((status) => status.sha === sha),
+    };
+    await reconcileReviewLimitWaitForRow({
+      store,
+      api: api as never,
+      row: reviewRow,
+      logger: () => undefined,
+      nowMs: t0,
+    });
+    expect(statuses).toHaveLength(1);
+    expect(reviewRow.state).toBe("queued");
+    await store.enqueueIssue(makeIssueJob());
+    const result = await processWorkerTick(store, makeWorkerConfig(), api as never, "worker-1", {
+      now: () => t0 + 1_000,
+    });
+    expect(result).toBe("processed");
+    expect(statuses.at(-1)).toMatchObject({
+      sha: "headsha",
+      state: "warning",
+      description: `Jumi review skipped: ${REPO_MODE_OFF_REASON}`,
+    });
+  });
+
+  test("a worker tick for another repository reads no settings of the parked repo", async () => {
+    const store = new MemoryReviewJobStore();
+    const t0 = Date.UTC(2026, 11, 31, 6, 0, 0);
+    const dueAt = t0 + 24 * 60 * 60 * 1000;
+    await store.enqueue(makeJob());
+    const reviewRow = store.rows[0]!;
+    reviewRow.error = encodeLimitWaitMarker({
+      limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+      dueAtMs: dueAt,
+      parkedAtMs: t0,
+      limit: 10,
+    });
+    reviewRow.leasedUntil = dueAt;
+    const statuses: Array<{
+      id: number;
+      sha: string;
+      context?: string;
+      state: string;
+      description?: string;
+    }> = [];
+    let nextId = 1;
+    const api = {
+      ...workerApi(),
+      getRepoFile: async () => ({ found: false }),
+      createCommitStatus: async (
+        _owner: string,
+        _repo: string,
+        sha: string,
+        status: { state: string; context?: string; description?: string; target_url?: string }
+      ) => {
+        statuses.push({
+          id: nextId++,
+          sha,
+          context: status.context,
+          state: status.state,
+          description: status.description,
+        });
+        return status;
+      },
+      listCommitStatuses: async (_owner: string, _repo: string, sha: string) =>
+        statuses.filter((status) => status.sha === sha),
+    };
+    await reconcileReviewLimitWaitForRow({
+      store,
+      api: api as never,
+      row: reviewRow,
+      logger: () => undefined,
+      nowMs: t0,
+    });
+    expect(statuses).toHaveLength(1);
+    // The router reclaim tick owns review-wait mode checks; a worker
+    // tick busy with an unrelated repository must not read the parked
+    // repository's settings (or its owner's) at all.
+    const settingsReads: string[] = [];
+    const countingApi = {
+      ...api,
+      getRepo: async (owner: string, repo: string) => {
+        settingsReads.push(`getRepo ${owner}/${repo}`);
+        return makeRepo();
+      },
+      getRepoFile: async (owner: string, repo: string) => {
+        settingsReads.push(`getRepoFile ${owner}/${repo}`);
+        return { found: false };
+      },
+    };
+    await store.enqueueIssue(
+      makeIssueJob({ owner: "other", repo: "other-repo", delivery: "delivery-other", issueNumber: 3 })
+    );
+    const result = await processWorkerTick(store, makeWorkerConfig(), countingApi as never, "worker-1", {
+      now: () => t0 + 1_000,
+      implement: async () => ({ status: "no-changes" }),
+    });
+    expect(result).toBe("processed");
+    expect(
+      settingsReads.filter((read) => read.includes("kirmanak/demo") || read.includes("kirmanak/jumi-config"))
+    ).toEqual([]);
+    // The parked wait was left for the router tick, not finished here.
+    expect(statuses).toHaveLength(1);
+    expect(reviewRow.state).toBe("queued");
   });
 });

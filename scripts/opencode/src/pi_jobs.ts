@@ -49,7 +49,7 @@ import { isVisibilityWaitMarker } from "./github_visibility.ts";
 import { decideInfraRetry } from "./infra.ts";
 import { markIssueWorkPrOpenedForActiveLease } from "./issue_work_admission.ts";
 import { ensureIssueWorkAdmissionForPi } from "./issue_work_pi_admission.ts";
-import { beforeModelRun } from "./model_run_limit.ts";
+import { beforeModelRun, parseLimitWaitMarker } from "./model_run_limit.ts";
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
 import { maybeQueuePiBodyOnlyReview } from "./pi_body_only_review.ts";
 import { checkAndCatchUpPiConflict, checkPiConflictNoChanges } from "./pi_conflict_catchup.ts";
@@ -206,6 +206,7 @@ import {
 } from "./review.ts";
 import { escalationClaimsFrom } from "./review_escalations.ts";
 import { fillMissingVerdictPatches } from "./review_hunks.ts";
+import { postReviewRunningAfterLimitWait } from "./review_limit_wait.ts";
 import { checkReviewSandbox } from "./review_sandbox.ts";
 
 export { piReviewPrompt };
@@ -544,6 +545,8 @@ export interface PiReviewJobOptions {
   /** One-shot process SIGTERM/SIGINT only (never the shared abort signal). */
   processShutdownSignal?: AbortSignal;
   prevError?: string | null;
+  /** This attempt resumed a limit-wait park; restore "running" once a model starts. */
+  resumedLimitWait?: boolean;
   persist?: PiPersist;
   seams?: PiJobSeams;
   /** Shared-ledger funding-pool holds and ownership fence (jumi#1412). */
@@ -1039,6 +1042,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       save: persistPi,
       log,
     });
+    let piLimitWaitRunningPosted = false;
     const hop = await runPiHop({
       routes: piReviewRoutes.length === 1 ? [piReviewRoutes[0]!] : [piReviewRoutes[0]!, piReviewRoutes[1]!],
       catalog: opts.deployment.catalog,
@@ -1050,6 +1054,28 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       admitAttempt: async () => {
         await skillPackGate.ensure();
         await beforeModelRun();
+        // A review resumed from a limit wait has no running status yet:
+        // restore ordinary pending now that a model actually starts. A
+        // refused admission throws above and never reaches this. An
+        // arm-backed resume is posted solely by the armed callback
+        // inside beforeModelRun (confirm-before-post); an independent
+        // post here could strand a later cancel. Direct marker-only
+        // calls keep this forge-only restore.
+        if (
+          piLimitWaitRunningPosted !== true &&
+          opts.resumedLimitWait !== true &&
+          parseLimitWaitMarker(opts.prevError)
+        ) {
+          piLimitWaitRunningPosted = true;
+          await postReviewRunningAfterLimitWait({
+            api: opts.api,
+            owner: opts.owner,
+            repo: opts.repo,
+            headSha: opts.headSha,
+            targetUrl: (pr as unknown as { html_url?: string }).html_url,
+            logger: log,
+          });
+        }
       },
       ...piCreditHopCallbacks(piCredit),
       invoke: async (route, ctx) => {

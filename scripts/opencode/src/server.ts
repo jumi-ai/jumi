@@ -92,6 +92,7 @@ import {
   loadReviewDraftsEnabled,
   REPO_MODE_OFF_REASON,
   resolveRepoMode,
+  resolveRepoModeStrict,
 } from "./repo_settings.ts";
 import type { PersistReviewResult, ReviewApi, ReviewResult, WorkspacePreparer } from "./review.ts";
 import {
@@ -123,6 +124,13 @@ import {
   renderQueueMetrics,
   WORKER_JOB_KINDS,
 } from "./review_jobs.ts";
+import {
+  armReviewLimitWaitResume,
+  finishReviewLimitWaitsForRepo,
+  reconcileReviewLimitWaitAfterPark,
+  reconcileReviewLimitWaitForRow,
+  reconcileReviewLimitWaitOnTick,
+} from "./review_limit_wait.ts";
 import { defaultForgeIdentity } from "./review_meta.ts";
 import type { RoleHarnessResolver } from "./role_harness.ts";
 import { clearSitBestEffort, rememberSitBestEffort } from "./router_sits.ts";
@@ -245,6 +253,8 @@ export interface RunReviewJobExtras {
   now?: () => number;
   /** Previous job error (quota-wait marker) for the wait-budget decision. */
   previousError?: string | null;
+  /** This lease resumed a limit-wait park (captured before leasing consumed the marker). */
+  resumedLimitWait?: boolean;
   /** Runner name that failed the previous attempt; retry starts on the next runner under random-start. */
   failedRunner?: string | null;
   /**
@@ -482,6 +492,7 @@ export async function runReviewJob(
       noCiNote,
       ...(escalationBypassCheck ? { escalationBypassCheck } : {}),
       previousError: extras.previousError,
+      resumedLimitWait: extras.resumedLimitWait,
       failedRunner: extras.failedRunner,
       ...(extras.verdictContract ? { verdictContract: extras.verdictContract } : {}),
       ...(extras.runnerCooldowns ? { runnerCooldowns: extras.runnerCooldowns } : {}),
@@ -1245,25 +1256,32 @@ export async function reclaimExpiredJobs(
   } catch (err) {
     logger(`pi-abort-retry recovery failed: ${errorMessage(err)}`);
   }
+  const tickOpts = opts && typeof opts === "object" ? opts : undefined;
+  const tickNow =
+    typeof opts === "number"
+      ? opts
+      : tickOpts && typeof tickOpts.now === "function"
+        ? () => tickOpts.now!()
+        : tickOpts?.nowMs;
   try {
     const { reconcileLimitWaitCommentsOnTick } = await import("./limit_wait_comment.ts");
-    const limitWaitOpts = opts && typeof opts === "object" ? opts : undefined;
-    const limitWaitNow =
-      typeof opts === "number"
-        ? opts
-        : limitWaitOpts && typeof limitWaitOpts.now === "function"
-          ? () => limitWaitOpts.now!()
-          : limitWaitOpts?.nowMs;
     await reconcileLimitWaitCommentsOnTick({
       store,
       api,
       botUsername: config.botUsername,
       logger,
-      ...(limitWaitNow !== undefined ? { nowMs: limitWaitNow } : {}),
+      ...(tickNow !== undefined ? { nowMs: tickNow } : {}),
     });
   } catch (err) {
     logger(`limit wait comment tick failed: ${errorMessage(err)}`);
   }
+  await reconcileReviewLimitWaitOnTick({
+    store,
+    api,
+    logger,
+    resolveRepoMode: (owner, repo) => resolveRepoModeStrict(api, owner, repo, logger),
+    ...(tickNow !== undefined ? { nowMs: tickNow } : {}),
+  }).catch((err) => logger(`review limit wait tick failed: ${errorMessage(err)}`));
   return {
     requeued: requeued.length + worker.requeued.length,
     published: publish.length + worker.publish.length,
@@ -1603,6 +1621,13 @@ async function processEngineTickLeased(
   const row = await store.lease(leasedBy, config.leaseMs, new Date(nowMs), [REVIEW_KIND]);
   if (!row) return "idle";
   bindActiveModelRunLease({ jobId: row.id, jobKey: row.jobKey, kind: row.kind, store });
+  const resumedLimitWait = await armReviewLimitWaitResume({
+    store,
+    api,
+    row,
+    logger,
+    nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+  });
   // Fenced attempt: a session recorded under one harness mode is never
   // resumed under the other. Old rows (no stamp) read as legacy for
   // compatibility and run fresh in either mode. On a mismatch the row runs a
@@ -1629,6 +1654,9 @@ async function processEngineTickLeased(
         await store.markPublished(row.id, leasedBy, { state: "skipped", reason: "PR is closed" });
         recordJobCompleted(row.kind, "skipped");
         logger(`${row.jobKey} skipped: PR is closed`);
+        // Finish only this row's own pending limit-wait status, if one is
+        // recorded; an untouched review gets no status here.
+        await reconcileReviewLimitWaitForRow({ store, api, row, logger, reason: "PR closed" }).catch(() => undefined);
         if (extras.breaker) extras.breaker.recordModelReached();
         else await store.recordRoleSuccess("engine");
         return "processed";
@@ -1650,7 +1678,7 @@ async function processEngineTickLeased(
     return "processed";
   // Repository mode is read when the job starts so a change on the default
   // branch applies to the next job without a restart; a running job finishes.
-  // Off mode starts no job of any kind and posts no status: settle the row as
+  // Off mode starts no job of any kind and posts no new status: settle the row as
   // skipped before any runner, CI look, or status call. The lookup fails open
   // to review, except an owner-file lookup error which denies (`off`); settle
   // failures below propagate to the tick error handling instead of silently
@@ -1670,6 +1698,19 @@ async function processEngineTickLeased(
     await store.markPublished(row.id, leasedBy, { state: "skipped", reason: REPO_MODE_OFF_REASON });
     recordJobCompleted(row.kind, "skipped");
     logger(`${row.jobKey} skipped: ${REPO_MODE_OFF_REASON}`);
+    // Off mode starts no status of its own; it only finishes existing
+    // pending limit-wait statuses in this repository as skipped (parked
+    // rows cannot lease until their reset; untouched rows stay untouched).
+    await finishReviewLimitWaitsForRepo({
+      store,
+      api,
+      owner: row.owner,
+      repo: row.repo,
+      row,
+      logger,
+      reason: REPO_MODE_OFF_REASON,
+      nowMs: () => extras.now?.() ?? nowMs,
+    }).catch(() => undefined);
     await clearSitBestEffort(store.sits, row.owner, row.repo, row.prNumber, logger);
     if (extras.breaker) extras.breaker.recordModelReached();
     else await store.recordRoleSuccess("engine");
@@ -1744,6 +1785,7 @@ async function processEngineTickLeased(
       reviewJobId: row.id,
       escalationClaims: extras.escalationClaims ?? store.escalations,
       previousError: row.error ?? extras.previousError ?? null,
+      resumedLimitWait,
       failedRunner: row.resultRunner ?? extras.failedRunner ?? null,
       // Ledger attempt is 0-based; recorded review rounds are 1-based.
       reviewRound: extras.reviewRound ?? Math.max(1, (row.attempt ?? 0) + 1),
@@ -1856,6 +1898,7 @@ async function processEngineTickLeased(
             logger,
             deployment: extras.piDeployment ?? pi.loadPiDeployment(),
             prevError: row.error ?? extras.previousError ?? null,
+            resumedLimitWait,
             isCancelRequested: () => store.isCancelRequested(row.id),
             isDueLeaseCurrent: () => dueLeaseCurrent(store, row.id, leasedBy, row.payload),
             persist: runExtras.persistResult,
@@ -1975,6 +2018,13 @@ async function processEngineTickLeased(
         previousError: row.error,
         nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
         logger,
+      });
+      await reconcileReviewLimitWaitAfterPark({
+        store,
+        api,
+        row,
+        logger,
+        nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
       });
       return "processed";
     }

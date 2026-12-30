@@ -15,8 +15,6 @@
  * progress sticky) are never touched.
  */
 
-import { MAX_API_KEY_USD_PER_MONTH_ENV } from "./api_key_spend.ts";
-import { ISSUE_WORK_NEW_ISSUE_LIMIT_NAME, ISSUE_WORK_OPEN_PR_LIMIT_NAME } from "./issue_work_limit.ts";
 import {
   type LimitWaitNoticeFields,
   type LimitWaitNoticeRecord,
@@ -25,17 +23,21 @@ import {
   memoryListQueuedLimitWaitRows,
   type QueuedLimitWaitRow,
 } from "./limit_wait_comment_store.ts";
+import {
+  isKnownLimitWaitCause,
+  LIMIT_WAIT_UNKNOWN_CAUSE,
+  limitWaitCheckTimeForMarker,
+  limitWaitLimitLabel,
+} from "./limit_wait_text.ts";
 import { type LimitWaitMarker, parseLimitWaitMarker } from "./model_run_limit.ts";
-import { MAX_MODEL_RUNS_PER_24H_ENV } from "./model_run_types.ts";
 import { fromBase64Url, toBase64Url } from "./pi_credit_marker.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
-import { MAX_QUOTA_PERCENT_5H_ENV, MAX_QUOTA_PERCENT_WEEKLY_ENV } from "./subscription_quota.ts";
 import { errorMessage } from "./util/error.ts";
 
 const LIMIT_WAIT_COMMENT_MARKER_PREFIX = "<!-- jumi-limit-wait:";
 const STATE_MARKER_PREFIX = "<!-- jumi-limit-wait-state:";
 const WAIT_ENDED_TEXT = "This wait has ended.";
-const UNKNOWN_LIMIT_CAUSE = "a limit";
+const UNKNOWN_LIMIT_CAUSE = LIMIT_WAIT_UNKNOWN_CAUSE;
 const LIMIT_WAIT_RETRY_MS = 5 * 60_000;
 const LIMIT_WAIT_CLAIM_TTL_MS = 2 * 60_000;
 
@@ -45,17 +47,7 @@ const TASK_LABELS: Record<string, string> = {
   conflict: "conflict resolution",
 };
 
-const LIMIT_CAUSES: Record<string, string> = {
-  [MAX_MODEL_RUNS_PER_24H_ENV]: "model starts per 24 hours",
-  [MAX_QUOTA_PERCENT_5H_ENV]: "five-hour subscription use",
-  [MAX_QUOTA_PERCENT_WEEKLY_ENV]: "weekly subscription use",
-  [MAX_API_KEY_USD_PER_MONTH_ENV]: "monthly API key spending",
-  [ISSUE_WORK_NEW_ISSUE_LIMIT_NAME]: "new issues per day",
-  [ISSUE_WORK_OPEN_PR_LIMIT_NAME]: "open Jumi PRs per repository",
-};
-
 const KNOWN_TASK_LABELS = new Set(Object.values(TASK_LABELS));
-const KNOWN_LIMIT_CAUSES = new Set(Object.values(LIMIT_CAUSES));
 
 interface LimitWaitCommentTarget {
   owner: string;
@@ -104,30 +96,6 @@ function limitWaitTaskLabel(kind: string): string | undefined {
   return TASK_LABELS[kind];
 }
 
-/** Plain words for every recorded limit; unfamiliar names stay "a limit". */
-function limitWaitLimitLabel(limitName: string): string {
-  return LIMIT_CAUSES[limitName] ?? UNKNOWN_LIMIT_CAUSE;
-}
-
-function pad2(value: number): string {
-  return String(value).padStart(2, "0");
-}
-
-/** Check time rounded to the nearest UTC minute. */
-function formatLimitWaitCheckTime(dueAtMs: number): string | undefined {
-  if (!Number.isFinite(dueAtMs) || dueAtMs <= 0) return undefined;
-  const rounded = Math.round(dueAtMs / 60_000) * 60_000;
-  const date = new Date(rounded);
-  return `${date.getUTCFullYear()}-${pad2(date.getUTCMonth() + 1)}-${pad2(date.getUTCDate())} ${pad2(date.getUTCHours())}:${pad2(date.getUTCMinutes())} UTC`;
-}
-
-function limitWaitCheckTimeForMarker(marker: LimitWaitMarker): string | undefined {
-  if (marker.limitName === ISSUE_WORK_OPEN_PR_LIMIT_NAME) return undefined;
-  if (typeof marker.limit === "number" && marker.limit <= 0) return undefined;
-  if (!Number.isFinite(marker.dueAtMs) || marker.dueAtMs <= marker.parkedAtMs) return undefined;
-  return formatLimitWaitCheckTime(marker.dueAtMs);
-}
-
 function encodeWaitState(state: LimitWaitCommentState): string {
   return toBase64Url(JSON.stringify(state));
 }
@@ -153,7 +121,7 @@ function decodeWaitState(token: string): LimitWaitCommentState | undefined {
   const time = rec.time;
   if (typeof rowId !== "number" || !Number.isSafeInteger(rowId) || rowId <= 0) return undefined;
   if (typeof task !== "string" || !KNOWN_TASK_LABELS.has(task)) return undefined;
-  if (typeof cause !== "string" || (cause !== UNKNOWN_LIMIT_CAUSE && !KNOWN_LIMIT_CAUSES.has(cause))) return undefined;
+  if (typeof cause !== "string" || !isKnownLimitWaitCause(cause)) return undefined;
   if (time !== null && (typeof time !== "string" || !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC$/.test(time)))
     return undefined;
   return { v: 1, rowId, task, cause, time: time === null ? null : time };

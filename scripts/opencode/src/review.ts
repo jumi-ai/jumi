@@ -37,7 +37,7 @@ import {
   resolveIndependentReviewers,
 } from "./independent_review.ts";
 import { isInfraFailure } from "./infra.ts";
-import { isModelRunLimitError } from "./model_run_limit.ts";
+import { isModelRunLimitError, parseLimitWaitMarker } from "./model_run_limit.ts";
 import { resolveOwnerReviewDenial } from "./owner_denial.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import type { OwnerPolicy } from "./owner_settings.ts";
@@ -120,6 +120,7 @@ import {
   initialIndependentReviewChainState,
   planIndependentChain,
 } from "./review_independent.ts";
+import { postReviewRunningAfterLimitWait, REVIEW_RUNNING_DESCRIPTION } from "./review_limit_wait.ts";
 import { randomReviewMcpToken, startReviewMcpServer } from "./review_mcp.ts";
 import { DEFAULT_MAX_REVIEW_MD_BYTES, loadReviewMdSectionsFromBase } from "./review_md.ts";
 import {
@@ -376,6 +377,8 @@ export interface ReviewOptions {
   noCiNote?: string;
   /** Previous job error (e.g. quota-wait marker) for the wait-budget decision. */
   previousError?: string | null;
+  /** This attempt resumed a limit-wait park; defer "running" until a model starts. */
+  resumedLimitWait?: boolean;
   /**
    * Runner name that failed the previous attempt (ledger `result_runner`).
    * With `random-start` the retry starts on the next runner, independent of
@@ -2609,15 +2612,41 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
     ...(opts.quotaRuntime ? { quotaRuntime: opts.quotaRuntime } : {}),
   });
 
-  await postReviewStatus(
-    forgeApi,
-    opts.owner,
-    opts.repo,
-    reviewedHeadSha,
-    "pending",
-    "Jumi review is running",
-    pr.html_url
-  );
+  // A review resumed from a limit wait keeps its limit message until a
+  // model actually starts: posting "running" here would flash progress
+  // on an early check that the limit refuses again. The first admitted
+  // spawn restores ordinary pending instead (see runOpts.onModelAdmitted).
+  const resumedLimitWait = opts.resumedLimitWait === true || parseLimitWaitMarker(opts.previousError) !== undefined;
+  let limitWaitRunningPosted = !resumedLimitWait;
+  const postRunningAfterLimit = async (): Promise<void> => {
+    if (limitWaitRunningPosted) return;
+    limitWaitRunningPosted = true;
+    // Arm-backed resume (the server tick armed the record-aware
+    // callback, which runs inside admission before this one): that
+    // callback is the sole running poster, confirming before posting.
+    // An independent post here could put "running" on the forge while
+    // the record still shows the limit text, stranding a later cancel.
+    if (opts.resumedLimitWait === true) return;
+    await postReviewRunningAfterLimitWait({
+      api: forgeApi,
+      owner: opts.owner,
+      repo: opts.repo,
+      headSha: reviewedHeadSha,
+      targetUrl: pr.html_url,
+      logger: log,
+    });
+  };
+  if (!resumedLimitWait) {
+    await postReviewStatus(
+      forgeApi,
+      opts.owner,
+      opts.repo,
+      reviewedHeadSha,
+      "pending",
+      REVIEW_RUNNING_DESCRIPTION,
+      pr.html_url
+    );
+  }
 
   let persisted = false;
   let persistFailed = false;
@@ -3247,6 +3276,7 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
         },
         reviewMcp: reviewMcpRef,
         verdictContract: attemptContract,
+        ...(resumedLimitWait ? { onModelAdmitted: postRunningAfterLimit } : {}),
       };
       const engineResult = await engine(runOpts);
       runnerStampForIndependence = resultRunner(engineResult, runOpts);

@@ -136,6 +136,12 @@ import {
   type ReviewFindingRow,
   selectStrictFindingTarget,
 } from "./review_jobs_findings.ts";
+import {
+  MemoryReviewLimitWaitNoticeStore,
+  PgReviewLimitWaitNoticeStore,
+  REVIEW_LIMIT_WAIT_NOTICES_SCHEMA_SQL,
+  type ReviewLimitWaitNoticeStore,
+} from "./review_limit_wait_store.ts";
 import * as publishRow from "./review_publish_row.ts";
 import { applyMemoryRecoveryOutcome, recoveryOutcomeField, savePgRecoveryOutcome } from "./review_recovery_store.ts";
 import type { ReviewSuggestionCounts, ReviewSuggestionTotalsRow } from "./review_suggestions.ts";
@@ -752,6 +758,8 @@ export interface ReviewJobStore extends modelRunLimit.ModelRunCapacityStore, iss
   listRowsForNumber(owner: string, repo: string, number: number, limit?: number): Promise<ReviewJobRecord[]>;
   /** Durable limit wait comment notice records (jumi#1544). */
   limitWaitNotices?: LimitWaitNoticeStore;
+  /** Durable review limit-wait status records (jumi#1606). */
+  reviewLimitWaitNotices?: ReviewLimitWaitNoticeStore;
   /** Newest queued worker rows watching a limit for one issue or pull request. */
   listQueuedLimitWaitRows?(owner: string, repo: string, number: number): Promise<QueuedLimitWaitRow[]>;
   /** Queued `ci-wait-pending` (plus Gitea `conflict-wait`) review rows for the router probe; bounded scan, no forge calls. */
@@ -1792,6 +1800,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   readonly pushConfirm = new MemoryPushConfirmStore();
   readonly piPoolHolds = new MemoryPiPoolHoldStore();
   readonly limitWaitNotices = new MemoryLimitWaitNoticeStore();
+  readonly reviewLimitWaitNotices = new MemoryReviewLimitWaitNoticeStore();
   readonly escalations: MemoryEscalationClaimStore;
   private nextId = 1;
   private chain = Promise.resolve();
@@ -5045,6 +5054,7 @@ export const REQUIRED_LEDGER_TABLES = [
   "jumi_issue_work_state",
   "jumi_issue_work_deployment",
   "jumi_limit_wait_notices",
+  "jumi_review_limit_wait_notices",
 ] as const;
 
 const REQUIRED_REVIEW_JOB_COLUMNS = [
@@ -5212,6 +5222,7 @@ export class PgReviewJobStore implements ReviewJobStore {
   readonly pushConfirm: PgPushConfirmStore;
   readonly piPoolHolds: PgPiPoolHoldStore;
   readonly limitWaitNotices: LimitWaitNoticeStore;
+  readonly reviewLimitWaitNotices: ReviewLimitWaitNoticeStore;
 
   constructor(private readonly sql: SqlClient) {
     this.skipLatches = new PgSkipLatchStore(sql);
@@ -5226,6 +5237,7 @@ export class PgReviewJobStore implements ReviewJobStore {
     this.pushConfirm = new PgPushConfirmStore(sql);
     this.piPoolHolds = new PgPiPoolHoldStore(sql);
     this.limitWaitNotices = new PgLimitWaitNoticeStore(sql);
+    this.reviewLimitWaitNotices = new PgReviewLimitWaitNoticeStore(sql);
   }
 
   async migrate(): Promise<void> {
@@ -5261,6 +5273,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(AUTOMERGE_RECONCILE_SCHEMA_SQL);
         await tx.unsafe(PUSH_CONFIRM_SCHEMA_SQL);
         await tx.unsafe(LIMIT_WAIT_NOTICES_SCHEMA_SQL);
+        await tx.unsafe(REVIEW_LIMIT_WAIT_NOTICES_SCHEMA_SQL);
         await tx.unsafe(mrs.MODEL_RUNS_SCHEMA_SQL);
         await tx.unsafe(issueWorkStore.ISSUE_WORK_RUNS_SCHEMA_SQL);
         await tx.unsafe(issueWorkStore.ISSUE_WORK_SCHEMA_SQL);
