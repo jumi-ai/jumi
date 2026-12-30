@@ -753,6 +753,21 @@ export async function settleReviewsForClosedPull(
       logger(`limit wait comment close reconcile failed: ${errorMessage(err)}`);
     }
   }
+  if (opts?.api) {
+    try {
+      const { finishReviewLimitWaitForClosedPull } = await import("./review_limit_wait.ts");
+      await finishReviewLimitWaitForClosedPull({
+        store: review as import("./review_jobs.ts").ReviewJobStore,
+        api: opts.api as import("./review_limit_wait.ts").ReviewLimitWaitApi,
+        owner,
+        repo,
+        prNumber,
+        logger,
+      });
+    } catch (err) {
+      logger(`review limit wait close reconcile failed: ${errorMessage(err)}`);
+    }
+  }
   const store = review as
     | { markFindingsOpenAtMerge?: (o: string, r: string, n: number) => Promise<number> }
     | undefined;
