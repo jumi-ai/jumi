@@ -31,7 +31,17 @@
  * claiming or reading the forge, so the per-second router poll never
  * spends a status read (or holds the claim admission needs) on a settled
  * head; only a changed description, an end state, or an elapsed retry
- * floor takes the claim path. A CI-taken-over row settled on plain
+ * floor takes the claim path. The tick also resolves each recorded
+ * repository's mode at most once a minute per repository (throttled on
+ * the store object, so a fresh process rechecks immediately): a parked
+ * row cannot lease until its limit reset, so `mode: off` would otherwise
+ * never be observed for a repository whose review rows are all parked
+ * and its pending status would stay pending until that reset. When the
+ * mode is `off`, the same explicit-reason pass `finishReviewLimitWaitsForRepo`
+ * uses finishes each recorded wait in that repository as skipped; a
+ * lookup failure fails open to the ordinary pass, except an owner-file
+ * lookup error, which denies (`off`) exactly as the job-start mode gate
+ * does. A CI-taken-over row settled on plain
  * pending still rechecks the ledger each tick (newer commit, newer
  * verdict, closure) so its record finishes or drops instead of going
  * stale in the tick scan. The tick scans every recorded head (like the
@@ -54,7 +64,7 @@ import { isIndependentReviewRefusal } from "./independent_review.ts";
 import { LIMIT_WAIT_UNKNOWN_CAUSE, limitWaitCheckTimeForMarker, limitWaitLimitLabel } from "./limit_wait_text.ts";
 import { type LimitWaitMarker, parseLimitWaitMarker, setActiveModelAdmittedCallback } from "./model_run_limit.ts";
 import type { Check } from "./ports.ts";
-import { REPO_MODE_OFF_REASON } from "./repo_settings.ts";
+import { isOwnerFileUnreadableError, REPO_MODE_OFF_REASON } from "./repo_settings.ts";
 import type { ReviewJobRecord } from "./review_jobs.ts";
 import {
   type ReviewLimitWaitRecord,
@@ -75,6 +85,53 @@ export const REVIEW_PLAIN_PENDING_DESCRIPTION = "Jumi review pending";
 
 const LIMIT_WAIT_RETRY_MS = 5 * 60_000;
 const LIMIT_WAIT_CLAIM_TTL_MS = 2 * 60_000;
+/** Per-repository floor between tick mode lookups (forge reads). */
+const LIMIT_WAIT_MODE_CHECK_MS = 60_000;
+
+interface ReviewLimitWaitModeCheckState {
+  lastCheckMsByRepo: Map<string, number>;
+}
+
+const modeCheckStates = new WeakMap<object, ReviewLimitWaitModeCheckState>();
+
+function modeCheckStateFor(store: object): ReviewLimitWaitModeCheckState {
+  let state = modeCheckStates.get(store);
+  if (!state) {
+    state = { lastCheckMsByRepo: new Map() };
+    modeCheckStates.set(store, state);
+  }
+  return state;
+}
+
+/**
+ * Whether `owner/repo` currently resolves to `mode: off`, throttled to
+ * one lookup per repository per `LIMIT_WAIT_MODE_CHECK_MS` per store.
+ * The throttle slot is taken before the lookup so overlapping ticks do
+ * not stampede the forge. Fail-open: a lookup failure reads as not off
+ * for this tick (the next window retries), except an owner-file lookup
+ * error, which denies (`off`) like the job-start mode gate.
+ */
+async function reviewLimitWaitRepoIsOff(opts: {
+  store: object;
+  resolveRepoMode: (owner: string, repo: string) => Promise<string>;
+  owner: string;
+  repo: string;
+  nowMs: number;
+  logger: (message: string) => void;
+}): Promise<boolean> {
+  const state = modeCheckStateFor(opts.store);
+  const key = `${opts.owner.toLowerCase()}\0${opts.repo.toLowerCase()}`;
+  const last = state.lastCheckMsByRepo.get(key);
+  if (last !== undefined && opts.nowMs >= last && opts.nowMs - last < LIMIT_WAIT_MODE_CHECK_MS) return false;
+  state.lastCheckMsByRepo.set(key, opts.nowMs);
+  try {
+    return (await opts.resolveRepoMode(opts.owner, opts.repo)) === "off";
+  } catch (err) {
+    if (isOwnerFileUnreadableError(err)) return true;
+    opts.logger(`review limit wait mode check failed ${opts.owner}/${opts.repo}: ${errorMessage(err)}`);
+    return false;
+  }
+}
 
 export interface ReviewLimitWaitApi {
   createCommitStatus(
@@ -1151,13 +1208,27 @@ export async function reconcileReviewLimitWaitAfterPark(opts: ReconcileReviewLim
  * every newer head forever once settled records pass the cap, so a push,
  * cancellation or closure on a newer head would never finish its
  * pending status. Settled records still short-circuit before any claim
- * or forge read, so the full scan costs ledger reads only.
+ * or forge read, so the full scan costs ledger reads only — except the
+ * throttled per-repository mode lookup below.
+ *
+ * When `resolveRepoMode` is supplied, each repository with recorded
+ * waits is resolved to its mode at most once a minute (see
+ * `reviewLimitWaitRepoIsOff`): a repository whose review rows are all
+ * parked on a limit cannot lease a row for the job-start off branch to
+ * observe `mode: off`, so without this the pending status would stay
+ * pending until the limit reset. An `off` repository instead gets the
+ * explicit-reason finish for every recorded row, exactly as
+ * `finishReviewLimitWaitsForRepo` does when a leased row observes off
+ * mode; rows without a record stay untouched. Without a resolver the
+ * tick keeps its ledger-only settled behaviour.
  */
 export async function reconcileReviewLimitWaitOnTick(opts: {
   store: ReviewLimitWaitStoreLike & object;
   api: ReviewLimitWaitApi;
   logger?: (message: string) => void;
   nowMs?: number | (() => number);
+  /** Repository mode for a recorded wait's repository; only `off` finishes waits. */
+  resolveRepoMode?: (owner: string, repo: string) => Promise<string>;
 }): Promise<void> {
   const logger = opts.logger ?? (() => undefined);
   const notices = reviewLimitWaitNoticesOf(opts.store);
@@ -1169,6 +1240,7 @@ export async function reconcileReviewLimitWaitOnTick(opts: {
     logger(`review limit wait tick list failed: ${errorMessage(err)}`);
     return;
   }
+  const pairs: Array<{ record: ReviewLimitWaitRecord; row: ReviewJobRecord }> = [];
   for (const record of records) {
     let row: ReviewJobRecord | undefined;
     try {
@@ -1192,7 +1264,41 @@ export async function reconcileReviewLimitWaitOnTick(opts: {
       }
       continue;
     }
-    await reconcileReviewLimitWaitForRow({ store: opts.store, api: opts.api, row, logger, nowMs: opts.nowMs });
+    pairs.push({ record, row });
+  }
+  if (pairs.length === 0) return;
+  const nowMs = resolveNowMs(opts.nowMs);
+  const byRepo = new Map<string, { owner: string; repo: string; pairs: typeof pairs }>();
+  for (const pair of pairs) {
+    const key = `${pair.record.owner.toLowerCase()}\0${pair.record.repo.toLowerCase()}`;
+    let group = byRepo.get(key);
+    if (!group) {
+      group = { owner: pair.record.owner, repo: pair.record.repo, pairs: [] };
+      byRepo.set(key, group);
+    }
+    group.pairs.push(pair);
+  }
+  for (const group of byRepo.values()) {
+    const off = opts.resolveRepoMode
+      ? await reviewLimitWaitRepoIsOff({
+          store: opts.store,
+          resolveRepoMode: opts.resolveRepoMode,
+          owner: group.owner,
+          repo: group.repo,
+          nowMs,
+          logger,
+        })
+      : false;
+    for (const { row } of group.pairs) {
+      await reconcileReviewLimitWaitForRow({
+        store: opts.store,
+        api: opts.api,
+        row,
+        logger,
+        nowMs: opts.nowMs,
+        ...(off ? { reason: REPO_MODE_OFF_REASON } : {}),
+      });
+    }
   }
 }
 

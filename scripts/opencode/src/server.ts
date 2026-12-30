@@ -1278,6 +1278,7 @@ export async function reclaimExpiredJobs(
     store,
     api,
     logger,
+    resolveRepoMode: (owner, repo) => resolveRepoMode(api, owner, repo, logger),
     ...(tickNow !== undefined ? { nowMs: tickNow } : {}),
   }).catch((err) => logger(`review limit wait tick failed: ${errorMessage(err)}`));
   return {
