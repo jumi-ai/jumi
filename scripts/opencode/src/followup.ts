@@ -2967,6 +2967,7 @@ export async function implementFollowUp(
       ...(opts.cooldownNowMs ? { cooldownNowMs: opts.cooldownNowMs } : {}),
       ...(opts.authFingerprints ? { authFingerprints: opts.authFingerprints } : {}),
       ...(opts.quotaRuntime ? { quotaRuntime: opts.quotaRuntime } : {}),
+      ...(opts.failedRunner ? { failedRunner: opts.failedRunner } : {}),
       owner,
       repo,
       prNumber: pr.number,
