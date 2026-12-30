@@ -27,7 +27,10 @@
  * claiming or reading the forge, so the per-second router poll never
  * spends a status read (or holds the claim admission needs) on a settled
  * head; only a changed description, an end state, or an elapsed retry
- * floor takes the claim path. The retry floor lets a router tick finish
+ * floor takes the claim path. A CI-taken-over row settled on plain
+ * pending still rechecks the ledger each tick (newer commit, newer
+ * verdict, closure) so its record finishes or drops instead of going
+ * stale in the bounded tick list. The retry floor lets a router tick finish
  * a stale status once forge access returns without rerunning the job.
  * Every forge failure is caught:
  * posting a notice never changes attempts, due time or model calls and
@@ -319,6 +322,64 @@ async function resolveEndReason(opts: {
   return "cancelled";
 }
 
+/**
+ * Desired outcome for a CI-taken-over row whose plain pending is already
+ * confirmed once. The takeover itself stays settled (plain pending), but
+ * the ledger still decides whether the review later ended: a newer
+ * same-head verdict drops the record (the verdict owns the status), a
+ * closed pull finishes skipped, and a newer commit finishes the old
+ * head skipped as superseded. Ledger failures settle for this tick only
+ * (back to `none`, rechecked next tick) rather than finishing with a
+ * guessed reason, and no forge read happens here, so an unchanged head
+ * stays forge-free.
+ */
+async function plainCiTakeoverDesired(opts: {
+  store: ReviewLimitWaitStoreLike;
+  row: ReviewJobRecord;
+}): Promise<Desired> {
+  const { row } = opts;
+  const sameHead = (candidate: ReviewJobRecord): boolean =>
+    (candidate.headSha ?? "").toLowerCase() === (row.headSha ?? "").toLowerCase();
+  let newerDifferentHead = false;
+  try {
+    if (typeof opts.store.listRowsForNumber === "function") {
+      const rows = await opts.store.listRowsForNumber(row.owner, row.repo, row.prNumber, 50);
+      if (
+        rows.some(
+          (candidate) =>
+            candidate.id > row.id &&
+            candidate.kind === "review" &&
+            sameHead(candidate) &&
+            (candidate.state === "succeeded" || candidate.state === "failed")
+        )
+      ) {
+        return { kind: "none", dropRecord: true };
+      }
+      newerDifferentHead = rows.some(
+        (candidate) => candidate.id > row.id && candidate.kind === "review" && !sameHead(candidate)
+      );
+    }
+  } catch {
+    return { kind: "none" };
+  }
+  try {
+    if (
+      typeof opts.store.sits?.isPullClosed === "function" &&
+      (await opts.store.sits.isPullClosed(row.owner, row.repo, row.prNumber))
+    ) {
+      const reason = "PR closed";
+      return { kind: "skipped", description: reviewSkippedStatusDescription(reason), reason };
+    }
+  } catch {
+    return { kind: "none" };
+  }
+  if (newerDifferentHead) {
+    const reason = "superseded by newer commit";
+    return { kind: "skipped", description: reviewSkippedStatusDescription(reason), reason };
+  }
+  return { kind: "none" };
+}
+
 async function computeDesired(opts: {
   store: ReviewLimitWaitStoreLike;
   row: ReviewJobRecord;
@@ -341,8 +402,10 @@ async function computeDesired(opts: {
     // instead of finishing red as "skipped: CI still pending" — unless
     // an explicit/recorded end reason (closure, off) says the review
     // really ended, which still wins below. Once plain pending is
-    // confirmed the takeover is settled (`none`), so later ticks stay
-    // forge-free until a real end or a newer result takes over. Without
+    // confirmed the takeover stays settled, but each tick still runs
+    // the cheap ledger checks in `plainCiTakeoverDesired` (newer
+    // commit, verdict, closure) so a later end finishes or drops the
+    // record instead of leaving the old head pending forever. Without
     // a record, a surviving limit marker is the only proof, and the
     // forge-only applier additionally requires the latest pending to
     // match that marker-derived text before it posts plain.
@@ -352,19 +415,27 @@ async function computeDesired(opts: {
       !opts.record?.endReason &&
       isCiWaitSkipReason((row as ReviewJobRecord & { resultReason?: string | null }).resultReason)
     ) {
-      if (opts.record?.description === REVIEW_PLAIN_PENDING_DESCRIPTION) return { kind: "none" };
+      if (opts.record?.description === REVIEW_PLAIN_PENDING_DESCRIPTION) {
+        // A record naming a newer row owns the plain pending now; only
+        // this row's own settled record rechecks the ledger for an end.
+        if (opts.record.rowId !== row.id) return { kind: "none" };
+        return plainCiTakeoverDesired({ store: opts.store, row });
+      }
       if (opts.record?.description && isReviewLimitWaitDescription(opts.record.description)) {
         return { kind: "plain" };
       }
       // Park post landed but its confirm failed (record description
-      // still null): the surviving marker plus this row's record
-      // identify the limit wait, and the applier re-checks the
-      // latest pending shape before posting plain.
+      // still null, or still the "running" a resume confirmed before
+      // the re-park): this row's record alone identifies the limit
+      // wait — a record is only created for this module's limit-wait
+      // post — because leasing the parked row has already consumed
+      // the `limit-wait:` marker (`resumeLimitWaitError`), so a
+      // surviving marker cannot be required here. The applier
+      // re-checks the latest pending shape before posting plain.
       if (
         opts.record &&
         opts.record.rowId === row.id &&
-        opts.record.description == null &&
-        parseLimitWaitMarker(row.error)
+        (opts.record.description == null || opts.record.description === REVIEW_RUNNING_DESCRIPTION)
       ) {
         return { kind: "plain" };
       }
