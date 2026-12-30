@@ -164,7 +164,6 @@ function packFiles(body: string, description = "Approved worker guidance for acm
       name: "approved-guidance",
       version: "1.0.0",
       description: "Approved worker guidance",
-      skills: "./skills",
     })}\n`,
     LICENSE: "MIT License\n",
     "skills/approved-review/SKILL.md": skillText("approved-review", description, body),
@@ -174,7 +173,12 @@ function packFiles(body: string, description = "Approved worker guidance for acm
 
 function otherPackFiles(name: string, skill: string, body: string): Record<string, string> {
   return {
-    "plugin.json": `${JSON.stringify({ name, version: "1.0.0", description: `${name} guidance` })}\n`,
+    "plugin.json": `${JSON.stringify({
+      $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+      name,
+      version: "1.0.0",
+      description: `${name} guidance`,
+    })}\n`,
     [`skills/${skill}/SKILL.md`]: skillText(skill, `${name} guidance`, body),
   };
 }

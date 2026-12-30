@@ -160,7 +160,6 @@ function packFiles(body: string): Record<string, string> {
       name: "approved-guidance",
       version: "1.0.0",
       description: "Approved review guidance",
-      skills: "./skills",
     })}\n`,
     LICENSE: "MIT License\n",
     "skills/approved-review/SKILL.md": `---\nname: approved-review\ndescription: Approved review guidance for acme/app\n---\n\n${body}\n`,
@@ -170,7 +169,12 @@ function packFiles(body: string): Record<string, string> {
 
 function neighbourFiles(): Record<string, string> {
   return {
-    "plugin.json": `${JSON.stringify({ name: "neighbour-guidance", version: "1.0.0", description: "Neighbour guidance" })}\n`,
+    "plugin.json": `${JSON.stringify({
+      $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+      name: "neighbour-guidance",
+      version: "1.0.0",
+      description: "Neighbour guidance",
+    })}\n`,
     "skills/neighbour-review/SKILL.md": `---\nname: neighbour-review\ndescription: Neighbour guidance\n---\n\n${NEIGHBOUR_BODY}\n`,
   };
 }
@@ -611,6 +615,133 @@ describe("pi skill pack review ticks", () => {
       expect(captured).not.toContain(APPROVED_BODY);
       expect(captured).toContain("denied: pi review read denies");
       expect(run.logs.join("\n")).not.toContain("pi skill packs:");
+    });
+  });
+
+  test("a minimal-manifest pack with a folded description lists in the first request with one recorded run", async () => {
+    unsandboxed();
+    await withTempDirs(["jumi-skillpack-tick-"], async (root) => {
+      const mount = join(root!, "packs", "minimal");
+      const files = {
+        "plugin.json": `${JSON.stringify({
+          $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+          name: "minimal-guidance",
+        })}\n`,
+        "skills/approved-review/SKILL.md": `---\nname: approved-review\ndescription: >-\n  Use when the\n  provider is down.\n---\n\n${APPROVED_BODY}\n`,
+      };
+      await writeTree(mount, files);
+      const catalog = join(root!, "catalog.json");
+      await writeFile(
+        catalog,
+        JSON.stringify({
+          packs: [{ name: "approved", mount, digest: digestOf(files), roles: ["review"], repos: ["acme/app"] }],
+        })
+      );
+      const checkout = join(root!, "checkout");
+      await mkdir(checkout, { recursive: true });
+      const store = new MemoryReviewJobStore();
+      await store.enqueue(
+        makeJob({ owner: "acme", repo: "app", prNumber: 7, headSha: HEAD, delivery: "d-skillpack-minimal" })
+      );
+      const config = makeConfig({ workdir: join(root!, "work"), home: join(root!, "home"), harnessMode: "pi" });
+      const captured: string[] = [];
+      const logs: string[] = [];
+      const tick = await processEngineTick(
+        store,
+        config,
+        reviewApi() as never,
+        "engine-1",
+        {
+          engine: async () => {
+            throw new Error("must not spawn legacy on pi");
+          },
+          piDeployment: deployment(catalog),
+          piSeams: {
+            sandboxAvailable: true,
+            workdirForReview: checkout,
+            sessionDepsFor: async () =>
+              makeLoopback([{ tool: "jumi_set_verdict", args: { state: "success" } }], captured),
+          },
+        } as never,
+        (message) => logs.push(message)
+      );
+      expect(tick).toBe("processed");
+      const row = await store.get(1);
+      expect(row?.state).toBe("succeeded");
+      expect(row?.piProfile).toBe("route-a");
+      expect(await store.countModelRunsInWindow(new Date())).toBe(1);
+      const first = captured[0] ?? "";
+      expect(first).toContain("<name>approved-review</name>");
+      expect(first).toContain("<description>Use when the provider is down.</description>");
+      expect(first).not.toContain(">-");
+      expect(first).not.toContain(APPROVED_BODY);
+      expect(logs.join("\n")).toContain("approved=");
+    });
+  });
+
+  test("a malformed skill ends with one safe error, saved and published, with no request, run, or stamp", async () => {
+    unsandboxed();
+    await withTempDirs(["jumi-skillpack-tick-"], async (root) => {
+      const marker = "MALFORMED-FRONTMATTER-SECRET";
+      const mount = join(root!, "packs", "malformed");
+      const files = {
+        "plugin.json": `${JSON.stringify({
+          $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+          name: "minimal-guidance",
+        })}\n`,
+        "skills/approved-review/SKILL.md": `---\nname: approved-review\ndescription: ok\n\tbad: ${marker}\n---\n\nbody\n`,
+      };
+      await writeTree(mount, files);
+      const catalog = join(root!, "catalog.json");
+      await writeFile(
+        catalog,
+        JSON.stringify({
+          packs: [{ name: "approved", mount, digest: digestOf(files), roles: ["review"], repos: ["acme/app"] }],
+        })
+      );
+      const checkout = join(root!, "checkout");
+      await mkdir(checkout, { recursive: true });
+      const statuses: Array<{ state: string; description?: string }> = [];
+      const store = new MemoryReviewJobStore();
+      await store.enqueue(
+        makeJob({ owner: "acme", repo: "app", prNumber: 7, headSha: HEAD, delivery: "d-skillpack-malformed" })
+      );
+      const config = makeConfig({ workdir: join(root!, "work"), home: join(root!, "home"), harnessMode: "pi" });
+      const captured: string[] = [];
+      const logs: string[] = [];
+      let sessions = 0;
+      await processEngineTick(
+        store,
+        config,
+        reviewApi({ statuses }) as never,
+        "engine-1",
+        {
+          engine: async () => {
+            throw new Error("must not spawn legacy on pi");
+          },
+          piDeployment: deployment(catalog),
+          piSeams: {
+            sandboxAvailable: true,
+            workdirForReview: checkout,
+            sessionDepsFor: async () => {
+              sessions += 1;
+              return makeLoopback([{ tool: "jumi_set_verdict", args: { state: "success" } }], captured);
+            },
+          },
+        } as never,
+        (message) => logs.push(message)
+      );
+      expect(sessions).toBe(0);
+      expect(captured).toEqual([]);
+      const row = await store.get(1);
+      expect(row?.error).toContain("pi skill pack approved invalid: invalid skill frontmatter");
+      expect(row?.error).not.toContain(marker);
+      expect(row?.piProfile).toBeFalsy();
+      expect(await store.countModelRunsInWindow(new Date())).toBe(0);
+      expect(statuses.some((status) => status.state === "failure")).toBe(true);
+      expect(statuses.map((status) => status.description ?? "").join("\n")).toContain("invalid skill frontmatter");
+      expect(statuses.map((status) => status.description ?? "").join("\n")).not.toContain(marker);
+      expect(logs.join("\n")).not.toContain(marker);
     });
   });
 });
