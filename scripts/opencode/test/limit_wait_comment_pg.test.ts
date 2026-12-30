@@ -327,4 +327,55 @@ describePg("Pg limit wait comments against real postgres", () => {
     expect(final?.waitRowId).toBe(newerId);
     expect(final?.needsCheck).toBe(false);
   });
+
+  test("a park during an ended-notice delete keeps a pending record so the next tick posts it", async () => {
+    const forge = statefulLimitWaitComments();
+    const row = await parkIssueWait(12, "d1", MAX_MODEL_RUNS_PER_24H_ENV, T0 + DAY);
+    await reconcileLimitWaitCommentForRow({ store, api: forge.api, botUsername: "jumi", row, nowMs: T0 });
+    const original = forge.comments.find((comment) => comment.index === 12)!;
+    expect(original.body).toContain("model starts per 24 hours");
+    await store.drop(row.jobKey);
+
+    const notices = store.limitWaitNotices;
+    const realDeleteClaimed = notices.deleteClaimed.bind(notices);
+    notices.deleteClaimed = async (owner, repo, number, token) => {
+      // A worker parks a new wait in the refresh-to-delete gap; its own claim
+      // fails while this pass still holds the record.
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d2" }));
+      const parkedId = await rowIdByDelivery("d2");
+      await setRowError(
+        parkedId,
+        encodeLimitWaitMarker({
+          limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+          limit: 1,
+          dueAtMs: T0 + 2 * DAY,
+          parkedAtMs: T0 + 10_000,
+          carriedError: null,
+        })
+      );
+      return realDeleteClaimed(owner, repo, number, token);
+    };
+    const endedAt = T0 + 10_000;
+    await reconcileLimitWaitCommentForRow({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      row,
+      nowMs: endedAt,
+    });
+    expect(forge.comments.find((comment) => comment.index === 12)?.body).toContain("This wait has ended.");
+    expect(await store.limitWaitNotices.get("kirmanak", "demo", 12)).toBeDefined();
+
+    await reconcileLimitWaitCommentsOnTick({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      nowMs: endedAt + 1_000,
+    });
+    const comments = forge.comments.filter((comment) => comment.index === 12);
+    expect(comments).toHaveLength(1);
+    expect(comments[0]!.id).toBe(original.id);
+    expect(comments[0]!.body).toContain("model starts per 24 hours");
+    expect(comments[0]!.body).toContain("2026-01-04 09:00 UTC or sooner");
+  });
 });

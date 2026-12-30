@@ -506,8 +506,8 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
   const logger = opts.logger ?? (() => undefined);
   const { store, target } = opts;
   if (!store) return;
-  const nowMs = resolveLimitWaitNowMs(opts.nowMs);
-  const failedRetryAfter = nowMs + LIMIT_WAIT_RETRY_MS;
+  const currentNowMs = (): number => resolveLimitWaitNowMs(opts.nowMs);
+  const failureRetryAfter = (): number => currentNowMs() + LIMIT_WAIT_RETRY_MS;
   const label = `${target.owner}/${target.repo}#${target.number}`;
   let claimToken: string | null = null;
   const releaseClaim = async (retryAfter: number | null): Promise<void> => {
@@ -545,12 +545,13 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
     if (!desiredWait && !record) return;
     if (notices) {
       const token = crypto.randomUUID();
+      const claimNowMs = currentNowMs();
       let claimed: LimitWaitNoticeRecord | undefined;
       try {
         claimed = await notices.claim(target.owner, target.repo, target.number, {
           token,
-          nowMs,
-          expiresAtMs: nowMs + LIMIT_WAIT_CLAIM_TTL_MS,
+          nowMs: claimNowMs,
+          expiresAtMs: claimNowMs + LIMIT_WAIT_CLAIM_TTL_MS,
           ...(desiredWait
             ? {
                 initial: {
@@ -558,7 +559,7 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
                   body: null,
                   waitKey: null,
                   waitRowId: null,
-                  updatedAt: nowMs,
+                  updatedAt: claimNowMs,
                 },
               }
             : {}),
@@ -599,7 +600,7 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
         // The forge write may have landed after another process took over the
         // claim: keep the newer confirmed body and force the next pass to
         // verify the visible comment.
-        await markNoticeNeedsCheck(store, target, commentId, nowMs, logger);
+        await markNoticeNeedsCheck(store, target, commentId, currentNowMs(), logger);
       }
       return confirmed;
     };
@@ -647,11 +648,33 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
         );
       } catch (err) {
         logger(`limit wait comment edit failed ${label}: ${errorMessage(err)}`);
-        await releaseClaim(failedRetryAfter);
+        await releaseClaim(failureRetryAfter());
         return;
       }
       await confirmWritten(existing.id, desired);
       await releaseClaim(null);
+    };
+    const rearmPendingNotice = async (): Promise<void> => {
+      if (!notices) return;
+      const token = crypto.randomUUID();
+      const at = currentNowMs();
+      try {
+        const reclaimed = await notices.claim(target.owner, target.repo, target.number, {
+          token,
+          nowMs: at,
+          expiresAtMs: at + LIMIT_WAIT_CLAIM_TTL_MS,
+          initial: {
+            commentId: null,
+            body: null,
+            waitKey: null,
+            waitRowId: null,
+            updatedAt: at,
+          },
+        });
+        if (reclaimed) await releaseNoticeClaim(store, target, token, null, logger);
+      } catch (err) {
+        logger(`limit wait notice rearm failed ${label}: ${errorMessage(err)}`);
+      }
     };
     const settleEndedNotice = async (
       existing: { id: number; body?: string } | undefined,
@@ -666,10 +689,18 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
         return;
       }
       const deleted = await deleteClaimedNotice(store, target, claimToken, logger);
-      if (!deleted && claimToken !== null && existing) {
-        await markNoticeNeedsCheck(store, target, existing.id, nowMs, logger);
+      if (!deleted) {
+        if (claimToken !== null && existing) {
+          await markNoticeNeedsCheck(store, target, existing.id, currentNowMs(), logger);
+        }
+        await releaseClaim(null);
+        return;
       }
-      await releaseClaim(null);
+      claimToken = null;
+      // A park between the last read and the delete had its claim refused by
+      // this pass; put a pending record back so the next tick shows it.
+      const afterDelete = await refreshDesired();
+      if (!afterDelete.ok || afterDelete.desired) await rearmPendingNotice();
     };
     const applyEndedToExisting = async (
       existing: { id: number; body?: string },
@@ -702,7 +733,7 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
           );
         } catch (err) {
           logger(`limit wait comment end failed ${label}: ${errorMessage(err)}`);
-          await releaseClaim(failedRetryAfter);
+          await releaseClaim(failureRetryAfter());
           return;
         }
       }
@@ -750,7 +781,7 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
     if (desiredWait) {
       const lookup = await lookupExisting();
       if (lookup.kind === "stop") {
-        await releaseClaim(failedRetryAfter);
+        await releaseClaim(failureRetryAfter());
         return;
       }
       if (lookup.kind === "unavailable") {
@@ -793,7 +824,7 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
         );
       } catch (err) {
         logger(`limit wait comment post failed ${label}: ${errorMessage(err)}`);
-        await releaseClaim(failedRetryAfter);
+        await releaseClaim(failureRetryAfter());
         return;
       }
       await confirmWritten(commentIdOf(created), desiredWait);
@@ -824,7 +855,7 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
     }
     const lookup = await lookupExisting();
     if (lookup.kind === "stop") {
-      await releaseClaim(failedRetryAfter);
+      await releaseClaim(failureRetryAfter());
       return;
     }
     if (lookup.kind === "unavailable") {
@@ -944,7 +975,6 @@ export async function reconcileLimitWaitCommentsForRepo(opts: {
     return;
   }
   if (records.length === 0) return;
-  const nowMs = resolveLimitWaitNowMs(opts.nowMs);
   for (const record of records) {
     await reconcileLimitWaitComment({
       store: opts.store,
@@ -952,7 +982,7 @@ export async function reconcileLimitWaitCommentsForRepo(opts: {
       botUsername: opts.botUsername,
       target: { owner: record.owner, repo: record.repo, number: record.number },
       ...(opts.logger ? { logger: opts.logger } : {}),
-      nowMs,
+      ...(opts.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
       ...(opts.forceEnded ? { forceEnded: true } : {}),
     });
   }
@@ -998,7 +1028,6 @@ export async function reconcileLimitWaitCommentsOnTick(opts: {
     }
   }
   if (targets.size === 0) return 0;
-  const nowMs = resolveLimitWaitNowMs(opts.nowMs);
   for (const target of targets.values()) {
     await reconcileLimitWaitComment({
       store: opts.store,
@@ -1006,7 +1035,7 @@ export async function reconcileLimitWaitCommentsOnTick(opts: {
       botUsername: opts.botUsername,
       target,
       ...(opts.logger ? { logger: opts.logger } : {}),
-      nowMs,
+      ...(opts.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
     });
   }
   return targets.size;

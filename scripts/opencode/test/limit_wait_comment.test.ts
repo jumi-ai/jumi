@@ -16,9 +16,21 @@ import { MemoryReviewJobStore, WORKER_JOB_KINDS } from "../src/review_jobs.ts";
 import { MAX_QUOTA_PERCENT_5H_ENV, MAX_QUOTA_PERCENT_WEEKLY_ENV } from "../src/subscription_quota.ts";
 import { processWorkerTick } from "../src/worker.ts";
 import { settleReviewsForClosedPull } from "../src/worker_pr_close.ts";
+import { createWorkerFetchHandler } from "../src/worker_server.ts";
 import { cancelLedgerWorkerJobs } from "../src/worker_webhook.ts";
 import { makeIssueApi } from "./fakes/forge.ts";
-import { makeComment, makeIssue, makeIssueJob, makePR, makeRepo, makeUser, makeWorkerConfig } from "./fixtures.ts";
+import {
+  encodeJson,
+  makeComment,
+  makeIssue,
+  makeIssueJob,
+  makeIssuePayload,
+  makePR,
+  makeRepo,
+  makeUser,
+  makeWorkerConfig,
+  signBody,
+} from "./fixtures.ts";
 import { deferredGate, statefulLimitWaitComments as statefulComments, waitFor } from "./harness/limit_wait_comments.ts";
 import { withDirs } from "./harness/temp.ts";
 
@@ -1198,5 +1210,201 @@ describe("limit wait comment ledger claims and retries", () => {
       expect(final?.waitRowId).toBe(newerRow.id);
       expect(final?.needsCheck).toBe(false);
     });
+  });
+
+  test("a later target on one tick still claims for a full TTL after an earlier target's slow search", async () => {
+    const store = new MemoryReviewJobStore();
+    const forge = statefulComments();
+    for (const number of [12, 13]) {
+      await store.enqueueIssue(makeIssueJob({ issueNumber: number, delivery: `d${number}` }));
+      const row = store.rows.find((candidate) => candidate.issueNumber === number)!;
+      row.error = encodeLimitWaitMarker({
+        limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+        limit: 1,
+        dueAtMs: T0 + DAY,
+        parkedAtMs: T0,
+        carriedError: null,
+      });
+      await store.limitWaitNotices.put({
+        owner: "kirmanak",
+        repo: "demo",
+        number,
+        commentId: null,
+        body: null,
+        waitKey: null,
+        waitRowId: null,
+        updatedAt: T0,
+        claimToken: null,
+        claimExpiresAt: null,
+        retryAfter: null,
+        needsCheck: false,
+      });
+    }
+    const firstGate = deferredGate();
+    const secondGate = deferredGate();
+    forge.state.findGates.push(firstGate.promise, secondGate.promise);
+    const clock = { now: T0 };
+    const tick = reconcileLimitWaitCommentsOnTick({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      nowMs: () => clock.now,
+    });
+    await waitFor(() => forge.calls().find === 1, "the first target to search");
+    // The first target spends longer than a claim TTL in its forge search.
+    clock.now = T0 + 2 * 60_000 + 10_000;
+    firstGate.release();
+    await waitFor(() => forge.calls().find === 2, "the second target to search");
+    const row13 = store.rows.find((candidate) => candidate.issueNumber === 13)!;
+    await reconcileLimitWaitCommentForRow({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      row: row13,
+      nowMs: clock.now,
+    });
+    expect(forge.calls()).toEqual({ find: 2, create: 1, update: 0 });
+    secondGate.release();
+    await tick;
+    expect(forge.calls()).toEqual({ find: 2, create: 2, update: 0 });
+    expect(forge.comments.filter((comment) => comment.index === 12)).toHaveLength(1);
+    expect(forge.comments.filter((comment) => comment.index === 13)).toHaveLength(1);
+    expect(forge.stats()).toEqual({ creates: 2, edits: 0 });
+  });
+
+  test("a park during an ended-notice delete keeps a pending record so the next tick posts it", async () => {
+    const store = new MemoryReviewJobStore();
+    const forge = statefulComments();
+    await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d1" }));
+    const first = store.rows[0]!;
+    first.error = encodeLimitWaitMarker({
+      limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+      limit: 1,
+      dueAtMs: T0 + DAY,
+      parkedAtMs: T0,
+      carriedError: null,
+    });
+    await reconcileLimitWaitCommentForRow({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      row: first,
+      nowMs: T0,
+    });
+    const original = forge.comments.find((comment) => comment.index === 12)!;
+    expect(original.body).toContain("model starts per 24 hours");
+    await store.drop(first.jobKey);
+
+    const notices = store.limitWaitNotices;
+    const realDeleteClaimed = notices.deleteClaimed.bind(notices);
+    notices.deleteClaimed = async (owner, repo, number, token) => {
+      // A worker parks a new wait in the refresh-to-delete gap; its own claim
+      // fails while this pass still holds the record.
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d2" }));
+      const parked = store.rows.find((candidate) => candidate.delivery === "d2")!;
+      parked.error = encodeLimitWaitMarker({
+        limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+        limit: 1,
+        dueAtMs: T0 + 2 * DAY,
+        parkedAtMs: T0 + 10_000,
+        carriedError: null,
+      });
+      return realDeleteClaimed(owner, repo, number, token);
+    };
+    const endedAt = T0 + 10_000;
+    await reconcileLimitWaitCommentForRow({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      row: first,
+      nowMs: endedAt,
+    });
+    expect(forge.comments.find((comment) => comment.index === 12)?.body).toContain("This wait has ended.");
+    expect(await store.limitWaitNotices.get("kirmanak", "demo", 12)).toBeDefined();
+
+    await reconcileLimitWaitCommentsOnTick({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      nowMs: endedAt + 1_000,
+    });
+    const comments = forge.comments.filter((comment) => comment.index === 12);
+    expect(comments).toHaveLength(1);
+    expect(comments[0]!.id).toBe(original.id);
+    expect(comments[0]!.body).toContain("model starts per 24 hours");
+    expect(comments[0]!.body).toContain("2026-01-04 09:00 UTC or sooner");
+  });
+});
+
+describe("limit wait comment closed targets", () => {
+  test("a parked GitHub issue closed through the worker-server handler ends its wait comment", async () => {
+    const store = new MemoryReviewJobStore();
+    const forge = statefulComments();
+    await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d1" }));
+    const parked = store.rows[0]!;
+    parked.error = encodeLimitWaitMarker({
+      limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+      limit: 1,
+      dueAtMs: T0 + DAY,
+      parkedAtMs: T0,
+      carriedError: null,
+    });
+    await reconcileLimitWaitCommentForRow({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      row: parked,
+      nowMs: T0,
+    });
+    expect(forge.comments.find((comment) => comment.index === 12)?.body).toContain("model starts per 24 hours");
+
+    const handler = createWorkerFetchHandler(
+      makeWorkerConfig({
+        forge: "github",
+        githubWebhookSecret: "webhook-secret",
+        botUsername: "jumi",
+      }),
+      {
+        queue: { enqueue: (job) => store.enqueueIssue(job) },
+        holdStore: store,
+        api: forge.api as never,
+        logger: () => undefined,
+      }
+    );
+    const raw = encodeJson(
+      makeIssuePayload({
+        action: "closed",
+        issue: makeIssue({
+          number: 12,
+          state: "closed",
+          labels: [],
+          assignee: null,
+          assignees: [],
+          html_url: "https://github.com/kirmanak/demo/issues/12",
+        }),
+        repository: makeRepo({
+          full_name: "kirmanak/demo",
+          html_url: "https://github.com/kirmanak/demo",
+          clone_url: "https://github.com/kirmanak/demo.git",
+        }),
+        sender: makeUser({ login: "alice", type: "User" }),
+      })
+    );
+    const signature = await signBody(raw, "webhook-secret");
+    const response = await handler(
+      new Request("https://worker.test/webhooks/github", {
+        method: "POST",
+        body: raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer,
+        headers: {
+          "content-type": "application/json",
+          "x-hub-signature-256": `sha256=${signature}`,
+          "x-github-event": "issues",
+          "x-github-delivery": "github-close-limit-wait",
+        },
+      })
+    );
+    expect(response.status).toBe(202);
+    expect(forge.comments.find((comment) => comment.index === 12)?.body).toContain("This wait has ended.");
+    expect(await store.limitWaitNotices.get("kirmanak", "demo", 12)).toBeUndefined();
   });
 });

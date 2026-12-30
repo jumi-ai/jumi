@@ -14,6 +14,8 @@ interface LimitWaitCommentState {
   failUpdate: boolean;
   /** When set, the next find waits for the gate before answering. */
   findGate: Promise<void> | null;
+  /** One-shot gates consumed by the next finds in order. */
+  findGates: Promise<void>[];
   /** When set, the next update waits for the gate before answering. */
   updateGate: Promise<void> | null;
   /** One-shot gates consumed by the next updates in order. */
@@ -30,6 +32,7 @@ export function statefulLimitWaitComments(
     failCreate: false,
     failUpdate: false,
     findGate: null,
+    findGates: [],
     updateGate: null,
     updateGates: [],
   };
@@ -46,7 +49,8 @@ export function statefulLimitWaitComments(
     listOpenPulls: async () => (opts.pulls ? await opts.pulls() : []) as never,
     findStickyIssueComment: async (_owner, _repo, index, botUsername, marker) => {
       calls.find++;
-      if (state.findGate) await state.findGate;
+      const gate = state.findGates.shift() ?? state.findGate;
+      if (gate) await gate;
       if (state.failFind) throw new Error("forge unavailable");
       const found = comments.find(
         (c) => c.index === index && c.user.login.toLowerCase() === botUsername.toLowerCase() && c.body.includes(marker)

@@ -1894,9 +1894,10 @@ export async function handleGithubWebhookEvent(
           await deleteCheckpointForIssueViaForge(deps.worker.api ?? {}, owner, repo, payload.issue.number, {
             log: logger,
           });
-          const store = (deps.worker.review ?? deps.review) as unknown as
-            | import("./review_jobs.ts").ReviewJobStore
-            | undefined;
+          const store = (deps.worker.issueWorkStore ??
+            deps.worker.review ??
+            deps.review ??
+            deps.worker.queue) as unknown as import("./review_jobs.ts").ReviewJobStore | undefined;
           if (store && deps.worker.api) {
             const { reconcileLimitWaitCommentForClosedTarget } = await import("./limit_wait_comment.ts");
             await reconcileLimitWaitCommentForClosedTarget({
