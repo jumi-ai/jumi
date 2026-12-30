@@ -28,6 +28,7 @@ import {
 } from "./pi_profiles.ts";
 import { runPiPromptWithAbort } from "./pi_prompt_abort.ts";
 import { buildPiSessionEnv, createGuardedPiReadTool } from "./pi_review.ts";
+import { piSkillPackLogLine, piSkillPackReadFiles } from "./pi_skill_packs.ts";
 import {
   assertPiWorkerSandboxAvailable,
   buildPiWorkerScope,
@@ -141,6 +142,7 @@ export async function startPiWorkerSession(opts: PiWorkerAttemptOptions): Promis
   const guardedRead = createGuardedPiReadTool({
     cwd: opts.workdir,
     deniedPrefixes: [agentDir, shellHome],
+    ...(opts.skillPacks && opts.skillPacks.length > 0 ? { packFiles: piSkillPackReadFiles(opts.skillPacks) } : {}),
     onCall: (path, denied) => {
       toolCalls.push({ name: "read", args: { path }, ok: !denied, text: denied ? "denied" : "ran" });
     },
@@ -180,7 +182,10 @@ export async function startPiWorkerSession(opts: PiWorkerAttemptOptions): Promis
       toolCalls.push({ name: "write", args: { path }, ok: !denied, text: denied ? "denied" : "ran" });
     },
   });
-  const resourceLoader = createTrustedPiWorkerResourceLoader(opts.baseInstructions, opts.intent);
+  if (opts.skillPacks && opts.skillPacks.length > 0) {
+    logger(piSkillPackLogLine(opts.skillPacks));
+  }
+  const resourceLoader = createTrustedPiWorkerResourceLoader(opts.baseInstructions, opts.intent, opts.skillPacks);
   await resourceLoader.reload();
   const settingsManager = createPiWorkerSettings(opts.intent);
   const sessionManager = SessionManager.inMemory(opts.workdir);

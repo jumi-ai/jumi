@@ -102,12 +102,13 @@ function expectCatalogError(text: string, needle: string): void {
 
 async function loadSingle(
   catalog: string,
-  opts: { owner?: string; repo?: string; forbiddenRoots?: string[] } = {}
+  opts: { owner?: string; repo?: string; role?: "review" | "worker"; forbiddenRoots?: string[] } = {}
 ): Promise<Awaited<ReturnType<typeof loadPiSkillPacksForRepo>>> {
   return loadPiSkillPacksForRepo({
     file: catalog,
     owner: opts.owner ?? "acme",
     repo: opts.repo ?? "app",
+    ...(opts.role ? { role: opts.role } : {}),
     forbiddenRoots: opts.forbiddenRoots ?? [],
   });
 }
@@ -153,9 +154,14 @@ describe("pi skill pack catalog", () => {
     expectCatalogError(cat({ packs: [{ ...good, digest: "sha512:" + "a".repeat(64) }] }), "invalid digest");
     expectCatalogError(cat({ packs: [{ ...good, digest: "g".repeat(64) }] }), "invalid digest");
     expectCatalogError(cat({ packs: [{ ...good, roles: [] }] }), "review");
-    expectCatalogError(cat({ packs: [{ ...good, roles: ["worker"] }] }), "review");
+    expectCatalogError(cat({ packs: [{ ...good, roles: ["admin"] }] }), "review");
     expectCatalogError(cat({ packs: [{ ...good, roles: ["review", "review"] }] }), "review");
     expectCatalogError(cat({ packs: [{ ...good, roles: "review" }] }), "review");
+    expect(parsePiSkillPackCatalog(cat({ packs: [{ ...good, roles: ["worker"] }] }))[0]?.roles).toEqual(["worker"]);
+    expect(parsePiSkillPackCatalog(cat({ packs: [{ ...good, roles: ["review", "worker"] }] }))[0]?.roles).toEqual([
+      "review",
+      "worker",
+    ]);
     expectCatalogError(cat({ packs: [{ ...good, repos: [] }] }), "exact");
     expectCatalogError(cat({ packs: [{ ...good, repos: ["acme/*"] }] }), "exact");
     expectCatalogError(cat({ packs: [{ ...good, repos: ["*"] }] }), "exact");
@@ -203,6 +209,47 @@ describe("pi skill pack loading", () => {
       expect(packs[0]?.files.get("plugin.json")).toContain("approved-guidance");
       // No match: nothing inspected, even though the mount exists.
       expect(await loadSingle(catalog, { repo: "other" })).toEqual([]);
+    });
+  });
+
+  test("roles select review and worker packs independently, including dual-role packs", async () => {
+    await withTempDirs(["jumi-packs-"], async (root) => {
+      const files = standardFiles();
+      const reviewMount = join(root!, "review-pack");
+      const workerMount = join(root!, "worker-pack");
+      await writeTree(reviewMount, files);
+      await writeTree(workerMount, files);
+      const catalog = await writeCatalog(root!, [
+        entryJson({ mount: reviewMount, digest: digestOf(files), roles: ["review"] }),
+        entryJson({ name: "worker-pack", mount: workerMount, digest: digestOf(files), roles: ["worker"] }),
+      ]);
+      expect((await loadSingle(catalog)).map((pack) => pack.name)).toEqual(["approved"]);
+      expect((await loadSingle(catalog, { role: "review" })).map((pack) => pack.name)).toEqual(["approved"]);
+      expect((await loadSingle(catalog, { role: "worker" })).map((pack) => pack.name)).toEqual(["worker-pack"]);
+
+      const dualMount = join(root!, "dual-pack");
+      const dualFiles = {
+        ...files,
+        "skills/approved-review/SKILL.md": skillText("approved-review", "Dual guidance"),
+      };
+      await writeTree(dualMount, dualFiles);
+      const dualCatalog = await writeCatalog(root!, [
+        entryJson({ name: "dual", mount: dualMount, digest: digestOf(dualFiles), roles: ["review", "worker"] }),
+      ]);
+      expect((await loadSingle(dualCatalog, { role: "review" })).map((pack) => pack.name)).toEqual(["dual"]);
+      expect((await loadSingle(dualCatalog, { role: "worker" })).map((pack) => pack.name)).toEqual(["dual"]);
+
+      const brokenCatalog = await writeCatalog(root!, [
+        entryJson({
+          name: "broken-review",
+          mount: join(root!, "missing-review"),
+          digest: "sha256:" + "a".repeat(64),
+          roles: ["review"],
+        }),
+        entryJson({ name: "worker-ok", mount: workerMount, digest: digestOf(files), roles: ["worker"] }),
+      ]);
+      expect((await loadSingle(brokenCatalog, { role: "worker" })).map((pack) => pack.name)).toEqual(["worker-ok"]);
+      await expectPackError(loadSingle(brokenCatalog, { role: "review" }), "mount missing");
     });
   });
 

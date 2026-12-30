@@ -184,7 +184,7 @@ import {
   piReviewTimeoutHopMessage,
 } from "./pi_review_timeout.ts";
 import { throwIfPiShutdownInterrupted } from "./pi_shutdown_contract.ts";
-import { loadPiSkillPacksForRepo, PiSkillPackError, type VerifiedPiSkillPack } from "./pi_skill_packs.ts";
+import { piSkillPackGate } from "./pi_skill_pack_gate.ts";
 import { buildPiWorkerPromptWithVerify, invokePiWorkerWithVerify, loadPiVerifyForJob } from "./pi_verify_job.ts";
 import type { PiWorkerIntent } from "./pi_worker.ts";
 import { loadPiWorkerReviewRulesForJob } from "./pi_worker_review_rules.ts";
@@ -1030,20 +1030,15 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     // Skill packs load once, lazily, at the first eligible route's admission
     // (after skips and carry, before the model-run check records a start),
     // and the verified snapshot rides every route handoff in this attempt.
-    let skillPacks: readonly VerifiedPiSkillPack[] = [];
-    let skillPacksLoad: Promise<readonly VerifiedPiSkillPack[]> | undefined;
-    const ensureSkillPacks = (): Promise<readonly VerifiedPiSkillPack[]> => {
-      skillPacksLoad ??= loadPiSkillPacksForRepo({
-        file: opts.deployment.skillPacksFile,
-        owner: opts.owner,
-        repo: opts.repo,
-        forbiddenRoots: [workspace, opts.config.workdir, opts.config.home, process.env.HOME ?? ""],
-      }).then((packs) => {
-        skillPacks = packs;
-        return packs;
-      });
-      return skillPacksLoad;
-    };
+    const skillPackGate = piSkillPackGate({
+      file: opts.deployment.skillPacksFile,
+      owner: opts.owner,
+      repo: opts.repo,
+      role: "review",
+      forbiddenRoots: [workspace, opts.config.workdir, opts.config.home, process.env.HOME ?? ""],
+      save: persistPi,
+      log,
+    });
     const hop = await runPiHop({
       routes: piReviewRoutes.length === 1 ? [piReviewRoutes[0]!] : [piReviewRoutes[0]!, piReviewRoutes[1]!],
       catalog: opts.deployment.catalog,
@@ -1053,7 +1048,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       role,
       lease,
       admitAttempt: async () => {
-        await ensureSkillPacks();
+        await skillPackGate.ensure();
         await beforeModelRun();
       },
       ...piCreditHopCallbacks(piCredit),
@@ -1082,7 +1077,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
           routeName: route.name,
           ...(opts.seams?.promptTimer ? { promptTimer: opts.seams.promptTimer } : {}),
           ...(route.effort ? { thinkingLevel: route.effort } : {}),
-          ...(skillPacks.length > 0 ? { skillPacks } : {}),
+          ...(skillPackGate.packs().length > 0 ? { skillPacks: skillPackGate.packs() } : {}),
         });
         const adapterResult = piSessionToAdapterResult(
           result.status,
@@ -1095,16 +1090,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         notePiCreditExhausted(creditObservations, opts.seams, log, role, route, piCreditReasonOf(adapterResult));
         return adapterResult;
       },
-    }).catch(async (err) => {
-      // Terminal before inference: save the safe error with no attempt stamp
-      // and let the tick publish it through normal failure handling.
-      if (err instanceof PiSkillPackError) {
-        log(err.message);
-        await persistPi({ kind: "error", error: err.message });
-        throw new EngineFailedError(err.message, false);
-      }
-      throw err;
-    });
+    }).catch((err) => skillPackGate.fail(err));
 
     throwIfPiShutdownInterrupted({ ...opts, kind: "review" });
     if (hop.status === "deferred") throw piCredit.deferredErrorFromHop(hop);
@@ -2193,6 +2179,23 @@ export async function runPiWorkerJob(
     const piHopSnapshots = piProvenance.snapshots;
     const workerRouteStores = new Map<string, WorkerResultStore>();
     let cleanAttemptPending = false;
+    // Skill packs load once, lazily, at the first eligible route's admission
+    // (after model-free skips, setup, and publication recovery, before the
+    // model-run check records a start), and the verified snapshot rides every
+    // route handoff and verify repair turn in this attempt.
+    const workerSkillPackGate = piSkillPackGate({
+      file: opts.deployment.skillPacksFile,
+      owner: opts.owner,
+      repo: opts.repo,
+      role: "worker",
+      forbiddenRoots: [workdir, opts.config.workdir, opts.config.home, process.env.HOME ?? ""],
+      save: savePi,
+      log,
+      // A pre-inference pack failure is not a conflict merge throw.
+      beforeFail: () => {
+        conflictPinned = undefined;
+      },
+    });
     const hop = await runPiHop({
       routes: piWorkerRoutes.length === 1 ? [piWorkerRoutes[0]!] : [piWorkerRoutes[0]!, piWorkerRoutes[1]!],
       catalog: opts.deployment.catalog,
@@ -2201,7 +2204,14 @@ export async function runPiWorkerJob(
       scope,
       role,
       lease,
-      admitAttempt: () => beforeModelRun(),
+      admitAttempt: async () => {
+        await workerSkillPackGate.ensure();
+        if (opts.kind === "conflict" && conflictPinned) {
+          const { clearStalePiConflictThrowForJob } = await import("./pi_conflict_cap.ts");
+          await clearStalePiConflictThrowForJob(opts, conflictPinned);
+        }
+        await beforeModelRun();
+      },
       ...piCreditHopCallbacks(piCredit),
       beforeRetry: async ({ previous }) => {
         // A credit rejection also needs a verified clean checkout + fresh store;
@@ -2260,6 +2270,7 @@ export async function runPiWorkerJob(
             logger: log,
             routeName: route.name,
             ...(route.effort ? { thinkingLevel: route.effort } : {}),
+            ...(workerSkillPackGate.packs().length > 0 ? { skillPacks: workerSkillPackGate.packs() } : {}),
             activeVerify: loadedVerify?.verify,
             verifyTimeoutMs: loadedVerify?.timeoutMs ?? 0,
             verifyAttempts: loadedVerify?.attempts ?? 0,
@@ -2287,7 +2298,7 @@ export async function runPiWorkerJob(
           piHopSnapshots.push({ route, before: piBefore, after: piAfter });
         }
       },
-    });
+    }).catch((err) => workerSkillPackGate.fail(err));
 
     throwIfPiShutdownInterrupted(opts);
     if (hop.status === "deferred") {

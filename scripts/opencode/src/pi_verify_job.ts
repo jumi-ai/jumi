@@ -20,6 +20,7 @@ import {
   type PiCreditExhaustedObservation,
   type PiProviderOutcome,
 } from "./pi_profiles.ts";
+import type { VerifiedPiSkillPack } from "./pi_skill_packs.ts";
 import { piTelemetryFieldsForOutcome } from "./pi_telemetry.ts";
 import type { PiWorkerIntent } from "./pi_worker.ts";
 import { startPiWorkerSession } from "./pi_worker_session.ts";
@@ -138,6 +139,8 @@ export async function invokePiWorkerWithVerify(opts: {
   logger: (message: string) => void;
   routeName: string;
   thinkingLevel?: string;
+  /** Verified deployment skill packs for this session and its verify repair turns (jumi#1609). */
+  skillPacks?: readonly VerifiedPiSkillPack[];
   activeVerify?: RepoVerify;
   verifyTimeoutMs: number;
   verifyAttempts: number;
@@ -160,6 +163,7 @@ export async function invokePiWorkerWithVerify(opts: {
     logger: log,
     routeName: opts.routeName,
     ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}),
+    ...(opts.skillPacks && opts.skillPacks.length > 0 ? { skillPacks: opts.skillPacks } : {}),
   });
   const finishIncomplete = async (reason: string | undefined, provider: PiProviderOutcome) => {
     await handle.dispose().catch(() => undefined);

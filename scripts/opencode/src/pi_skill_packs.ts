@@ -1,16 +1,17 @@
 /**
- * Deployment-owned Pi review skill packs (jumi#1522).
+ * Deployment-owned Pi review and worker skill packs (jumi#1522, jumi#1609).
  *
  * A deployer mounts a read-only JSON catalog (`JUMI_PI_SKILL_PACKS_FILE`)
  * and one read-only directory per pack, outside every checkout, writable
- * job path, agent directory, and shell home. Production Pi review sessions
- * (including one-shot reviews) load only the packs whose `repos` name the
- * reviewed `owner/repo` exactly; workers, legacy runners, evals, and probes
- * never read this module's loader. Each selected pack is inspected once per
- * job attempt, after skips and green-review carry and before the first
- * model-run admission, and the verified bytes are handed to the session as
- * an in-memory snapshot: later catalog or mount changes never alter a
- * running attempt or a route handoff inside it.
+ * job path, agent directory, and shell home. Production Pi review and worker
+ * sessions (including one-shot jobs) load only the packs whose `repos` name
+ * the job's `owner/repo` exactly and whose `roles` include the session role
+ * (`review` or `worker`); legacy runners, evals, and probes never read this
+ * module's loader. Each selected pack is inspected once per job attempt,
+ * after model-free skips and before the first model-run admission, and the
+ * verified bytes are handed to the session as an in-memory snapshot: later
+ * catalog or mount changes never alter a running attempt, a route handoff
+ * inside it, or a worker verify repair turn.
  *
  * A valid pack is text only: a root `plugin.json` (Agent Plugins 1.0.0
  * manifest subset, no hooks/MCP/scripts), an optional root `LICENSE`, and
@@ -21,17 +22,20 @@
  * logical file in fixed relative-path order, each path and each file's
  * original bytes prefixed with their 8-byte big-endian lengths.
  *
- * Failures are terminal for the review and carry only a safe pack name (or
- * "catalog") and a short fixed reason: raw file contents and parser errors
- * never reach a log or the forge.
+ * Failures are terminal for the review or worker job and carry only a safe
+ * pack name (or "catalog") and a short fixed reason: raw file contents and
+ * parser errors never reach a log or the forge.
  */
 
 import { createHash } from "node:crypto";
 import { lstat, readdir, readFile, readlink, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, resolve, sep } from "node:path";
 
-/** Deployment-owned Pi skill pack catalog file. Unset leaves Pi reviews unchanged. */
+/** Deployment-owned Pi skill pack catalog file. Unset leaves Pi reviews and workers unchanged. */
 export const PI_SKILL_PACKS_FILE_ENV = "JUMI_PI_SKILL_PACKS_FILE" as const;
+
+/** Catalog entry roles that may select a pack. */
+export type PiSkillPackRole = "review" | "worker";
 
 /** Markdown files in a pack may carry at most this many UTF-16 code units. */
 export const PI_SKILL_PACK_MAX_MARKDOWN_UNITS = 8000;
@@ -68,7 +72,7 @@ export interface PiSkillPackCatalogEntry {
   mount: string;
   /** Normalized `sha256:<lowercase hex>` pin. */
   digest: string;
-  roles: string[];
+  roles: PiSkillPackRole[];
   repos: string[];
 }
 
@@ -118,6 +122,11 @@ export function piSkillPackReadFiles(packs: readonly VerifiedPiSkillPack[]): Rea
     for (const [rel, text] of pack.files) out.set(join(pack.mount, rel), text);
   }
   return out;
+}
+
+/** Safe session-start log line naming each verified pack and its digest. */
+export function piSkillPackLogLine(packs: readonly VerifiedPiSkillPack[]): string {
+  return `pi skill packs: ${packs.map((pack) => `${pack.name}=${pack.digest}`).join(", ")}`;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -177,10 +186,10 @@ export function parsePiSkillPackCatalog(text: string): PiSkillPackCatalogEntry[]
     if (
       !Array.isArray(roles) ||
       roles.length === 0 ||
-      roles.some((role) => role !== "review") ||
+      roles.some((role) => role !== "review" && role !== "worker") ||
       new Set(roles).size !== roles.length
     ) {
-      throw fail("roles must be a nonempty review list");
+      throw fail("roles must be a nonempty review/worker list");
     }
     const repos = raw.repos;
     if (!Array.isArray(repos) || repos.length === 0) throw fail("repos must be a nonempty exact list");
@@ -204,7 +213,7 @@ export function parsePiSkillPackCatalog(text: string): PiSkillPackCatalogEntry[]
       name,
       mount: resolve(mount),
       digest: `sha256:${(digestMatch[1] as string).toLowerCase()}`,
-      roles: [...roles],
+      roles: [...(roles as PiSkillPackRole[])],
       repos: [...(repos as string[])],
     });
     mounts.push(resolve(mount));
@@ -540,6 +549,8 @@ export async function loadPiSkillPacksForRepo(opts: {
   file?: string | null;
   owner: string;
   repo: string;
+  /** Session role selecting `review`, `worker`, or both; defaults to `review`. */
+  role?: PiSkillPackRole;
   forbiddenRoots?: readonly string[];
 }): Promise<VerifiedPiSkillPack[]> {
   const file = (opts.file ?? "").trim();
@@ -592,8 +603,9 @@ export async function loadPiSkillPacksForRepo(opts: {
     }
   }
   const repoKey = `${opts.owner}/${opts.repo}`.toLowerCase();
+  const role: PiSkillPackRole = opts.role ?? "review";
   const selected = entries.filter(
-    (entry) => entry.roles.includes("review") && entry.repos.some((repo) => repo.toLowerCase() === repoKey)
+    (entry) => entry.roles.includes(role) && entry.repos.some((repo) => repo.toLowerCase() === repoKey)
   );
   const packs: VerifiedPiSkillPack[] = [];
   const seenSkills = new Map<string, string>();

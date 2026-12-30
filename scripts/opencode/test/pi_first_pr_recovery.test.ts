@@ -48,8 +48,13 @@ function goCatalog(): PiProfileCatalog {
   };
 }
 
-function piDeployment() {
-  return { mode: "pi" as const, catalog: goCatalog(), allowlist: ["pi-go-spark"] };
+function piDeployment(skillPacksFile?: string) {
+  return {
+    mode: "pi" as const,
+    catalog: goCatalog(),
+    allowlist: ["pi-go-spark"],
+    ...(skillPacksFile !== undefined ? { skillPacksFile } : {}),
+  };
 }
 
 type ScriptStep = { tool: string; args: Record<string, unknown> } | { text: string };
@@ -231,6 +236,7 @@ interface FakeState {
   pulls: Array<Record<string, unknown>>;
   failNextSaveMarkdown: boolean;
   gitShimLostAck: boolean;
+  skillPacksFile?: string;
 }
 
 function defaultState(overrides?: Partial<FakeState>): FakeState {
@@ -263,6 +269,7 @@ interface Harness {
   scheduleCalls: number[];
   notes: string[];
   bareSha: (branch: string) => string | undefined;
+  missingSkillPacksFile: string;
   moveBareBranch: (branch: string) => Promise<void>;
   pushCompetingBranch: (branch: string) => Promise<void>;
   deleteBareBranch: (branch: string) => void;
@@ -547,6 +554,7 @@ async function withHarness<T>(state: FakeState, run: (h: Harness) => Promise<T>)
         scheduleCalls,
         notes,
         bareSha,
+        missingSkillPacksFile: join(work!, "missing-skill-packs.json"),
         moveBareBranch,
         pushCompetingBranch: async (branch: string) => {
           const dir = await mkdtemp(join(tmpdir(), "jumi-pi-firstpr-compete-"));
@@ -580,7 +588,7 @@ async function withHarness<T>(state: FakeState, run: (h: Harness) => Promise<T>)
               conflict: (async () => {
                 throw new Error("must not spawn legacy on pi");
               }) as never,
-              piDeployment: piDeployment(),
+              piDeployment: piDeployment(state.skillPacksFile),
               piSeams: seams,
             },
             () => undefined
@@ -647,6 +655,28 @@ describe("github pi first-pr resume after push", () => {
       const row = await h.row();
       expect(row?.state).toBe("succeeded");
       expect(h.modelCalls()).toBe(1);
+      expect(h.createCalls).toHaveLength(1);
+      expect(h.bareSha(BRANCH)).toBe(pushedSha);
+      expect(h.scheduleCalls).toEqual([21]);
+    });
+  }, 30000);
+
+  test("unreadable skill pack catalog still resumes an already pushed publication without starting a model session", async () => {
+    const state = defaultState({ getIssueFailuresAfterPush: 1 });
+    await withHarness(state, async (h) => {
+      await h.tick();
+      const pushedSha = h.bareSha(BRANCH);
+      expect(pushedSha).toBeTruthy();
+      expect(h.createCalls).toHaveLength(0);
+      expect(h.modelCalls()).toBe(1);
+      expect((await h.store.firstPrPublications.get(firstPrKey))?.record?.phase).toBe("pushed");
+      state.skillPacksFile = h.missingSkillPacksFile;
+      h.releaseRow();
+      await h.tick();
+      const row = await h.row();
+      expect(row?.state).toBe("succeeded");
+      expect(h.modelCalls()).toBe(1);
+      expect(h.checkoutCalls()).toBe(1);
       expect(h.createCalls).toHaveLength(1);
       expect(h.bareSha(BRANCH)).toBe(pushedSha);
       expect(h.scheduleCalls).toEqual([21]);
