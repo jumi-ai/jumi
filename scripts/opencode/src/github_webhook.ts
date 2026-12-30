@@ -1899,8 +1899,8 @@ export async function handleGithubWebhookEvent(
             deps.review ??
             deps.worker.queue) as unknown as import("./review_jobs.ts").ReviewJobStore | undefined;
           if (store && deps.worker.api) {
-            const { reconcileLimitWaitCommentForClosedIssue } = await import("./limit_wait_comment.ts");
-            await reconcileLimitWaitCommentForClosedIssue({
+            const { reconcileLimitWaitCommentForClosedTarget } = await import("./limit_wait_comment.ts");
+            await reconcileLimitWaitCommentForClosedTarget({
               store,
               api: deps.worker.api,
               botUsername: policy.botUsername,

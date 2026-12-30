@@ -30,6 +30,8 @@ export interface LimitWaitNoticeRecord {
   retryAfter: number | null;
   /** A late finisher lost its claim after a forge edit: next pass must verify the visible body. */
   needsCheck: boolean;
+  /** The wait should show as ended even while queued rows remain (a close's end edit failed). */
+  endRequested: boolean;
 }
 
 export type LimitWaitNoticeFields = Pick<
@@ -59,6 +61,8 @@ export interface LimitWaitNoticeStore {
   ): Promise<LimitWaitNoticeRecord | undefined>;
   /** Fenced confirmed-body write: succeeds only while the token still holds the claim. */
   confirm(owner: string, repo: string, number: number, token: string, fields: LimitWaitNoticeFields): Promise<boolean>;
+  /** Fenced intent write: the next pass must show the wait as ended even if rows remain queued. */
+  markEndRequested(owner: string, repo: string, number: number, token: string): Promise<boolean>;
   /** Fenced delete: removes the notice only while the token still holds the claim. */
   deleteClaimed(owner: string, repo: string, number: number, token: string): Promise<boolean>;
   /** Force the next pass to verify the visible body after a lost-claim forge write. */
@@ -93,16 +97,18 @@ CREATE TABLE IF NOT EXISTS jumi_limit_wait_notices (
   claim_expires_at_ms BIGINT,
   retry_after_ms BIGINT,
   needs_check BOOLEAN NOT NULL DEFAULT FALSE,
+  end_requested BOOLEAN NOT NULL DEFAULT FALSE,
   PRIMARY KEY (owner, repo, number)
 );
 ALTER TABLE jumi_limit_wait_notices ADD COLUMN IF NOT EXISTS claim_token TEXT;
 ALTER TABLE jumi_limit_wait_notices ADD COLUMN IF NOT EXISTS claim_expires_at_ms BIGINT;
 ALTER TABLE jumi_limit_wait_notices ADD COLUMN IF NOT EXISTS retry_after_ms BIGINT;
 ALTER TABLE jumi_limit_wait_notices ADD COLUMN IF NOT EXISTS needs_check BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE jumi_limit_wait_notices ADD COLUMN IF NOT EXISTS end_requested BOOLEAN NOT NULL DEFAULT FALSE;
 `;
 
 const NOTICE_COLUMNS =
-  "owner, repo, number, comment_id, body, wait_key, wait_row_id, updated_at_ms, claim_token, claim_expires_at_ms, retry_after_ms, needs_check";
+  "owner, repo, number, comment_id, body, wait_key, wait_row_id, updated_at_ms, claim_token, claim_expires_at_ms, retry_after_ms, needs_check, end_requested";
 
 function noticeKey(owner: string, repo: string, number: number): string {
   return `${owner}\0${repo}\0${number}`;
@@ -168,6 +174,7 @@ export class MemoryLimitWaitNoticeStore implements LimitWaitNoticeStore {
           claimExpiresAt: null,
           retryAfter: null,
           needsCheck: false,
+          endRequested: false,
         };
     if (current.claimToken != null && current.claimExpiresAt != null && current.claimExpiresAt > input.nowMs) {
       return Promise.resolve(undefined);
@@ -191,7 +198,16 @@ export class MemoryLimitWaitNoticeStore implements LimitWaitNoticeStore {
       ...existing,
       ...fields,
       needsCheck: false,
+      endRequested: false,
     });
+    return Promise.resolve(true);
+  }
+
+  markEndRequested(owner: string, repo: string, number: number, token: string): Promise<boolean> {
+    const key = noticeKey(owner, repo, number);
+    const existing = this.records.get(key);
+    if (!existing || existing.claimToken !== token) return Promise.resolve(false);
+    this.records.set(key, { ...existing, endRequested: true });
     return Promise.resolve(true);
   }
 
@@ -223,6 +239,7 @@ export class MemoryLimitWaitNoticeStore implements LimitWaitNoticeStore {
       claimExpiresAt: null,
       retryAfter: null,
       needsCheck: true,
+      endRequested: false,
     });
     return Promise.resolve();
   }
@@ -271,15 +288,16 @@ export class PgLimitWaitNoticeStore implements LimitWaitNoticeStore {
     // Claim columns belong to claim()/release() and stay untouched on update.
     await this.sql.unsafe(
       `INSERT INTO jumi_limit_wait_notices
-         (owner, repo, number, comment_id, body, wait_key, wait_row_id, updated_at_ms, needs_check)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         (owner, repo, number, comment_id, body, wait_key, wait_row_id, updated_at_ms, needs_check, end_requested)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
        ON CONFLICT (owner, repo, number) DO UPDATE SET
          comment_id = EXCLUDED.comment_id,
          body = EXCLUDED.body,
          wait_key = EXCLUDED.wait_key,
          wait_row_id = EXCLUDED.wait_row_id,
          updated_at_ms = EXCLUDED.updated_at_ms,
-         needs_check = EXCLUDED.needs_check`,
+         needs_check = EXCLUDED.needs_check,
+         end_requested = EXCLUDED.end_requested`,
       [
         record.owner,
         record.repo,
@@ -290,6 +308,7 @@ export class PgLimitWaitNoticeStore implements LimitWaitNoticeStore {
         record.waitRowId,
         record.updatedAt,
         record.needsCheck,
+        record.endRequested,
       ]
     );
   }
@@ -379,10 +398,21 @@ export class PgLimitWaitNoticeStore implements LimitWaitNoticeStore {
     const rows = await this.sql.unsafe(
       `UPDATE jumi_limit_wait_notices
        SET comment_id = $5, body = $6, wait_key = $7, wait_row_id = $8, updated_at_ms = $9,
-           needs_check = FALSE
+           needs_check = FALSE, end_requested = FALSE
        WHERE owner = $1 AND repo = $2 AND number = $3 AND claim_token = $4
        RETURNING owner`,
       [owner, repo, number, token, fields.commentId, fields.body, fields.waitKey, fields.waitRowId, fields.updatedAt]
+    );
+    return asRows(rows).length > 0;
+  }
+
+  async markEndRequested(owner: string, repo: string, number: number, token: string): Promise<boolean> {
+    const rows = await this.sql.unsafe(
+      `UPDATE jumi_limit_wait_notices
+       SET end_requested = TRUE
+       WHERE owner = $1 AND repo = $2 AND number = $3 AND claim_token = $4
+       RETURNING owner`,
+      [owner, repo, number, token]
     );
     return asRows(rows).length > 0;
   }
@@ -454,6 +484,7 @@ function mapNotice(row: Record<string, unknown>): LimitWaitNoticeRecord {
     claimExpiresAt: numberOrNull(row.claim_expires_at_ms),
     retryAfter: numberOrNull(row.retry_after_ms),
     needsCheck: boolOf(row.needs_check),
+    endRequested: boolOf(row.end_requested),
   };
 }
 
@@ -472,6 +503,7 @@ export function limitWaitNoticesOf(store: unknown): LimitWaitNoticeStore | undef
     typeof methods.list !== "function" ||
     typeof methods.claim !== "function" ||
     typeof methods.confirm !== "function" ||
+    typeof methods.markEndRequested !== "function" ||
     typeof methods.deleteClaimed !== "function" ||
     typeof methods.markNeedsCheck !== "function" ||
     typeof methods.release !== "function"

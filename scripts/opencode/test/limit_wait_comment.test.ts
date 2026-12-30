@@ -1239,6 +1239,7 @@ describe("limit wait comment ledger claims and retries", () => {
         claimExpiresAt: null,
         retryAfter: null,
         needsCheck: false,
+        endRequested: false,
       });
     }
     const firstGate = deferredGate();
@@ -1338,6 +1339,67 @@ describe("limit wait comment ledger claims and retries", () => {
 });
 
 describe("limit wait comment closed targets", () => {
+  test("closing an issue leaves a queued and a running implement job unchanged", async () => {
+    const store = new MemoryReviewJobStore();
+    const forge = statefulComments();
+    await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d1" }));
+    await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d2", tracker: "jira", trackerId: "7" }));
+    const leased = await store.lease("worker-1", 60_000, new Date(T0), WORKER_JOB_KINDS);
+    expect(leased).toBeDefined();
+    const before = store.rows.map((row) => ({ ...row }));
+    expect(before.filter((row) => row.kind === "implement")).toHaveLength(2);
+    expect(before.filter((row) => row.state === "queued")).toHaveLength(1);
+    expect(before.filter((row) => row.state === "leased")).toHaveLength(1);
+
+    const handler = createWorkerFetchHandler(
+      makeWorkerConfig({
+        forge: "github",
+        githubWebhookSecret: "webhook-secret",
+        botUsername: "jumi",
+      }),
+      {
+        queue: { enqueue: (job) => store.enqueueIssue(job) },
+        holdStore: store,
+        api: forge.api as never,
+        logger: () => undefined,
+      }
+    );
+    const raw = encodeJson(
+      makeIssuePayload({
+        action: "closed",
+        issue: makeIssue({
+          number: 12,
+          state: "closed",
+          labels: [],
+          assignee: null,
+          assignees: [],
+          html_url: "https://github.com/kirmanak/demo/issues/12",
+        }),
+        repository: makeRepo({
+          full_name: "kirmanak/demo",
+          html_url: "https://github.com/kirmanak/demo",
+          clone_url: "https://github.com/kirmanak/demo.git",
+        }),
+        sender: makeUser({ login: "alice", type: "User" }),
+      })
+    );
+    const signature = await signBody(raw, "webhook-secret");
+    const response = await handler(
+      new Request("https://worker.test/webhooks/github", {
+        method: "POST",
+        body: raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer,
+        headers: {
+          "content-type": "application/json",
+          "x-hub-signature-256": `sha256=${signature}`,
+          "x-github-event": "issues",
+          "x-github-delivery": "github-close-leaves-implement-jobs",
+        },
+      })
+    );
+    expect(response.status).toBe(202);
+    expect(store.rows).toEqual(before);
+  });
+
   test("a parked GitHub issue closed through the worker-server handler ends its wait comment", async () => {
     const store = new MemoryReviewJobStore();
     const forge = statefulComments();
@@ -1481,8 +1543,10 @@ describe("limit wait comment closed targets", () => {
     );
     expect(response.status).toBe(202);
     expect(forge.comments.find((comment) => comment.index === 12)?.body).toContain("model starts per 24 hours");
-    expect(store.rows.find((row) => row.kind === "implement")?.state).toBe("cancelled");
+    expect(store.rows.find((row) => row.kind === "implement")?.state).toBe("queued");
+    expect(store.rows.find((row) => row.kind === "implement")?.cancelRequested).toBe(false);
     expect(store.rows.find((row) => row.kind === "follow-up")?.state).toBe("queued");
+    expect((await store.limitWaitNotices.get("kirmanak", "demo", 12))?.endRequested).toBe(true);
 
     forge.state.failUpdate = false;
     await reconcileLimitWaitCommentsOnTick({
@@ -1501,6 +1565,17 @@ describe("limit wait comment closed targets", () => {
     expect(forge.comments.find((comment) => comment.index === 12)?.body).toContain("This wait has ended.");
     expect(forge.comments.filter((comment) => comment.index === 12)).toHaveLength(1);
     expect(await store.limitWaitNotices.get("kirmanak", "demo", 12)).toBeUndefined();
+
+    await reconcileLimitWaitCommentForRow({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      row: parked,
+      nowMs: Date.now() + 10 * 60_000,
+    });
+    expect(forge.comments.find((comment) => comment.index === 12)?.body).toContain("model starts per 24 hours");
+    expect(forge.comments.filter((comment) => comment.index === 12)).toHaveLength(1);
+    expect((await store.limitWaitNotices.get("kirmanak", "demo", 12))?.endRequested).toBe(false);
   });
 
   test("a parked Gitea issue closed through the worker-server handler ends its wait comment", async () => {
@@ -1561,7 +1636,8 @@ describe("limit wait comment closed targets", () => {
     expect(response.status).toBe(202);
     expect(forge.comments.find((comment) => comment.index === 12)?.body).toContain("This wait has ended.");
     expect(await store.limitWaitNotices.get("kirmanak", "demo", 12)).toBeUndefined();
-    expect(store.rows.find((row) => row.kind === "implement")?.state).toBe("cancelled");
+    expect(store.rows.find((row) => row.kind === "implement")?.state).toBe("queued");
+    expect(store.rows.find((row) => row.kind === "implement")?.cancelRequested).toBe(false);
   });
 
   test("a parked GitHub pull request closed through the worker-server handler ends its wait comment", async () => {

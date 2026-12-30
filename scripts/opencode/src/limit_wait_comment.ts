@@ -329,6 +329,7 @@ function commentIdOf(created: unknown): number | null {
 function recordShowsDesired(record: LimitWaitNoticeRecord, desired: DesiredWait): boolean {
   return (
     !record.needsCheck &&
+    !record.endRequested &&
     record.waitKey === desired.key &&
     record.body === desired.body &&
     record.waitRowId === desired.rowId
@@ -425,6 +426,23 @@ async function markNoticeNeedsCheck(
   }
 }
 
+async function markNoticeEndRequested(
+  store: ReviewJobStore,
+  target: LimitWaitCommentTarget,
+  token: string | null,
+  logger: (message: string) => void
+): Promise<boolean> {
+  const notices = limitWaitNoticesOf(store);
+  if (!notices) return true;
+  if (token === null) return false;
+  try {
+    return await notices.markEndRequested(target.owner, target.repo, target.number, token);
+  } catch (err) {
+    logger(`limit wait notice end mark failed ${target.owner}/${target.repo}#${target.number}: ${errorMessage(err)}`);
+    return false;
+  }
+}
+
 type OwnedCommentLookup =
   | { kind: "found"; existing: { id: number; body?: string }; parsed: ParsedComment }
   | { kind: "missing" }
@@ -500,6 +518,8 @@ export interface ReconcileLimitWaitCommentOpts {
   resumedRowId?: number;
   /** Jumi is off for this repository: never start a notice, only finish an existing one. */
   forceEnded?: boolean;
+  /** A queued row's park/resume drove this pass: a waiting row may clear a close's ended intent. */
+  rowDriven?: boolean;
 }
 
 export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentOpts): Promise<void> {
@@ -510,6 +530,7 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
   const failureRetryAfter = (): number => currentNowMs() + LIMIT_WAIT_RETRY_MS;
   const label = `${target.owner}/${target.repo}#${target.number}`;
   let claimToken: string | null = null;
+  let forceEnded = opts.forceEnded === true;
   const releaseClaim = async (retryAfter: number | null): Promise<void> => {
     if (claimToken === null) return;
     const token = claimToken;
@@ -517,7 +538,7 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
     await releaseNoticeClaim(store, target, token, retryAfter, logger);
   };
   const refreshDesired = async (): Promise<{ ok: true; desired: DesiredWait | undefined } | { ok: false }> => {
-    if (opts.forceEnded === true) return { ok: true, desired: undefined };
+    if (forceEnded) return { ok: true, desired: undefined };
     try {
       const rows = await listQueuedLimitWaits(store, target);
       return { ok: true, desired: desiredFromRows(rows, target) };
@@ -538,6 +559,7 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
       }
     }
     if (opts.forceEnded === true && !record) return;
+    forceEnded = opts.forceEnded === true || (opts.rowDriven !== true && record?.endRequested === true);
     const initialDesired = await refreshDesired();
     if (!initialDesired.ok) return;
     let desiredWait = initialDesired.desired;
@@ -571,6 +593,7 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
       if (!claimed) return;
       claimToken = token;
       record = claimed;
+      forceEnded = opts.forceEnded === true || (opts.rowDriven !== true && record?.endRequested === true);
       // The wait may have changed while another process held the claim.
       const afterClaim = await refreshDesired();
       if (!afterClaim.ok) {
@@ -581,6 +604,12 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
       if (desiredWait && record && recordShowsDesired(record, desiredWait)) {
         await releaseClaim(null);
         return;
+      }
+      if (forceEnded && !record?.endRequested) {
+        if (!(await markNoticeEndRequested(store, target, claimToken, logger))) {
+          await releaseClaim(null);
+          return;
+        }
       }
     }
     const stillHoldingClaim = async (): Promise<boolean> => {
@@ -707,7 +736,7 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
       parsed: ParsedComment | undefined,
       ended: DesiredWait
     ): Promise<void> => {
-      if (opts.forceEnded !== true && parsed && parsed.state.ended !== true && typeof parsed.state.rowId === "number") {
+      if (!forceEnded && parsed && parsed.state.ended !== true && typeof parsed.state.rowId === "number") {
         const newer = await newerWaitState(store, target, parsed.state.rowId);
         if (newer.active) {
           // A newer wait landed after this pass read the ledger: never end it.
@@ -901,32 +930,6 @@ export async function reconcileLimitWaitCommentForClosedTarget(opts: {
   });
 }
 
-/**
- * Finish an issue's wait notice after close. Its queued implement rows are
- * cancelled first (following PR-close settle order) so a failed end edit is
- * not undone by a later tick that still derives the wait from a queued row;
- * the tick then sees no wait remains and finishes the edit after the retry
- * floor. Follow-up/conflict rows keyed by the origin issue stay untouched.
- */
-export async function reconcileLimitWaitCommentForClosedIssue(opts: {
-  store: ReviewJobStore;
-  api: unknown;
-  botUsername: string;
-  target: LimitWaitCommentTarget;
-  logger?: (message: string) => void;
-}): Promise<void> {
-  try {
-    if (typeof opts.store.cancelQueuedForIssue === "function") {
-      await opts.store.cancelQueuedForIssue(opts.target.owner, opts.target.repo, opts.target.number, ["implement"]);
-    }
-  } catch (err) {
-    opts.logger?.(
-      `closed issue implement cancel failed ${opts.target.owner}/${opts.target.repo}#${opts.target.number}: ${errorMessage(err)}`
-    );
-  }
-  await reconcileLimitWaitCommentForClosedTarget(opts);
-}
-
 export async function reconcileLimitWaitCommentForRow(opts: {
   store: ReviewJobStore;
   api: unknown;
@@ -943,6 +946,7 @@ export async function reconcileLimitWaitCommentForRow(opts: {
     api: opts.api,
     botUsername: opts.botUsername,
     target,
+    rowDriven: true,
     ...(opts.logger ? { logger: opts.logger } : {}),
     ...(opts.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
     ...(opts.resumedRowId !== undefined ? { resumedRowId: opts.resumedRowId } : {}),

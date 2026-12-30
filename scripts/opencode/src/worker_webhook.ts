@@ -1390,8 +1390,8 @@ export async function handleWorkerWebhookEvent(
           await deleteCheckpointForIssueViaForge(deps.api ?? {}, owner, repo, payload.issue.number, { log: logger });
           const store = settleStore as unknown as import("./review_jobs.ts").ReviewJobStore | undefined;
           if (store && deps.api) {
-            const { reconcileLimitWaitCommentForClosedIssue } = await import("./limit_wait_comment.ts");
-            await reconcileLimitWaitCommentForClosedIssue({
+            const { reconcileLimitWaitCommentForClosedTarget } = await import("./limit_wait_comment.ts");
+            await reconcileLimitWaitCommentForClosedTarget({
               store,
               api: deps.api,
               botUsername: policy.botUsername,

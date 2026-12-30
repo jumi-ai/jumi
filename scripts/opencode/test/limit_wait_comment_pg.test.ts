@@ -10,7 +10,17 @@ import { settleModelRunLimitWait } from "../src/model_run_wait.ts";
 import { PgReviewJobStore, WORKER_JOB_KINDS } from "../src/review_jobs.ts";
 import type { SqlClient } from "../src/sql_client.ts";
 import { MAX_QUOTA_PERCENT_WEEKLY_ENV } from "../src/subscription_quota.ts";
-import { makeIssueJob } from "./fixtures.ts";
+import { createWorkerFetchHandler } from "../src/worker_server.ts";
+import {
+  encodeJson,
+  makeIssue,
+  makeIssueJob,
+  makeIssuePayload,
+  makeRepo,
+  makeUser,
+  makeWorkerConfig,
+  signBody,
+} from "./fixtures.ts";
 import { deferredGate, statefulLimitWaitComments, waitFor } from "./harness/limit_wait_comments.ts";
 import { describePg, openTestSqlClient, pgDatabaseUrl } from "./pg.ts";
 
@@ -19,6 +29,39 @@ const DAY = 24 * 60 * 60 * 1000;
 
 function asRows<T>(result: unknown): T[] {
   return Array.isArray(result) ? (result as T[]) : [];
+}
+
+async function githubIssueClosedRequest(issueNumber: number, delivery: string): Promise<Request> {
+  const raw = encodeJson(
+    makeIssuePayload({
+      action: "closed",
+      issue: makeIssue({
+        number: issueNumber,
+        state: "closed",
+        labels: [],
+        assignee: null,
+        assignees: [],
+        html_url: `https://github.com/kirmanak/demo/issues/${issueNumber}`,
+      }),
+      repository: makeRepo({
+        full_name: "kirmanak/demo",
+        html_url: "https://github.com/kirmanak/demo",
+        clone_url: "https://github.com/kirmanak/demo.git",
+      }),
+      sender: makeUser({ login: "alice", type: "User" }),
+    })
+  );
+  const signature = await signBody(raw, "webhook-secret");
+  return new Request("https://worker.test/webhooks/github", {
+    method: "POST",
+    body: raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer,
+    headers: {
+      "content-type": "application/json",
+      "x-hub-signature-256": `sha256=${signature}`,
+      "x-github-event": "issues",
+      "x-github-delivery": delivery,
+    },
+  });
 }
 
 describePg("Pg limit wait comments against real postgres", () => {
@@ -377,5 +420,77 @@ describePg("Pg limit wait comments against real postgres", () => {
     expect(comments[0]!.id).toBe(original.id);
     expect(comments[0]!.body).toContain("model starts per 24 hours");
     expect(comments[0]!.body).toContain("2026-01-04 09:00 UTC or sooner");
+  });
+
+  test("closing an issue leaves a queued and a running implement job unchanged", async () => {
+    const forge = statefulLimitWaitComments();
+    await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d1" }));
+    await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d2", tracker: "jira", trackerId: "7" }));
+    const leased = await store.lease("worker-1", 60_000, new Date(T0), WORKER_JOB_KINDS);
+    expect(leased).toBeDefined();
+    const before = await store.listRowsForNumber("kirmanak", "demo", 12, 50);
+    expect(before.filter((row) => row.kind === "implement")).toHaveLength(2);
+    expect(before.filter((row) => row.state === "queued")).toHaveLength(1);
+    expect(before.filter((row) => row.state === "leased")).toHaveLength(1);
+
+    const handler = createWorkerFetchHandler(
+      makeWorkerConfig({ forge: "github", githubWebhookSecret: "webhook-secret", botUsername: "jumi" }),
+      {
+        queue: { enqueue: (job) => store.enqueueIssue(job) },
+        holdStore: store,
+        api: forge.api as never,
+        logger: () => undefined,
+      }
+    );
+    const response = await handler(await githubIssueClosedRequest(12, "github-close-leaves-implement-jobs"));
+    expect(response.status).toBe(202);
+    expect(await store.listRowsForNumber("kirmanak", "demo", 12, 50)).toEqual(before);
+  });
+
+  test("a failed end edit on issue close retries ended on the next tick with the implement job still queued", async () => {
+    const forge = statefulLimitWaitComments();
+    const row = await parkIssueWait(12, "d1", MAX_MODEL_RUNS_PER_24H_ENV, T0 + DAY);
+    await reconcileLimitWaitCommentForRow({ store, api: forge.api, botUsername: "jumi", row, nowMs: T0 });
+    expect(forge.comments.find((comment) => comment.index === 12)?.body).toContain("model starts per 24 hours");
+
+    const handler = createWorkerFetchHandler(
+      makeWorkerConfig({ forge: "github", githubWebhookSecret: "webhook-secret", botUsername: "jumi" }),
+      {
+        queue: { enqueue: (job) => store.enqueueIssue(job) },
+        holdStore: store,
+        api: forge.api as never,
+        logger: () => undefined,
+      }
+    );
+    forge.state.failUpdate = true;
+    const response = await handler(await githubIssueClosedRequest(12, "github-close-limit-wait-failed-edit"));
+    expect(response.status).toBe(202);
+    expect(forge.comments.find((comment) => comment.index === 12)?.body).toContain("model starts per 24 hours");
+    const closedAt = Date.now();
+    expect((await store.limitWaitNotices.get("kirmanak", "demo", 12))?.endRequested).toBe(true);
+    const afterClose = await store.get(row.id);
+    expect(afterClose?.state).toBe("queued");
+    expect(afterClose?.cancelRequested).toBe(false);
+
+    forge.state.failUpdate = false;
+    await reconcileLimitWaitCommentsOnTick({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      nowMs: closedAt + 1_000,
+    });
+    expect(forge.comments.find((comment) => comment.index === 12)?.body).toContain("model starts per 24 hours");
+    await reconcileLimitWaitCommentsOnTick({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      nowMs: closedAt + 5 * 60_000 + 1_000,
+    });
+    expect(forge.comments.find((comment) => comment.index === 12)?.body).toContain("This wait has ended.");
+    expect(forge.comments.filter((comment) => comment.index === 12)).toHaveLength(1);
+    expect(await store.limitWaitNotices.get("kirmanak", "demo", 12)).toBeUndefined();
+    const afterRetry = await store.get(row.id);
+    expect(afterRetry?.state).toBe("queued");
+    expect(afterRetry?.cancelRequested).toBe(false);
   });
 });

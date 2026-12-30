@@ -702,9 +702,8 @@ export interface ReviewJobStore extends modelRunLimit.ModelRunCapacityStore, iss
    * the `stopped` cleanup, and settle itself via `markCancelled`. Returns the
    * number of queued rows cancelled (leased marks are not counted: the job
    * posts `stopped` when it settles, so the router must not post it twice).
-   * Optional `kinds` scopes the cancel to those worker kinds.
    */
-  cancelQueuedForIssue(owner: string, repo: string, issueNumber: number, kinds?: readonly JobKind[]): Promise<number>;
+  cancelQueuedForIssue(owner: string, repo: string, issueNumber: number): Promise<number>;
   cancelQueuedForPull(owner: string, repo: string, prNumber: number): Promise<number>; // queued->cancelled, leased->cancel_requested
   /**
    * Close/merge settle for worker rows: queued conflict/follow-up rows for the exact
@@ -4039,12 +4038,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     });
   }
 
-  cancelQueuedForIssue(
-    owner: string,
-    repo: string,
-    issueNumber: number,
-    kinds: readonly JobKind[] = WORKER_JOB_KINDS
-  ): Promise<number> {
+  cancelQueuedForIssue(owner: string, repo: string, issueNumber: number): Promise<number> {
     return this.locked(async () => {
       const now = Date.now();
       let n = 0;
@@ -4052,7 +4046,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       const affected: Affected[] = [];
       for (const row of this.rows) {
         if (row.owner !== owner || row.repo !== repo || row.issueNumber !== issueNumber) continue;
-        if (!kinds.includes(rowKind(row))) continue;
+        if (!WORKER_JOB_KINDS.includes(rowKind(row))) continue;
         if (row.state === "queued") {
           affected.push({
             key: row.jobKey,
@@ -4073,7 +4067,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       affected.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
       for (const row of this.rows) {
         if (row.owner !== owner || row.repo !== repo || row.issueNumber !== issueNumber) continue;
-        if (!kinds.includes(rowKind(row))) continue;
+        if (!WORKER_JOB_KINDS.includes(rowKind(row))) continue;
         if (row.state === "queued") {
           row.state = "cancelled";
           row.leasedBy = null;
@@ -6772,12 +6766,7 @@ export class PgReviewJobStore implements ReviewJobStore {
     return applyQueuedCiWaitChangePg(this.sql, id, expectedMarker, change);
   }
 
-  async cancelQueuedForIssue(
-    owner: string,
-    repo: string,
-    issueNumber: number,
-    kinds: readonly JobKind[] = WORKER_JOB_KINDS
-  ): Promise<number> {
+  async cancelQueuedForIssue(owner: string, repo: string, issueNumber: number): Promise<number> {
     const result = await this.sql.begin(async (tx) => {
       // Lock-before-row: discover affected follow-up keys without row locks,
       // then take per-key advisory locks in deterministic order.
@@ -6785,7 +6774,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(
           `SELECT job_key, kind FROM review_jobs
            WHERE owner = $1 AND repo = $2 AND issue_number = $3 AND kind = ANY($4::text[]) AND state IN ('queued', 'leased')`,
-          [owner, repo, issueNumber, pgTextArrayLiteral(kinds)]
+          [owner, repo, issueNumber, pgTextArrayLiteral(WORKER_JOB_KINDS)]
         )
       );
       await issueWorkStore.pgLockIssueWorkBeforeCancelTx(tx, owner, repo, affectedKeys);
@@ -6805,7 +6794,7 @@ export class PgReviewJobStore implements ReviewJobStore {
               updated_at = NOW()
             WHERE owner = $1 AND repo = $2 AND issue_number = $3 AND kind = ANY($4::text[]) AND state IN ('queued', 'leased')
             RETURNING id, state, job_key, kind, payload`,
-          [owner, repo, issueNumber, pgTextArrayLiteral(kinds)]
+          [owner, repo, issueNumber, pgTextArrayLiteral(WORKER_JOB_KINDS)]
         )
       );
       const latchGen = await pgLatchGenerationTx(tx, owner, repo, issueNumber);
