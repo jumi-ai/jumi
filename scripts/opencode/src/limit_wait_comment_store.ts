@@ -238,32 +238,6 @@ export function memoryListQueuedLimitWaitRows(
     .sort(compareNewestFirst);
 }
 
-export function memoryListAllQueuedLimitWaitRows(rows: readonly QueuedLimitWaitRow[]): QueuedLimitWaitRow[] {
-  return rows
-    .filter(
-      (row) =>
-        (row.kind === "implement" || row.kind === "follow-up" || row.kind === "conflict") &&
-        row.state === "queued" &&
-        typeof row.error === "string" &&
-        row.error.startsWith("limit-wait:")
-    )
-    .map((row) => ({ ...row }))
-    .sort(compareNewestFirst);
-}
-
-export async function pgListAllQueuedLimitWaitRows(sql: SqlClient): Promise<QueuedLimitWaitRow[]> {
-  const rows = await sql.unsafe(
-    `SELECT id, kind, owner, repo, issue_number, pr_number, state, error, created_at
-     FROM review_jobs
-     WHERE state = 'queued'
-       AND kind IN ('implement', 'follow-up', 'conflict')
-       AND error LIKE 'limit-wait:%'
-     ORDER BY created_at DESC, id DESC
-     LIMIT 1000`
-  );
-  return asRows<Record<string, unknown>>(rows).map((raw) => mapQueuedRow(raw));
-}
-
 function mapQueuedRow(row: Record<string, unknown>): QueuedLimitWaitRow {
   const created = row.created_at;
   const createdAt =

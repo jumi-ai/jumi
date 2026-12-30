@@ -29,7 +29,9 @@ interface FakeComment {
   user: { login: string };
 }
 
-function statefulComments(opts: { pulls?: () => Promise<unknown[]>; settings?: string } = {}) {
+function statefulComments(
+  opts: { pulls?: () => Promise<unknown[]>; settings?: string | (() => string | undefined) } = {}
+) {
   const comments: FakeComment[] = [];
   const state = { failFind: false, failCreate: false, failUpdate: false };
   let nextId = 1;
@@ -37,8 +39,10 @@ function statefulComments(opts: { pulls?: () => Promise<unknown[]>; settings?: s
   let edits = 0;
   const api = makeIssueApi({
     getRepo: async () => makeRepo(),
-    getRepoFile: async () =>
-      opts.settings !== undefined ? { found: true as const, content: opts.settings } : { found: false as const },
+    getRepoFile: async () => {
+      const content = typeof opts.settings === "function" ? opts.settings() : opts.settings;
+      return content !== undefined ? { found: true as const, content } : { found: false as const };
+    },
     listOpenPulls: async () => (opts.pulls ? await opts.pulls() : []) as never,
     findStickyIssueComment: async (_owner, _repo, index, botUsername, marker) => {
       if (state.failFind) throw new Error("forge unavailable");
@@ -384,6 +388,29 @@ describe("limit wait comment on pull requests", () => {
       expect(unknownBody).not.toContain("token=secret");
     });
   });
+
+  test("a fractional API key cap still shows the check time", async () => {
+    await withDirs(async (home, workdir) => {
+      const store = new MemoryReviewJobStore();
+      const forge = statefulComments();
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d1" }));
+      await tick(store, forge.api, home, workdir, {
+        now: T0,
+        extras: throwing(
+          "implement",
+          new ModelRunLimitWaitError({
+            limitName: MAX_API_KEY_USD_PER_MONTH_ENV,
+            limit: 0.5,
+            dueAtMs: T0 + 3_600_000,
+          })
+        ),
+      });
+      const body = forge.comments[0]!.body;
+      expect(body).toContain("monthly API key spending");
+      expect(body).toContain("2026-01-02 10:00 UTC or sooner");
+      expect(body).not.toContain("0.5");
+    });
+  });
 });
 
 describe("limit wait resume, reuse and cancellation", () => {
@@ -630,6 +657,56 @@ describe("limit wait resume, reuse and cancellation", () => {
       await tick(store, offApi, home, workdir, { now: T0 + 1_000 });
       expect(forge.comments.find((c) => c.id === active.id)?.body).toContain("This wait has ended.");
       expect(forge.comments.filter((c) => c.index === 12)).toHaveLength(1);
+    });
+  });
+
+  test("mode off finishes two parked waits and a later tick does not recreate them", async () => {
+    await withDirs(async (home, workdir) => {
+      const store = new MemoryReviewJobStore();
+      let settings: string | undefined;
+      const forge = statefulComments({ settings: () => settings });
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 11, delivery: "d11" }));
+      await tick(store, forge.api, home, workdir, {
+        now: T0,
+        extras: throwing(
+          "implement",
+          new ModelRunLimitWaitError({
+            limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+            limit: 1,
+            dueAtMs: T0 + DAY,
+          })
+        ),
+      });
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d12" }));
+      await tick(store, forge.api, home, workdir, {
+        now: T0 + 1_000,
+        extras: throwing(
+          "implement",
+          new ModelRunLimitWaitError({
+            limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+            limit: 1,
+            dueAtMs: T0 + 2 * DAY,
+          })
+        ),
+      });
+      const issue11 = forge.comments.find((c) => c.index === 11)!;
+      const issue12 = forge.comments.find((c) => c.index === 12)!;
+      expect(issue11.body).toContain("model starts per 24 hours");
+      expect(issue12.body).toContain("model starts per 24 hours");
+
+      settings = "mode: off\n";
+      store.rows.find((row) => row.issueNumber === 11)!.leasedUntil = T0;
+      await tick(store, forge.api, home, workdir, { now: T0 + 2_000 });
+      expect(forge.comments.find((c) => c.id === issue11.id)?.body).toContain("This wait has ended.");
+      expect(forge.comments.find((c) => c.id === issue12.id)?.body).toContain("This wait has ended.");
+      expect(forge.comments.filter((c) => c.index === 11)).toHaveLength(1);
+      expect(forge.comments.filter((c) => c.index === 12)).toHaveLength(1);
+      expect(forge.stats().creates).toBe(2);
+
+      await tick(store, forge.api, home, workdir, { now: T0 + 3_000 });
+      expect(forge.comments.filter((c) => c.index === 11)).toHaveLength(1);
+      expect(forge.comments.filter((c) => c.index === 12)).toHaveLength(1);
+      expect(forge.stats().creates).toBe(2);
     });
   });
 

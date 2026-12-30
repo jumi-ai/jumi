@@ -77,7 +77,7 @@ export function encodeLimitWaitMarker(input: {
   const carried = input.carriedError ? toBase64Url(input.carriedError) : "-";
   const base = `${LIMIT_WAIT_PREFIX}${limitName}:${Math.trunc(input.dueAtMs)}:${Math.trunc(input.parkedAtMs)}:${carried || "-"}`;
   return typeof input.limit === "number" && Number.isFinite(input.limit) && input.limit >= 0
-    ? `${base}:${Math.trunc(input.limit)}`
+    ? `${base}:${input.limit}`
     : base;
 }
 
@@ -103,7 +103,7 @@ export function parseLimitWaitMarker(error: string | null | undefined): LimitWai
   if (!limitName || !Number.isFinite(dueAtMs) || !Number.isFinite(parkedAtMs)) return undefined;
   const carriedError = carriedRaw && carriedRaw !== "-" ? fromBase64Url(carriedRaw) : undefined;
   const cap = capRaw === undefined ? undefined : Number(capRaw);
-  const limit = cap !== undefined && Number.isFinite(cap) && cap >= 0 ? Math.trunc(cap) : undefined;
+  const limit = cap !== undefined && Number.isFinite(cap) && cap >= 0 ? cap : undefined;
   return {
     limitName,
     dueAtMs,

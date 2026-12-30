@@ -1898,7 +1898,6 @@ export async function implementIssue(
         let progressPosted = false;
         const postProgress = async () => {
           if (progressPosted) return;
-          progressPosted = true;
           await upsertWorkerComment(
             opts.api,
             owner,
@@ -1907,6 +1906,7 @@ export async function implementIssue(
             opts.botUsername,
             "Jumi is implementing this issue."
           );
+          progressPosted = true;
         };
 
         // Set when the chain refused an incomplete hop, so no child ran at all.

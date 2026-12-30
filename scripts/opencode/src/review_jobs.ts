@@ -68,10 +68,8 @@ import {
   LIMIT_WAIT_NOTICES_SCHEMA_SQL,
   type LimitWaitNoticeStore,
   MemoryLimitWaitNoticeStore,
-  memoryListAllQueuedLimitWaitRows,
   memoryListQueuedLimitWaitRows,
   PgLimitWaitNoticeStore,
-  pgListAllQueuedLimitWaitRows,
   pgListQueuedLimitWaitRows,
   type QueuedLimitWaitRow,
 } from "./limit_wait_comment_store.ts";
@@ -756,8 +754,6 @@ export interface ReviewJobStore extends modelRunLimit.ModelRunCapacityStore, iss
   limitWaitNotices?: LimitWaitNoticeStore;
   /** Newest queued worker rows watching a limit for one issue or pull request. */
   listQueuedLimitWaitRows?(owner: string, repo: string, number: number): Promise<QueuedLimitWaitRow[]>;
-  /** Every queued worker row watching a limit (tick discovery without a notice record). */
-  listAllQueuedLimitWaitRows?(): Promise<QueuedLimitWaitRow[]>;
   /** Queued `ci-wait-pending` (plus Gitea `conflict-wait`) review rows for the router probe; bounded scan, no forge calls. */
   listQueuedCiWaitPending(limit?: number, options?: QueuedCiWaitScanOptions): Promise<QueuedCiWaitPendingRow[]>;
   /** Compare-and-swap write on the exact still-queued review row marker; never creates or supersedes rows. */
@@ -3282,10 +3278,6 @@ export class MemoryReviewJobStore implements ReviewJobStore {
 
   listQueuedLimitWaitRows(owner: string, repo: string, number: number): Promise<QueuedLimitWaitRow[]> {
     return this.locked(() => memoryListQueuedLimitWaitRows(this.rows, owner, repo, number));
-  }
-
-  listAllQueuedLimitWaitRows(): Promise<QueuedLimitWaitRow[]> {
-    return this.locked(() => memoryListAllQueuedLimitWaitRows(this.rows));
   }
 
   applyQueuedCiWaitChange(id: number, expectedMarker: string, change: QueuedCiWaitChange): Promise<boolean> {
@@ -6768,10 +6760,6 @@ export class PgReviewJobStore implements ReviewJobStore {
 
   listQueuedLimitWaitRows(owner: string, repo: string, number: number): Promise<QueuedLimitWaitRow[]> {
     return pgListQueuedLimitWaitRows(this.sql, owner, repo, number);
-  }
-
-  listAllQueuedLimitWaitRows(): Promise<QueuedLimitWaitRow[]> {
-    return pgListAllQueuedLimitWaitRows(this.sql);
   }
 
   applyQueuedCiWaitChange(id: number, expectedMarker: string, change: QueuedCiWaitChange): Promise<boolean> {

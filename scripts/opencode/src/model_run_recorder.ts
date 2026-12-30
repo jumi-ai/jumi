@@ -284,7 +284,13 @@ export function withModelRunAdmission(engine: Engine): Engine {
       }
       attempt = await beginModelRun({ apiKey, runtime });
     }
-    if (opts.onModelAdmitted && !opts.abortSignal?.aborted) await opts.onModelAdmitted();
+    if (opts.onModelAdmitted && !opts.abortSignal?.aborted) {
+      try {
+        await opts.onModelAdmitted();
+      } catch (err) {
+        opts.logger?.(`model admitted callback failed: ${errorMessage(err)}`);
+      }
+    }
     if (!attempt) return engine(opts);
     let childStarted = false;
     const reported: Pick<EngineResult, "costUsd" | "sessionId"> = {};

@@ -3668,11 +3668,11 @@ export async function implementFollowUp(
         let followUpProgressPosted = false;
         const postFollowUpProgress = async () => {
           if (followUpProgressPosted) return;
-          followUpProgressPosted = true;
           await sticky(
             hasFeedback ? "Jumi is addressing review comments." : "Jumi is addressing CI failure.",
             pr.number
           );
+          followUpProgressPosted = true;
         };
 
         const syncPrTitleEligibility = async (): Promise<boolean> => {
