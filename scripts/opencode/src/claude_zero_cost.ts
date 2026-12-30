@@ -26,6 +26,11 @@ function isTokenCountKey(key: string): boolean {
   return /token/i.test(key);
 }
 
+/** A detail container such as `output_tokens_details`; null means absent detail, not a count. */
+function isTokenDetailsKey(key: string): boolean {
+  return /tokens?_details$/i.test(key) || /TokensDetails$/.test(key);
+}
+
 function isNumericZero(value: unknown): boolean {
   return typeof value === "number" && Number.isFinite(value) && value === 0;
 }
@@ -41,7 +46,11 @@ function usageRecordHasWork(record: JsonObject): boolean {
       if (isTokenCountKey(key)) return true;
       continue;
     }
-    if (typeof value === "boolean" || value === null) {
+    if (value === null) {
+      if (isTokenCountKey(key) && !isTokenDetailsKey(key)) return true;
+      continue;
+    }
+    if (typeof value === "boolean") {
       if (isTokenCountKey(key)) return true;
       continue;
     }

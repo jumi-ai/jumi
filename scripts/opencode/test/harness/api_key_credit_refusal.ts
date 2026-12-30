@@ -34,12 +34,42 @@ const claudeApi: NamedRunner = {
 const claudeSub: NamedRunner = { name: "claude-sub", type: "claude", model: "claude-opus-5-6", effort: "high" };
 const codexSub: NamedRunner = { name: "codex-sub", type: "codex", model: "gpt-6-sol", effort: "high" };
 
-const ZERO_USAGE = {
-  input_tokens: 0,
-  output_tokens: 0,
-  cache_read_input_tokens: 0,
-  cache_creation_input_tokens: 0,
-};
+// Complete usage records printed by Claude Code 2.1.358 for a zero-cost
+// credit refusal: the refused assistant has `output_tokens_details: null`,
+// the final result has `{ thinking_tokens: 0 }`.
+function completeAssistantUsage(): Record<string, unknown> {
+  return {
+    output_tokens_details: null,
+    input_tokens: 0,
+    output_tokens: 0,
+    cache_creation_input_tokens: 0,
+    cache_read_input_tokens: 0,
+    server_tool_use: { web_search_requests: 0, web_fetch_requests: 0 },
+    service_tier: null,
+    cache_creation: { ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: 0 },
+    inference_geo: null,
+    iterations: null,
+    speed: null,
+    fallback_credit: null,
+  };
+}
+
+function completeResultUsage(): Record<string, unknown> {
+  return {
+    output_tokens_details: { thinking_tokens: 0 },
+    input_tokens: 0,
+    cache_creation_input_tokens: 0,
+    cache_read_input_tokens: 0,
+    output_tokens: 0,
+    server_tool_use: { web_search_requests: 0, web_fetch_requests: 0 },
+    service_tier: "standard",
+    cache_creation: { ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: 0 },
+    inference_geo: "",
+    iterations: [],
+    speed: "standard",
+    fallback_credit: null,
+  };
+}
 
 interface ApiKeyRowSnapshot {
   costUsd: number | null;
@@ -63,7 +93,7 @@ function billingAssistant(patch: Record<string, unknown> = {}): Record<string, u
     error: "billing_error",
     is_api_error_message: true,
     api_error_status: 400,
-    message: { model: "<synthetic>", usage: { ...ZERO_USAGE } },
+    message: { model: "<synthetic>", usage: completeAssistantUsage() },
     ...patch,
   };
 }
@@ -77,7 +107,7 @@ function zeroResult(patch: Record<string, unknown> = {}): Record<string, unknown
     api_error_status: 400,
     result: "Credit balance is too low",
     total_cost_usd: 0,
-    usage: { ...ZERO_USAGE },
+    usage: completeResultUsage(),
     modelUsage: {},
     model_usage_since_last_result: {},
     ...patch,
@@ -429,7 +459,7 @@ export function describeApiKeyCreditRefusalScenarios(
           events: [
             billingAssistant(),
             billingAssistant({
-              message: { model: "<synthetic>", usage: { ...ZERO_USAGE, input_tokens: 1 } },
+              message: { model: "<synthetic>", usage: { ...completeAssistantUsage(), input_tokens: 1 } },
             }),
             zeroResult(),
           ],
@@ -438,18 +468,21 @@ export function describeApiKeyCreditRefusalScenarios(
           name: "cache read",
           events: [
             billingAssistant({
-              message: { model: "<synthetic>", usage: { ...ZERO_USAGE, cache_read_input_tokens: 1 } },
+              message: { model: "<synthetic>", usage: { ...completeAssistantUsage(), cache_read_input_tokens: 1 } },
             }),
             zeroResult(),
           ],
         },
         {
           name: "cache write",
-          events: [billingAssistant(), zeroResult({ usage: { ...ZERO_USAGE, cache_creation_input_tokens: 1 } })],
+          events: [
+            billingAssistant(),
+            zeroResult({ usage: { ...completeResultUsage(), cache_creation_input_tokens: 1 } }),
+          ],
         },
         {
           name: "thinking",
-          events: [billingAssistant(), zeroResult({ usage: { ...ZERO_USAGE, thinking_tokens: 1 } })],
+          events: [billingAssistant(), zeroResult({ usage: { ...completeResultUsage(), thinking_tokens: 1 } })],
         },
         { name: "side model alone", events: [billingAssistant(), zeroResult({ modelUsage: sideModel })] },
         {
@@ -457,6 +490,64 @@ export function describeApiKeyCreditRefusalScenarios(
           events: [billingAssistant(), zeroResult({ model_usage_since_last_result: sideModel })],
         },
       ];
+      await withEnv({ MY_KEY: "api-key-value", [MAX_API_KEY_USD_PER_MONTH_ENV]: undefined }, async () => {
+        for (const variant of variants) {
+          const store = await makeStore();
+          await withFakeClaude(claudeScript(variant.events, { uniqueSession: true }), async (workdir) => {
+            const result = await runApiKey(store, workdir, { cap: CAP });
+            expect(result.zeroCostCreditRefusal).toBeUndefined();
+          });
+          expect((await store.getApiKeyMonthlySpend(new Date(T0))).spentUsd).toBe(10);
+        }
+      });
+    });
+
+    test("complete usage mutations keep the estimate in either event", async () => {
+      const required = [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+      ] as const;
+      const variants: Array<{ name: string; events: Array<Record<string, unknown>> }> = [];
+      for (const field of required) {
+        variants.push({
+          name: `assistant ${field} null`,
+          events: [
+            billingAssistant({
+              message: { model: "<synthetic>", usage: { ...completeAssistantUsage(), [field]: null } },
+            }),
+            zeroResult(),
+          ],
+        });
+        variants.push({
+          name: `result ${field} null`,
+          events: [billingAssistant(), zeroResult({ usage: { ...completeResultUsage(), [field]: null } })],
+        });
+      }
+      for (const thinkingTokens of [1, null]) {
+        variants.push({
+          name: `assistant thinking_tokens ${thinkingTokens}`,
+          events: [
+            billingAssistant({
+              message: {
+                model: "<synthetic>",
+                usage: { ...completeAssistantUsage(), output_tokens_details: { thinking_tokens: thinkingTokens } },
+              },
+            }),
+            zeroResult(),
+          ],
+        });
+        variants.push({
+          name: `result thinking_tokens ${thinkingTokens}`,
+          events: [
+            billingAssistant(),
+            zeroResult({
+              usage: { ...completeResultUsage(), output_tokens_details: { thinking_tokens: thinkingTokens } },
+            }),
+          ],
+        });
+      }
       await withEnv({ MY_KEY: "api-key-value", [MAX_API_KEY_USD_PER_MONTH_ENV]: undefined }, async () => {
         for (const variant of variants) {
           const store = await makeStore();
