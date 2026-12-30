@@ -867,6 +867,14 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
           `claude runner ${claudeRunnerDisplayName(opts)} hit credit exhaustion on a subscription runner: billed through an API key`
         );
       }
+      const zeroCostCreditRefusal =
+        isClaudeApiKeyRunner(opts) &&
+        credit === "hard" &&
+        exitCode === 1 &&
+        proc.signalCode === null &&
+        !looksLikeProviderAuthDeath(combined) &&
+        !looksLikeInfraStderr(combined) &&
+        parser.zeroCostCreditRefusal();
       return finishRun({
         status: "stuck",
         exitCode,
@@ -875,6 +883,7 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
         infra: false,
         durationMs,
         quota: credit,
+        ...(zeroCostCreditRefusal ? { zeroCostCreditRefusal: true } : {}),
       });
     }
 

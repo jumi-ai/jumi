@@ -105,6 +105,8 @@ export interface ModelRunCostInput {
 
 export interface ModelRunReleaseInput {
   runId: number;
+  /** Claude session id carried by a confirmed zero-cost refusal, kept when the row has none. */
+  sessionId?: string | null;
   now?: Date;
 }
 
@@ -130,7 +132,7 @@ export interface ModelRunCapacityStore {
   admitModelRun(input: ModelRunAdmissionInput): Promise<ModelRunAdmissionResult>;
   recordModelRun(input: ModelRunRecordInput): Promise<void>;
   recordModelRunCost(input: ModelRunCostInput): Promise<ModelRunCostResult>;
-  /** Remove the assumed cost of a run whose child process never started. */
+  /** Remove the assumed cost of a run whose child process never started or whose zero-cost credit refusal was confirmed. */
   releaseModelRun(input: ModelRunReleaseInput): Promise<ModelRunCostResult>;
   getApiKeyMonthlySpend(now?: Date): Promise<ApiKeyMonthSpend>;
   parkModelRunWait(

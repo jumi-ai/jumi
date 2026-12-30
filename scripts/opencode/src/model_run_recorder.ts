@@ -94,8 +94,8 @@ interface ModelRunAttempt {
   readonly apiKey: boolean;
   /** Record the spawn's reported cost/session after the child finishes. Best-effort for the run itself. */
   finish(result: Pick<EngineResult, "costUsd" | "sessionId">): Promise<ModelRunCostResult | undefined>;
-  /** Remove the assumed cost when no child process ever started. Best-effort for the run itself. */
-  release(): Promise<ModelRunCostResult | undefined>;
+  /** Remove the assumed cost when no child process ever started or a zero-cost credit refusal was confirmed. */
+  release(sessionId?: string): Promise<ModelRunCostResult | undefined>;
 }
 
 /**
@@ -262,7 +262,16 @@ async function beginModelRun(input?: {
           }),
         "reported cost record failed"
       ),
-    release: () => settle((now, id) => lease.store.releaseModelRun({ runId: id, now }), "assumed cost release failed"),
+    release: (sessionId) =>
+      settle(
+        (now, id) =>
+          lease.store.releaseModelRun({
+            runId: id,
+            ...(sessionId ? { sessionId } : {}),
+            now,
+          }),
+        "assumed cost release failed"
+      ),
   };
 }
 
@@ -316,11 +325,37 @@ export function withModelRunAdmission(engine: Engine): Engine {
       else await attempt.release();
       throw err;
     }
-    await attempt.finish({
-      ...reported,
-      ...(typeof result.costUsd === "number" ? { costUsd: result.costUsd } : {}),
-      ...(typeof result.sessionId === "string" && result.sessionId ? { sessionId: result.sessionId } : {}),
-    });
+    const resultCostUsd = typeof result.costUsd === "number" ? result.costUsd : undefined;
+    const reportedCostUsd = typeof reported.costUsd === "number" ? reported.costUsd : undefined;
+    // Positive cost takes precedence over a confirmed zero refusal (jumi#1541/#1621).
+    const costUsd =
+      resultCostUsd !== undefined && resultCostUsd > 0
+        ? resultCostUsd
+        : reportedCostUsd !== undefined && reportedCostUsd > 0
+          ? reportedCostUsd
+          : resultCostUsd !== undefined
+            ? resultCostUsd
+            : reportedCostUsd;
+    const sessionId =
+      typeof result.sessionId === "string" && result.sessionId
+        ? result.sessionId
+        : typeof reported.sessionId === "string" && reported.sessionId
+          ? reported.sessionId
+          : undefined;
+    const fields = {
+      ...(costUsd !== undefined ? { costUsd } : {}),
+      ...(sessionId !== undefined ? { sessionId } : {}),
+    };
+    const positiveCost = costUsd !== undefined && costUsd > 0;
+    if (
+      result.zeroCostCreditRefusal === true &&
+      !positiveCost &&
+      (resultCostUsd === undefined || resultCostUsd === 0)
+    ) {
+      await attempt.release(sessionId);
+    } else {
+      await attempt.finish(fields);
+    }
     return result;
   };
 }
