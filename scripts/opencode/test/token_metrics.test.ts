@@ -1,10 +1,16 @@
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { copyFileSync, existsSync, unlinkSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { recordOpenCodeDb, renderTokenMetrics, resetTokenMetricsForTests } from "../src/token_metrics.ts";
+
+// Start from cleared metrics: other test files share this process and may
+// have recorded tokens before this file's first test runs.
+beforeEach(() => {
+  resetTokenMetricsForTests();
+});
 
 afterEach(() => {
   resetTokenMetricsForTests();
