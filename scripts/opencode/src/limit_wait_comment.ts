@@ -653,6 +653,24 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
       await confirmWritten(existing.id, desired);
       await releaseClaim(null);
     };
+    const settleEndedNotice = async (
+      existing: { id: number; body?: string } | undefined,
+      ended: DesiredWait
+    ): Promise<void> => {
+      // A wait may have been parked while this pass read or edited the forge:
+      // check the ledger again right before dropping the notice record.
+      const afterEnded = await refreshDesired();
+      if (!afterEnded.ok || afterEnded.desired) {
+        if (existing) await confirmWritten(existing.id, ended);
+        await releaseClaim(null);
+        return;
+      }
+      const deleted = await deleteClaimedNotice(store, target, claimToken, logger);
+      if (!deleted && claimToken !== null && existing) {
+        await markNoticeNeedsCheck(store, target, existing.id, nowMs, logger);
+      }
+      await releaseClaim(null);
+    };
     const applyEndedToExisting = async (
       existing: { id: number; body?: string },
       parsed: ParsedComment | undefined,
@@ -670,36 +688,27 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
           return;
         }
       }
-      if (existing.body === ended.body) {
-        await deleteClaimedNotice(store, target, claimToken, logger);
-        await releaseClaim(null);
-        return;
+      if (existing.body !== ended.body) {
+        if (!(await stillHoldingClaim())) {
+          await releaseClaim(null);
+          return;
+        }
+        try {
+          await (opts.api as LimitWaitCommentApi).updateIssueComment(
+            target.owner,
+            target.repo,
+            existing.id,
+            ended.body
+          );
+        } catch (err) {
+          logger(`limit wait comment end failed ${label}: ${errorMessage(err)}`);
+          await releaseClaim(failedRetryAfter);
+          return;
+        }
       }
-      if (!(await stillHoldingClaim())) {
-        await releaseClaim(null);
-        return;
-      }
-      try {
-        await (opts.api as LimitWaitCommentApi).updateIssueComment(target.owner, target.repo, existing.id, ended.body);
-      } catch (err) {
-        logger(`limit wait comment end failed ${label}: ${errorMessage(err)}`);
-        await releaseClaim(failedRetryAfter);
-        return;
-      }
-      // A wait may have been parked while the ended edit was in flight: keep a
-      // confirmed ended notice so the next pass can show the new wait.
-      const afterEnded = await refreshDesired();
-      if (!afterEnded.ok || afterEnded.desired) {
-        await confirmWritten(existing.id, ended);
-        await releaseClaim(null);
-        return;
-      }
-      const deleted = await deleteClaimedNotice(store, target, claimToken, logger);
-      if (!deleted && claimToken !== null) {
-        await markNoticeNeedsCheck(store, target, existing.id, nowMs, logger);
-      }
-      await releaseClaim(null);
+      await settleEndedNotice(existing, ended);
     };
+    const ended = endedWait(target);
     const marker = limitWaitCommentMarker(target.owner, target.repo, target.number);
     const lookupExisting = async (): Promise<
       | { kind: "found"; existing: { id: number; body?: string }; parsed?: ParsedComment }
@@ -755,15 +764,14 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
       }
       if (lookup.kind === "found") {
         if (!afterFind.desired) {
-          await applyEndedToExisting(lookup.existing, lookup.parsed, endedWait(target));
+          await applyEndedToExisting(lookup.existing, lookup.parsed, ended);
           return;
         }
         await applyDesiredToExisting(lookup.existing, lookup.parsed, afterFind.desired);
         return;
       }
       if (!afterFind.desired) {
-        await deleteClaimedNotice(store, target, claimToken, logger);
-        await releaseClaim(null);
+        await settleEndedNotice(undefined, ended);
         return;
       }
       if (!opts.botUsername) {
@@ -814,7 +822,6 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
         return;
       }
     }
-    const ended = endedWait(target);
     const lookup = await lookupExisting();
     if (lookup.kind === "stop") {
       await releaseClaim(failedRetryAfter);
@@ -825,8 +832,7 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
       return;
     }
     if (lookup.kind === "missing") {
-      await deleteClaimedNotice(store, target, claimToken, logger);
-      await releaseClaim(null);
+      await settleEndedNotice(undefined, ended);
       return;
     }
     const afterFind = await refreshDesired();
@@ -844,6 +850,24 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
     logger(`limit wait comment reconcile failed ${label}: ${errorMessage(err)}`);
     await releaseClaim(null);
   }
+}
+
+/** Finish any existing wait notice after its issue or pull request closed. */
+export async function reconcileLimitWaitCommentForClosedTarget(opts: {
+  store: ReviewJobStore;
+  api: unknown;
+  botUsername: string;
+  target: LimitWaitCommentTarget;
+  logger?: (message: string) => void;
+}): Promise<void> {
+  await reconcileLimitWaitComment({
+    store: opts.store,
+    api: opts.api,
+    botUsername: opts.botUsername,
+    target: opts.target,
+    forceEnded: true,
+    ...(opts.logger ? { logger: opts.logger } : {}),
+  });
 }
 
 export async function reconcileLimitWaitCommentForRow(opts: {

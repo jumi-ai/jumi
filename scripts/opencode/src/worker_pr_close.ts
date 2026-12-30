@@ -741,8 +741,8 @@ export async function settleReviewsForClosedPull(
   );
   if (opts?.api && opts.botUsername) {
     try {
-      const { reconcileLimitWaitComment } = await import("./limit_wait_comment.ts");
-      await reconcileLimitWaitComment({
+      const { reconcileLimitWaitCommentForClosedTarget } = await import("./limit_wait_comment.ts");
+      await reconcileLimitWaitCommentForClosedTarget({
         store: review as import("./review_jobs.ts").ReviewJobStore,
         api: opts.api,
         botUsername: opts.botUsername,

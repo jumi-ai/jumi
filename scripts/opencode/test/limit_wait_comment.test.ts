@@ -856,6 +856,75 @@ describe("limit wait comment ledger claims and retries", () => {
     });
   });
 
+  test("a park that lands during an ended-branch search keeps the notice for the next tick", async () => {
+    await withDirs(async (home, workdir) => {
+      const store = new MemoryReviewJobStore();
+      const forge = statefulComments();
+      forge.state.failCreate = true;
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d1" }));
+      await tick(store, forge.api, home, workdir, {
+        now: T0,
+        extras: throwing(
+          "implement",
+          new ModelRunLimitWaitError({
+            limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+            limit: 1,
+            dueAtMs: T0 + DAY,
+          })
+        ),
+      });
+      expect(forge.comments).toHaveLength(0);
+      const pending = await store.limitWaitNotices.get("kirmanak", "demo", 12);
+      expect(pending?.commentId).toBeNull();
+      const row = store.rows[0]!;
+      await store.drop(row.jobKey);
+
+      const endedAt = T0 + 5 * 60_000;
+      const gate = deferredGate();
+      forge.state.findGate = gate.promise;
+      const ended = reconcileLimitWaitCommentForRow({
+        store,
+        api: forge.api,
+        botUsername: "jumi",
+        row,
+        nowMs: endedAt,
+      });
+      await waitFor(() => forge.calls().find === 2, "the ended-branch search to start");
+
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d2" }));
+      await tick(store, forge.api, home, workdir, {
+        now: endedAt + 1_000,
+        extras: throwing(
+          "implement",
+          new ModelRunLimitWaitError({
+            limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+            limit: 1,
+            dueAtMs: T0 + 2 * DAY,
+          })
+        ),
+      });
+      expect(forge.calls()).toEqual({ find: 2, create: 1, update: 0 });
+
+      forge.state.failCreate = false;
+      forge.state.findGate = null;
+      gate.release();
+      await ended;
+      expect(await store.limitWaitNotices.get("kirmanak", "demo", 12)).toBeDefined();
+
+      await reconcileLimitWaitCommentsOnTick({
+        store,
+        api: forge.api,
+        botUsername: "jumi",
+        nowMs: endedAt + 2_000,
+      });
+      const comments = forge.comments.filter((c) => c.index === 12);
+      expect(comments).toHaveLength(1);
+      expect(comments[0]!.body).toContain("model starts per 24 hours");
+      expect(comments[0]!.body).toContain("2026-01-04 09:00 UTC or sooner");
+      expect((await store.limitWaitNotices.get("kirmanak", "demo", 12))?.commentId).toBe(comments[0]!.id);
+    });
+  });
+
   test("20 ticks within a minute after a refused post make no forge requests; the comment appears after five minutes", async () => {
     await withDirs(async (home, workdir) => {
       const store = new MemoryReviewJobStore();
