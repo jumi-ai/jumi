@@ -34,6 +34,7 @@ import {
   withPiGoTransport,
 } from "./pi_opencode_go.ts";
 import { narrowPiRoutesWithRepo, type PiDataScope, type PiProfileCatalog } from "./pi_profiles.ts";
+import { PI_SKILL_PACKS_FILE_ENV } from "./pi_skill_packs.ts";
 import { createPiSolSessionDeps, PI_SOL_MODEL, PI_SOL_PROVIDER } from "./pi_sol.ts";
 import type { Repo } from "./ports.ts";
 
@@ -43,6 +44,8 @@ export interface PiDeployment {
   allowlist: string[];
   /** Single opt-in toggle for writer/reviewer routing (default off). */
   writerReviewRouting?: boolean;
+  /** Deployment skill-pack catalog file (jumi#1522); unset keeps reviews unchanged. */
+  skillPacksFile?: string;
 }
 
 /**
@@ -57,11 +60,13 @@ export function loadPiDeployment(
 ): PiDeployment {
   if ((env.JUMI_HARNESS_MODE ?? "").trim() === "pi") {
     const validated = readFile ? validatePiStartupEnv(env, readFile) : validatePiStartupEnv(env);
+    const skillPacksFile = env[PI_SKILL_PACKS_FILE_ENV]?.trim();
     return {
       mode: "pi",
       catalog: validated.catalog as unknown as PiProfileCatalog,
       allowlist: validated.allowlist,
       ...(env.JUMI_PI_WRITER_REVIEW_ROUTING?.trim() === "1" ? { writerReviewRouting: true as const } : {}),
+      ...(skillPacksFile ? { skillPacksFile } : {}),
     };
   }
   return { mode: "legacy", catalog: {}, allowlist: [] };
