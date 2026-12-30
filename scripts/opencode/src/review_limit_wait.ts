@@ -38,10 +38,21 @@
  * never be observed for a repository whose review rows are all parked
  * and its pending status would stay pending until that reset. When the
  * mode is `off`, the same explicit-reason pass `finishReviewLimitWaitsForRepo`
- * uses finishes each recorded wait in that repository as skipped; a
- * lookup failure fails open to the ordinary pass, except an owner-file
- * lookup error, which denies (`off`) exactly as the job-start mode gate
- * does. A CI-taken-over row settled on plain
+ * uses finishes each recorded wait in that repository as skipped. Only a
+ * conclusive settings read finishes a wait this way: a lookup failure (or
+ * a tick inside the throttle window) is `unknown`, leaves the status and
+ * record alone, and retries in the next window — unlike the job-start
+ * gate, which still refuses the job on an owner-file lookup error. An
+ * off finish on a still-parked row keeps its record (limit text plus the
+ * off end reason), so the next successful check that finds the mode back
+ * on can restore the limit text while that skipped status is still the
+ * latest; ticks that have not rechecked the mode leave the retained
+ * record untouched instead of reviving it on guesswork. A park pass,
+ * whose tick posted `running` before the limit refused the first spawn,
+ * confirms that running text into the record before posting the limit
+ * text, so a later cancellation can finish the running status itself
+ * when the wait post never landed — a running pending the record does
+ * not show stays unattributable and alone. A CI-taken-over row settled on plain
  * pending still rechecks the ledger each tick (newer commit, newer
  * verdict, closure) so its record finishes or drops instead of going
  * stale in the tick scan. The tick scans every recorded head (like the
@@ -64,7 +75,7 @@ import { isIndependentReviewRefusal } from "./independent_review.ts";
 import { LIMIT_WAIT_UNKNOWN_CAUSE, limitWaitCheckTimeForMarker, limitWaitLimitLabel } from "./limit_wait_text.ts";
 import { type LimitWaitMarker, parseLimitWaitMarker, setActiveModelAdmittedCallback } from "./model_run_limit.ts";
 import type { Check } from "./ports.ts";
-import { isOwnerFileUnreadableError, REPO_MODE_OFF_REASON } from "./repo_settings.ts";
+import { REPO_MODE_OFF_REASON, type RepoSettingsFileApi, resolveRepoModeStrict } from "./repo_settings.ts";
 import type { ReviewJobRecord } from "./review_jobs.ts";
 import {
   type ReviewLimitWaitRecord,
@@ -104,32 +115,40 @@ function modeCheckStateFor(store: object): ReviewLimitWaitModeCheckState {
 }
 
 /**
- * Whether `owner/repo` currently resolves to `mode: off`, throttled to
- * one lookup per repository per `LIMIT_WAIT_MODE_CHECK_MS` per store.
- * The throttle slot is taken before the lookup so overlapping ticks do
- * not stampede the forge. Fail-open: a lookup failure reads as not off
- * for this tick (the next window retries), except an owner-file lookup
- * error, which denies (`off`) like the job-start mode gate.
+ * Tick mode check for one repository: `off` only when a conclusive
+ * settings read resolved to `off`, `not-off` when a conclusive read
+ * resolved to any other mode, and `unknown` when this tick made no
+ * conclusive read (inside the throttle window, a resolver throw, or a
+ * resolver that reports the read failed with `null`). `unknown` leaves
+ * an off-finished wait exactly as it is and retries next window; it is
+ * never a revival and never a finish. Throttled to one lookup per
+ * repository per `LIMIT_WAIT_MODE_CHECK_MS` per store, with the slot
+ * taken before the lookup so overlapping ticks do not stampede the
+ * forge.
  */
-async function reviewLimitWaitRepoIsOff(opts: {
+type ReviewLimitWaitModeCheck = "off" | "not-off" | "unknown";
+
+async function reviewLimitWaitRepoModeCheck(opts: {
   store: object;
-  resolveRepoMode: (owner: string, repo: string) => Promise<string>;
+  resolveRepoMode: (owner: string, repo: string) => Promise<string | null>;
   owner: string;
   repo: string;
   nowMs: number;
   logger: (message: string) => void;
-}): Promise<boolean> {
+}): Promise<ReviewLimitWaitModeCheck> {
   const state = modeCheckStateFor(opts.store);
   const key = `${opts.owner.toLowerCase()}\0${opts.repo.toLowerCase()}`;
   const last = state.lastCheckMsByRepo.get(key);
-  if (last !== undefined && opts.nowMs >= last && opts.nowMs - last < LIMIT_WAIT_MODE_CHECK_MS) return false;
+  if (last !== undefined && opts.nowMs >= last && opts.nowMs - last < LIMIT_WAIT_MODE_CHECK_MS) return "unknown";
   state.lastCheckMsByRepo.set(key, opts.nowMs);
   try {
-    return (await opts.resolveRepoMode(opts.owner, opts.repo)) === "off";
+    const mode: string | null = await opts.resolveRepoMode(opts.owner, opts.repo);
+    if (mode === "off") return "off";
+    if (mode === null) return "unknown";
+    return "not-off";
   } catch (err) {
-    if (isOwnerFileUnreadableError(err)) return true;
     opts.logger(`review limit wait mode check failed ${opts.owner}/${opts.repo}: ${errorMessage(err)}`);
-    return false;
+    return "unknown";
   }
 }
 
@@ -166,6 +185,14 @@ export interface ReconcileReviewLimitWaitOpts {
    * time may finish it even before any record confirms it.
    */
   ownPending?: boolean;
+  /**
+   * Tick mode check for this row's repository. `not-off` (a conclusive
+   * read that found the mode back on) lets a retained off finish revive
+   * to the limit text; `unknown` or an absent check leaves a retained
+   * off record on a still-parked row untouched until a later window
+   * reads the mode again.
+   */
+  modeOffCheck?: ReviewLimitWaitModeCheck;
 }
 
 function fitDescription(description: string): string {
@@ -712,6 +739,8 @@ async function reconcileInner(
         confirm: async () => true,
         release: async () => undefined,
         dropRecord: async () => undefined,
+        // No record store: nothing to retain for a later revival.
+        finishSkipped: async () => undefined,
         isPlainTarget: (latestDescription) =>
           markerDescription !== undefined && latestDescription === markerDescription,
         canReplaceRunningWithPlain: async () => !(await hasOtherActiveRowForHead({ store, row })),
@@ -745,6 +774,27 @@ async function reconcileInner(
     // never creates a status, except the tick that just parked this row
     // (ownPending) which may finish the running status it posted itself.
     if (!(opts.ownPending && (row.state === "cancelled" || row.state === "skipped"))) return;
+  }
+
+  // Retained off finish: a still-parked row whose record carries the off
+  // end reason keeps its skipped status (and the limit text needed to
+  // revive it) until a tick conclusively reads the mode back on. An
+  // `unknown`/absent check must neither revive it (that would flash the
+  // limit text inside the throttle window while the repository may
+  // still be off) nor drop the record the revival depends on, so return
+  // before any claim or forge read. Park/resume/explicit-end passes and
+  // `not-off` checks fall through: park and resume confirm their own
+  // text, an explicit end finishes or drops, and `not-off` recomputes
+  // the limit desired below.
+  if (
+    record?.endReason === REPO_MODE_OFF_REASON &&
+    row.state === "queued" &&
+    !opts.reason &&
+    !opts.resumed &&
+    !opts.ownPending &&
+    opts.modeOffCheck !== "not-off"
+  ) {
+    return;
   }
 
   // Settled-record short-circuit: the router tick runs every second, so
@@ -857,6 +907,30 @@ async function reconcileInner(
     return;
   }
 
+  // Park pass over this tick's own "running" pending: remember it in the
+  // record before attempting the limit post, so when that post (or its
+  // status read) fails, a later cancellation can still attribute the
+  // running pending to this row and finish it as skipped. A running
+  // pending the record never showed stays unattributable: ownsSkipped
+  // below only accepts the text the record actually confirms.
+  if (
+    opts.ownPending &&
+    desired.kind === "limit" &&
+    record.description !== REVIEW_RUNNING_DESCRIPTION &&
+    record.description !== desired.description
+  ) {
+    const confirmed = await confirm({
+      rowId: row.id,
+      description: REVIEW_RUNNING_DESCRIPTION,
+      endReason: record.endReason,
+    });
+    if (!confirmed) {
+      await release(retryLater());
+      return;
+    }
+    record = { ...record, description: REVIEW_RUNNING_DESCRIPTION };
+  }
+
   // Persist an explicit end reason before any forge attempt so a failed
   // post retries the same finish on a later tick.
   if (desired.kind === "skipped" && opts.reason && record.endReason !== desired.reason) {
@@ -892,6 +966,30 @@ async function reconcileInner(
       confirm: (description, endReason) => confirm({ rowId: row.id, description, endReason }),
       release,
       dropRecord,
+      // An off finish on a still-parked row keeps its record (limit text
+      // retained, off end reason set) instead of dropping it: if the
+      // mode later reads back on while the row is still parked and the
+      // skipped status is still latest, the tick restores the limit
+      // text from this record/marker. Every other skipped finish drops
+      // the record as before.
+      finishSkipped: async (reason, latest, posted) => {
+        const retain =
+          reason === REPO_MODE_OFF_REASON &&
+          row.state === "queued" &&
+          (posted || (latest?.description ?? "").trim() === reviewSkippedStatusDescription(reason));
+        if (!retain) {
+          await dropRecord();
+          return;
+        }
+        const latestText = (latest?.description ?? "").trim();
+        const description =
+          (latestText && isReviewLimitWaitDescription(latestText) ? latestText : undefined) ??
+          (record.description && isReviewLimitWaitDescription(record.description) ? record.description : undefined) ??
+          markerDescription ??
+          record.description;
+        const confirmed = await confirm({ rowId: row.id, description, endReason: reason });
+        await release(confirmed ? null : retryLater());
+      },
       isPlainTarget: (latestDescription) => isReviewLimitWaitDescription(latestDescription),
       canReplaceRunningWithPlain: async () => !(await hasOtherActiveRowForHead({ store, row })),
       ownsSkipped: async (latest) => {
@@ -907,9 +1005,12 @@ async function reconcileInner(
               // Limit/plain texts are posted only by this module for
               // the record's row lineage, so they stay attributable
               // even when their confirm failed (record still shows
-              // the prior text). "Running" is deliberately not
-              // accepted here: any attempt posts it, so a running
-              // pending the record does not show is not ours to claim.
+              // the prior text). "Running" is accepted only through
+              // the confirmed-text match above (a resumed pass, or the
+              // park pass that confirmed this tick's own running post
+              // before its limit post failed): any attempt posts it,
+              // so a running pending the record does not show is not
+              // ours to claim.
               isReviewLimitWaitDescription(latestDescription) ||
               latestDescription === REVIEW_PLAIN_PENDING_DESCRIPTION));
         return owns && !(await hasOtherActiveRowForHead({ store, row }));
@@ -933,6 +1034,14 @@ interface DesiredApplier {
   confirm(description: string | null, endReason: string | null): Promise<boolean>;
   release(retryAfterMs: number | null): Promise<void>;
   dropRecord(): Promise<void>;
+  /**
+   * A skipped finish for `reason` has landed (`posted`) or the latest
+   * status already shows it. The record-backed applier retains the
+   * record for an off finish on a still-parked row (revival needs it)
+   * and drops it for every other finish; the forge-only applier has
+   * no record to retain.
+   */
+  finishSkipped(reason: string, latest: Check | undefined, posted: boolean): Promise<void>;
   /** Whether a pending description may be replaced by plain pending. */
   isPlainTarget(latestDescription: string): boolean;
   /**
@@ -983,6 +1092,12 @@ async function applyDesired(opts: {
       const settledDescription = desired.kind === "limit" ? desired.description : REVIEW_RUNNING_DESCRIPTION;
       const confirmed = await applier.confirm(settledDescription, null);
       await applier.release(confirmed ? null : opts.retryLater());
+    } else if (desired.kind === "skipped") {
+      // A verdict/hold drops the record; an already-landed off finish on
+      // a still-parked row retains it (see the applier), because this
+      // terminal is the very skipped status a later `not-off` check may
+      // revive from.
+      await applier.finishSkipped(desired.reason, latest, false);
     } else {
       await applier.dropRecord();
     }
@@ -1121,7 +1236,7 @@ async function applyDesired(opts: {
   // Skipped finish: only this row's own pending status, never a verdict,
   // a hold (handled above), a newer row's pending, or an unattributable one.
   if (!latest || stateOf(latest) !== "pending") {
-    await applier.dropRecord();
+    await applier.finishSkipped(desired.reason, latest, false);
     return;
   }
   if (!(await applier.ownsSkipped(latest))) {
@@ -1142,7 +1257,7 @@ async function applyDesired(opts: {
     await applier.release(opts.retryLater());
     return;
   }
-  await applier.dropRecord();
+  await applier.finishSkipped(desired.reason, latest, true);
 }
 
 /**
@@ -1213,22 +1328,28 @@ export async function reconcileReviewLimitWaitAfterPark(opts: ReconcileReviewLim
  *
  * When `resolveRepoMode` is supplied, each repository with recorded
  * waits is resolved to its mode at most once a minute (see
- * `reviewLimitWaitRepoIsOff`): a repository whose review rows are all
- * parked on a limit cannot lease a row for the job-start off branch to
- * observe `mode: off`, so without this the pending status would stay
- * pending until the limit reset. An `off` repository instead gets the
+ * `reviewLimitWaitRepoModeCheck`): a repository whose review rows are
+ * all parked on a limit cannot lease a row for the job-start off branch
+ * to observe `mode: off`, so without this the pending status would stay
+ * pending until the limit reset. A conclusive `off` instead gets the
  * explicit-reason finish for every recorded row, exactly as
  * `finishReviewLimitWaitsForRepo` does when a leased row observes off
- * mode; rows without a record stay untouched. Without a resolver the
- * tick keeps its ledger-only settled behaviour.
+ * mode; a conclusive `not-off` revives a retained off finish on a
+ * still-parked row; `unknown` (throttled, unreadable, or no resolver)
+ * leaves retained off records untouched and otherwise keeps the
+ * ledger-only settled behaviour. Rows without a record stay untouched.
  */
 export async function reconcileReviewLimitWaitOnTick(opts: {
   store: ReviewLimitWaitStoreLike & object;
   api: ReviewLimitWaitApi;
   logger?: (message: string) => void;
   nowMs?: number | (() => number);
-  /** Repository mode for a recorded wait's repository; only `off` finishes waits. */
-  resolveRepoMode?: (owner: string, repo: string) => Promise<string>;
+  /**
+   * Repository mode for a recorded wait's repository: `off` finishes
+   * waits, any other mode revives a retained off finish, and `null`
+   * (or a throw) means the settings could not be read this window.
+   */
+  resolveRepoMode?: (owner: string, repo: string) => Promise<string | null>;
 }): Promise<void> {
   const logger = opts.logger ?? (() => undefined);
   const notices = reviewLimitWaitNoticesOf(opts.store);
@@ -1279,8 +1400,8 @@ export async function reconcileReviewLimitWaitOnTick(opts: {
     group.pairs.push(pair);
   }
   for (const group of byRepo.values()) {
-    const off = opts.resolveRepoMode
-      ? await reviewLimitWaitRepoIsOff({
+    const modeOffCheck: ReviewLimitWaitModeCheck = opts.resolveRepoMode
+      ? await reviewLimitWaitRepoModeCheck({
           store: opts.store,
           resolveRepoMode: opts.resolveRepoMode,
           owner: group.owner,
@@ -1288,7 +1409,7 @@ export async function reconcileReviewLimitWaitOnTick(opts: {
           nowMs,
           logger,
         })
-      : false;
+      : "unknown";
     for (const { row } of group.pairs) {
       await reconcileReviewLimitWaitForRow({
         store: opts.store,
@@ -1296,7 +1417,8 @@ export async function reconcileReviewLimitWaitOnTick(opts: {
         row,
         logger,
         nowMs: opts.nowMs,
-        ...(off ? { reason: REPO_MODE_OFF_REASON } : {}),
+        modeOffCheck,
+        ...(modeOffCheck === "off" ? { reason: REPO_MODE_OFF_REASON } : {}),
       });
     }
   }
@@ -1374,7 +1496,13 @@ export async function finishReviewLimitWaitForClosedPull(opts: {
  * time), so finishing only the row that happens to lease under off mode
  * would leave every other parked wait pending until that reset. Rows
  * without a record are untouched, so an untouched review gets no status.
- * Never throws into the tick that observed off mode.
+ * For the off reason this finish is strict-gated here, so every caller
+ * (engine and worker off branches alike) gets the same rule: the waits
+ * finish only when a fresh settings read conclusively resolves to `off`
+ * (inherited mode included); a failed read leaves every status and
+ * record alone for the tick's next window, even though the calling
+ * branch still refuses its own job on such an error. Never throws into
+ * the tick that observed off mode.
  */
 export async function finishReviewLimitWaitsForRepo(opts: {
   store: ReviewLimitWaitStoreLike & object;
@@ -1392,6 +1520,18 @@ export async function finishReviewLimitWaitsForRepo(opts: {
   row?: ReconcileReviewLimitWaitOpts["row"];
 }): Promise<void> {
   const logger = opts.logger ?? (() => undefined);
+  if (opts.reason === REPO_MODE_OFF_REASON) {
+    const mode = await resolveRepoModeStrict(
+      opts.api as unknown as RepoSettingsFileApi,
+      opts.owner,
+      opts.repo,
+      logger
+    ).catch(() => null);
+    if (mode !== "off") {
+      logger(`review limit wait off finish deferred ${opts.owner}/${opts.repo}: settings not conclusively off`);
+      return;
+    }
+  }
   const notices = reviewLimitWaitNoticesOf(opts.store);
   if (!notices) {
     if (opts.row) {

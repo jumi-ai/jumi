@@ -92,6 +92,7 @@ import {
   loadReviewDraftsEnabled,
   REPO_MODE_OFF_REASON,
   resolveRepoMode,
+  resolveRepoModeStrict,
 } from "./repo_settings.ts";
 import type { PersistReviewResult, ReviewApi, ReviewResult, WorkspacePreparer } from "./review.ts";
 import {
@@ -1278,7 +1279,7 @@ export async function reclaimExpiredJobs(
     store,
     api,
     logger,
-    resolveRepoMode: (owner, repo) => resolveRepoMode(api, owner, repo, logger),
+    resolveRepoMode: (owner, repo) => resolveRepoModeStrict(api, owner, repo, logger),
     ...(tickNow !== undefined ? { nowMs: tickNow } : {}),
   }).catch((err) => logger(`review limit wait tick failed: ${errorMessage(err)}`));
   return {

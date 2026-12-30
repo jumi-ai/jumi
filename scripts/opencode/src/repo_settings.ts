@@ -19,7 +19,12 @@
 import { logDiagnostic } from "./diagnostics.ts";
 import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import { isPiHarnessMode } from "./harness_mode.ts";
-import { isOwnerFileUnreadableError, loadRepoSettings, type RepoSettingsFileApi } from "./repo_settings_owner.ts";
+import {
+  hasRepoUnreadableMarker,
+  isOwnerFileUnreadableError,
+  loadRepoSettings,
+  type RepoSettingsFileApi,
+} from "./repo_settings_owner.ts";
 import { REPO_SETTINGS_PATH, type RepoSettingsLoad } from "./repo_settings_registry.ts";
 import {
   type CiGateWait,
@@ -520,6 +525,37 @@ export async function resolveRepoMode(
     log?.(`mode settings unreadable for ${owner}/${repo}: ${errorMessage(err)}`);
     if (isOwnerFileUnreadableError(err)) throw err;
     return "full";
+  }
+}
+
+/**
+ * Strict repository mode for readers that must tell a conclusive `off`
+ * apart from a failed settings read: `computeDesired`-style finishers may
+ * act on `off` only when the settings were actually read (inherited owner
+ * mode included) and resolve to `off`. Any read failure — repository or
+ * owner lookup, branchless API without `getRepo`, or a load built while
+ * the repository file was unreadable — returns `null` (defer, retry next
+ * window) instead of the job-start gate's deny/fail-open answers.
+ * Never throws.
+ */
+export async function resolveRepoModeStrict(
+  api: RepoSettingsFileApi,
+  owner: string,
+  repo: string,
+  log?: (message: string) => void
+): Promise<RepoMode | null> {
+  try {
+    const getRepo = api.getRepo;
+    if (typeof getRepo !== "function") return null;
+    const info = await getRepo.call(api, owner, repo);
+    const defaultBranch = info.default_branch?.trim() ? info.default_branch : "";
+    if (!defaultBranch) return "full";
+    const settings = await loadRepoSettings(api, owner, repo, defaultBranch);
+    if (hasRepoUnreadableMarker(settings)) return null;
+    return repoMode(settings);
+  } catch (err) {
+    log?.(`mode settings unreadable for ${owner}/${repo}: ${errorMessage(err)}`);
+    return null;
   }
 }
 

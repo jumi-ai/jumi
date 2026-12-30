@@ -186,6 +186,52 @@ async function parkedRowFor(
   return row;
 }
 
+/**
+ * ReviewApi for `reclaimExpiredJobs` whose statuses live in the fake
+ * forge's list, with the settings files served by `getRepoFile` (the
+ * real settings loader reads them, owner file included).
+ */
+function reclaimStatusApi(
+  forge: ReturnType<typeof statusForge>,
+  getRepoFile: (owner: string, repo: string) => Promise<{ found: boolean; content?: string }>
+): ReviewApi {
+  // Ids must stay above the status forge's seeded ids so the fake's
+  // latest-status read sees posts in insertion order.
+  let nextId = 5000;
+  return makeReviewApi({
+    getPRFiles: async () => [makeFile()],
+    getPR: async () => makePR(),
+    getRepo: async () => makeRepo(),
+    getRepoFile: async (owner: string, repo: string) => getRepoFile(owner, repo),
+    createCommitStatus: async (
+      _o: string,
+      _r: string,
+      sha: string,
+      status: { state: string; context?: string; description?: string; target_url?: string }
+    ) => {
+      forge.statuses.push({
+        id: nextId++,
+        sha,
+        context: status.context,
+        state: status.state,
+        description: status.description,
+        target_url: status.target_url,
+      });
+      return status as never;
+    },
+    listCommitStatuses: async (_o: string, _r: string, sha: string) =>
+      forge.statuses
+        .filter((status) => status.sha === sha)
+        .map((status) => ({
+          id: status.id,
+          context: status.context,
+          state: status.state,
+          description: status.description,
+          target_url: status.target_url,
+        })) as never,
+  }) as unknown as ReviewApi;
+}
+
 /** Park a row on a limit, then settle it as a CI wait skip and confirm plain pending. */
 async function plainCiTakeoverRow(store: MemoryReviewJobStore, forge: ReturnType<typeof statusForge>) {
   const row = await parkedRow(store, forge, { limitName: MAX_MODEL_RUNS_PER_24H_ENV, dueAtMs: NINE });
@@ -1165,9 +1211,11 @@ describe("review limit wait status (direct reconciliation)", () => {
     });
     expect(row.state).toBe("queued");
     expect(forge.statuses).toHaveLength(1);
+    // The off finish is strict-gated on a conclusive settings read.
+    const offApi = { ...forge.api, getRepoFile: async () => ({ found: true as const, content: "mode: off\n" }) };
     await finishReviewLimitWaitsForRepo({
       store,
-      api: forge.api,
+      api: offApi,
       owner: row.owner,
       repo: row.repo,
       reason: REPO_MODE_OFF_REASON,
@@ -1180,7 +1228,15 @@ describe("review limit wait status (direct reconciliation)", () => {
       state: "warning",
       description: `Jumi review skipped: ${REPO_MODE_OFF_REASON}`,
     });
-    expect(await store.reviewLimitWaitNotices!.list()).toEqual([]);
+    // Still parked: the record is retained (limit text + off end reason)
+    // so a later conclusive `not-off` check can revive the wait.
+    const retained = await store.reviewLimitWaitNotices!.listForRepo("kirmanak", "demo");
+    expect(retained).toHaveLength(1);
+    expect(retained[0]).toMatchObject({
+      headSha: "parked-sha",
+      description: forge.statuses[0]?.description,
+      endReason: REPO_MODE_OFF_REASON,
+    });
 
     // A verdict already on the head is never overwritten by the finish.
     const store2 = new MemoryReviewJobStore();
@@ -1199,7 +1255,7 @@ describe("review limit wait status (direct reconciliation)", () => {
     });
     await finishReviewLimitWaitsForRepo({
       store: store2,
-      api: forge2.api,
+      api: { ...forge2.api, getRepoFile: async () => ({ found: true as const, content: "mode: off\n" }) } as never,
       owner: row2.owner,
       repo: row2.repo,
       reason: REPO_MODE_OFF_REASON,
@@ -1209,6 +1265,36 @@ describe("review limit wait status (direct reconciliation)", () => {
     expect(forge2.statuses.at(-1)).toMatchObject({ sha: "verdict-sha", state: "success", description: "no findings" });
     expect(forge2.statuses.some((status) => status.description?.startsWith("Jumi review skipped"))).toBe(false);
     expect(await store2.reviewLimitWaitNotices!.list()).toEqual([]);
+
+    // A failed settings read never finishes the waits this way (the
+    // engine/worker branches still refuse their own job on it): the
+    // limit pending and its record stay exactly as they were.
+    const store3 = new MemoryReviewJobStore();
+    const forge3 = statusForge();
+    const row3 = await parkedRowFor(store3, forge3, {
+      prNumber: 10,
+      headSha: "unreadable-sha",
+      delivery: "delivery-unreadable",
+      leasedUntil: NINE,
+    });
+    await finishReviewLimitWaitsForRepo({
+      store: store3,
+      api: {
+        ...forge3.api,
+        getRepoFile: async (_owner: string, repo: string) => {
+          if (repo === "jumi-config") throw new Error("500 from jumi-config");
+          return { found: false };
+        },
+      } as never,
+      owner: row3.owner,
+      repo: row3.repo,
+      reason: REPO_MODE_OFF_REASON,
+      logger: () => undefined,
+      nowMs: T0 + 60_000,
+    });
+    expect(forge3.statuses).toHaveLength(1);
+    expect(forge3.statuses.at(-1)).toMatchObject({ sha: "unreadable-sha", state: "pending" });
+    expect(await store3.reviewLimitWaitNotices!.list()).toMatchObject([{ headSha: "unreadable-sha", endReason: null }]);
   });
 });
 
@@ -1930,7 +2016,11 @@ describe("review limit wait status (engine tick)", () => {
         });
       }
       expect(forge.statuses.filter((status) => status.sha === "untouched-sha")).toEqual([]);
-      expect(await store.reviewLimitWaitNotices!.listForRepo("kirmanak", "demo")).toEqual([]);
+      // The leased row settled skipped (record dropped); the still-parked
+      // row's record is retained for a possible revival.
+      const retained = await store.reviewLimitWaitNotices!.listForRepo("kirmanak", "demo");
+      expect(retained).toHaveLength(1);
+      expect(retained[0]).toMatchObject({ headSha: "parked-sha", endReason: REPO_MODE_OFF_REASON });
     });
   });
 
@@ -1996,9 +2086,153 @@ describe("review limit wait status (engine tick)", () => {
         description: `Jumi review skipped: ${REPO_MODE_OFF_REASON}`,
       });
       expect(forge.statuses.filter((status) => status.sha === "untouched-sha")).toEqual([]);
-      expect(await store.reviewLimitWaitNotices!.listForRepo("kirmanak", "demo")).toEqual([]);
-      // The status finished; the parked ledger row itself is untouched.
+      // The status finished and the record is retained for revival; the
+      // parked ledger row itself is untouched.
+      const retained = await store.reviewLimitWaitNotices!.listForRepo("kirmanak", "demo");
+      expect(retained).toHaveLength(1);
+      expect(retained[0]).toMatchObject({
+        headSha: "parked-only-sha",
+        description: forge.statuses[0]?.description,
+        endReason: REPO_MODE_OFF_REASON,
+      });
       expect(row.state).toBe("queued");
+    });
+  });
+
+  test("reclaim tick: one 500 from jumi-config does not finish a parked wait as off", async () => {
+    await withWorkspace(async (workspace) => {
+      const store = new MemoryReviewJobStore();
+      const forge = statusForge();
+      const row = await parkedRowFor(store, forge, {
+        prNumber: 7,
+        headSha: "parked-only-sha",
+        delivery: "delivery-parked-only",
+        leasedUntil: NINE,
+      });
+      expect(forge.statuses).toHaveLength(1);
+      let ownerDown = true;
+      let ownerModeOff = false;
+      const api = reclaimStatusApi(forge, async (_owner, repo) => {
+        if (repo !== "jumi-config") return { found: false };
+        if (ownerDown) throw new Error("500 from jumi-config");
+        return ownerModeOff ? { found: true, content: "mode: off\n" } : { found: false };
+      });
+      const reclaim = (nowMs: number) =>
+        reclaimExpiredJobs(store, api, makeConfig({ workdir: workspace, home: workspace }), () => undefined, nowMs);
+      await reclaim(T0 + 60_000);
+      // The failed read leaves the limit pending and its record alone.
+      expect(forge.statuses).toHaveLength(1);
+      expect(forge.statuses.at(-1)).toMatchObject({ sha: "parked-only-sha", state: "pending" });
+      expect(await store.reviewLimitWaitNotices!.listForRepo("kirmanak", "demo")).toMatchObject([
+        { headSha: "parked-only-sha", endReason: null },
+      ]);
+      // Later ticks with working settings (no mode key) never finish it
+      // as off retroactively.
+      ownerDown = false;
+      for (const nowMs of [T0 + 121_000, T0 + 182_000, T0 + 243_000]) {
+        await reclaim(nowMs);
+        expect(forge.statuses).toHaveLength(1);
+      }
+      // A conclusive inherited `off` (owner file only) still finishes it.
+      ownerModeOff = true;
+      await reclaim(T0 + 304_000);
+      expect(forge.statuses.at(-1)).toMatchObject({
+        sha: "parked-only-sha",
+        state: "warning",
+        description: `Jumi review skipped: ${REPO_MODE_OFF_REASON}`,
+      });
+      expect(row.state).toBe("queued");
+      expect(store.modelRuns).toHaveLength(0);
+    });
+  });
+
+  test("reclaim tick: turning mode back on restores the limit text while still parked", async () => {
+    await withWorkspace(async (workspace) => {
+      const store = new MemoryReviewJobStore();
+      const forge = statusForge();
+      const row = await parkedRowFor(store, forge, {
+        prNumber: 7,
+        headSha: "parked-only-sha",
+        delivery: "delivery-parked-only",
+        leasedUntil: NINE,
+      });
+      const limitDescription = forge.statuses[0]?.description;
+      let repoModeContent = "mode: off\n";
+      const api = reclaimStatusApi(forge, async (_owner, repo) =>
+        repo === "jumi-config" ? { found: false } : { found: true, content: repoModeContent }
+      );
+      const reclaim = (nowMs: number) =>
+        reclaimExpiredJobs(store, api, makeConfig({ workdir: workspace, home: workspace }), () => undefined, nowMs);
+      await reclaim(T0 + 60_000);
+      expect(forge.statuses.at(-1)).toMatchObject({
+        sha: "parked-only-sha",
+        state: "warning",
+        description: `Jumi review skipped: ${REPO_MODE_OFF_REASON}`,
+      });
+      // Back on inside the throttle window: not observed yet, so the
+      // skipped status and the retained record stay exactly as they are.
+      repoModeContent = "mode: full\n";
+      await reclaim(T0 + 90_000);
+      expect(forge.statuses).toHaveLength(2);
+      expect(await store.reviewLimitWaitNotices!.listForRepo("kirmanak", "demo")).toMatchObject([
+        { headSha: "parked-only-sha", endReason: REPO_MODE_OFF_REASON },
+      ]);
+      // At the next successful mode check the limit text returns.
+      await reclaim(T0 + 121_000);
+      expect(forge.statuses.at(-1)).toMatchObject({
+        sha: "parked-only-sha",
+        state: "pending",
+        description: limitDescription,
+      });
+      expect(await store.reviewLimitWaitNotices!.listForRepo("kirmanak", "demo")).toMatchObject([
+        { headSha: "parked-only-sha", description: limitDescription, endReason: null },
+      ]);
+      await reclaim(T0 + 182_000);
+      expect(forge.statuses).toHaveLength(3);
+      expect(row.state).toBe("queued");
+      expect(store.modelRuns).toHaveLength(0);
+    });
+  });
+
+  test("reclaim tick finishes a remembered running status after cancel when the park post failed", async () => {
+    await withWorkspace(async (workspace) => {
+      const store = new MemoryReviewJobStore();
+      const forge = statusForge();
+      // Legacy first attempt posted "running", hit the limit while the
+      // wait post failed in the outage, and never landed the limit text.
+      seedStatus(forge, { context: "jumi/opencode-review", state: "pending", description: REVIEW_RUNNING_DESCRIPTION });
+      await store.enqueue(makeJob());
+      const row = store.rows[0]!;
+      row.error = encodeLimitWaitMarker({
+        limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+        dueAtMs: NINE,
+        parkedAtMs: T0,
+        limit: 10,
+      });
+      row.leasedUntil = NINE;
+      forge.control.outage = true;
+      await reconcileReviewLimitWaitAfterPark({ store, api: forge.api, row, logger: () => undefined, nowMs: T0 });
+      forge.control.outage = false;
+      expect(forge.statuses).toHaveLength(1);
+      // The park pass remembered this review's own running pending.
+      expect((await store.reviewLimitWaitNotices!.list())[0]?.description).toBe(REVIEW_RUNNING_DESCRIPTION);
+      const attemptsBefore = row.attempt;
+      row.state = "cancelled";
+      const api = reclaimStatusApi(forge, async () => ({ found: false }));
+      const reclaim = (nowMs: number) =>
+        reclaimExpiredJobs(store, api, makeConfig({ workdir: workspace, home: workspace }), () => undefined, nowMs);
+      await reclaim(T0 + 60_000);
+      expect(forge.statuses).toHaveLength(1); // still inside the retry floor
+      await reclaim(T0 + 400_000);
+      expect(forge.statuses.at(-1)).toMatchObject({
+        state: "warning",
+        description: "Jumi review skipped: cancelled",
+      });
+      expect(await store.reviewLimitWaitNotices!.list()).toEqual([]);
+      // Finished without rerunning the cancelled review.
+      expect(store.rows[0]?.state).toBe("cancelled");
+      expect(store.rows[0]?.attempt).toBe(attemptsBefore);
+      expect(store.modelRuns).toHaveLength(0);
     });
   });
 
@@ -2055,11 +2289,47 @@ describe("review limit wait status (engine tick)", () => {
       state: "warning",
       description: `Jumi review skipped: ${REPO_MODE_OFF_REASON}`,
     });
-    expect(await store.reviewLimitWaitNotices!.listForRepo("kirmanak", "demo")).toEqual([]);
+    // Retained for revival: limit text plus the off end reason.
+    const retained = await store.reviewLimitWaitNotices!.listForRepo("kirmanak", "demo");
+    expect(retained).toHaveLength(1);
+    expect(retained[0]).toMatchObject({ headSha: "parked-only-sha", endReason: REPO_MODE_OFF_REASON });
+    expect(store.rows[0]?.state).toBe("queued");
+    // Turning back on inside the throttle window does not revive yet:
+    // no lookup, no forge read, record untouched.
+    mode = "full";
+    const listCallsAfterOff = forge.control.listCalls;
+    await reconcileReviewLimitWaitOnTick({
+      store,
+      api: forge.api,
+      logger: () => undefined,
+      nowMs: T0 + 150_000,
+      resolveRepoMode,
+    });
+    expect(modeCalls).toBe(2);
+    expect(forge.statuses).toHaveLength(2);
+    expect(forge.control.listCalls).toBe(listCallsAfterOff);
+    // At the next successful check the limit text returns (the skipped
+    // status is still the latest) and the end reason clears.
+    await reconcileReviewLimitWaitOnTick({
+      store,
+      api: forge.api,
+      logger: () => undefined,
+      nowMs: T0 + 181_000,
+      resolveRepoMode,
+    });
+    expect(modeCalls).toBe(3);
+    expect(forge.statuses.at(-1)).toMatchObject({
+      sha: "parked-only-sha",
+      state: "pending",
+      description: forge.statuses[0]?.description,
+    });
+    expect(await store.reviewLimitWaitNotices!.listForRepo("kirmanak", "demo")).toMatchObject([
+      { headSha: "parked-only-sha", endReason: null },
+    ]);
     expect(store.rows[0]?.state).toBe("queued");
   });
 
-  test("tick mode lookup fails open on a generic error and denies on an owner-file error", async () => {
+  test("tick mode lookup defers on any read error, generic or owner-file", async () => {
     const store = new MemoryReviewJobStore();
     const forge = statusForge();
     await parkedRowFor(store, forge, {
@@ -2088,11 +2358,97 @@ describe("review limit wait status (engine tick)", () => {
         throw ownerUnreadableError("owner file unreadable");
       },
     });
+    // An owner-file read error is a failed settings read for the wait
+    // finish (the job-start gate still refuses jobs on it): the limit
+    // pending and its record stay exactly as they were.
+    expect(forge.statuses).toHaveLength(1);
+    expect(forge.statuses.at(-1)).toMatchObject({ sha: "parked-only-sha", state: "pending" });
+    expect(await store.reviewLimitWaitNotices!.listForRepo("kirmanak", "demo")).toMatchObject([
+      { headSha: "parked-only-sha", endReason: null },
+    ]);
+    // A null resolution (settings unreadable) defers the same way, and
+    // the next conclusive `off` in a later window still finishes.
+    await reconcileReviewLimitWaitOnTick({
+      store,
+      api: forge.api,
+      logger: () => undefined,
+      nowMs: T0 + 182_000,
+      resolveRepoMode: async () => null,
+    });
+    expect(forge.statuses).toHaveLength(1);
+    await reconcileReviewLimitWaitOnTick({
+      store,
+      api: forge.api,
+      logger: () => undefined,
+      nowMs: T0 + 243_000,
+      resolveRepoMode: async () => "off",
+    });
     expect(forge.statuses.at(-1)).toMatchObject({
       sha: "parked-only-sha",
       state: "warning",
       description: `Jumi review skipped: ${REPO_MODE_OFF_REASON}`,
     });
+  });
+
+  test("a verdict that lands after an off finish is never overwritten by a later revival", async () => {
+    const store = new MemoryReviewJobStore();
+    const forge = statusForge();
+    await parkedRowFor(store, forge, {
+      prNumber: 7,
+      headSha: "parked-only-sha",
+      delivery: "delivery-parked-only",
+      leasedUntil: NINE,
+    });
+    await reconcileReviewLimitWaitOnTick({
+      store,
+      api: forge.api,
+      logger: () => undefined,
+      nowMs: T0 + 60_000,
+      resolveRepoMode: async () => "off",
+    });
+    expect(forge.statuses.at(-1)?.description).toBe(`Jumi review skipped: ${REPO_MODE_OFF_REASON}`);
+    seedStatus(forge, {
+      sha: "parked-only-sha",
+      context: "jumi/opencode-review",
+      state: "success",
+      description: "no findings",
+    });
+    const count = forge.statuses.length;
+    await reconcileReviewLimitWaitOnTick({
+      store,
+      api: forge.api,
+      logger: () => undefined,
+      nowMs: T0 + 121_000,
+      resolveRepoMode: async () => "full",
+    });
+    expect(forge.statuses).toHaveLength(count);
+    expect(forge.statuses.at(-1)).toMatchObject({ state: "success", description: "no findings" });
+  });
+
+  test("a retained off record drops when the parked row is cancelled", async () => {
+    const store = new MemoryReviewJobStore();
+    const forge = statusForge();
+    const row = await parkedRowFor(store, forge, {
+      prNumber: 7,
+      headSha: "parked-only-sha",
+      delivery: "delivery-parked-only",
+      leasedUntil: NINE,
+    });
+    await reconcileReviewLimitWaitOnTick({
+      store,
+      api: forge.api,
+      logger: () => undefined,
+      nowMs: T0 + 60_000,
+      resolveRepoMode: async () => "off",
+    });
+    expect(forge.statuses.at(-1)?.description).toBe(`Jumi review skipped: ${REPO_MODE_OFF_REASON}`);
+    expect(await store.reviewLimitWaitNotices!.list()).toHaveLength(1);
+    row.state = "cancelled";
+    await reconcileReviewLimitWaitOnTick({ store, api: forge.api, logger: () => undefined, nowMs: T0 + 120_000 });
+    // The skipped status already landed; the retained record drops
+    // instead of lingering or reviving a cancelled review.
+    expect(forge.statuses).toHaveLength(2);
+    expect(await store.reviewLimitWaitNotices!.list()).toEqual([]);
   });
 });
 

@@ -93,7 +93,7 @@ import {
   WORKER_JOB_KINDS,
   workerJobKey,
 } from "./review_jobs.ts";
-import { finishReviewLimitWaitsForRepo, reconcileReviewLimitWaitOnTick } from "./review_limit_wait.ts";
+import { finishReviewLimitWaitsForRepo } from "./review_limit_wait.ts";
 import { defaultForgeIdentity } from "./review_meta.ts";
 import { clearSitBestEffort, normalizeSitReason, rememberSitBestEffort } from "./router_sits.ts";
 import { setActiveRunUsageRecording } from "./run_usage.ts";
@@ -714,16 +714,11 @@ export function processWorkerTick(
         logger,
         nowMs: tickNow,
       });
-      // Same parked-only off finish as the router reclaim tick: a worker
-      // tick that leases nothing in an off repository still finishes its
-      // recorded review limit waits (mode throttled per repository).
-      await reconcileReviewLimitWaitOnTick({
-        store,
-        api: api as never,
-        logger,
-        resolveRepoMode: (owner, repo) => resolveRepoMode(api as never, owner, repo, logger),
-        nowMs: tickNow,
-      }).catch((err) => logger(`review limit wait tick failed: ${errorMessage(err)}`));
+      // No review limit-wait tick here: the router reclaim tick already
+      // reconciles recorded review waits (and their per-repository mode
+      // checks) every pass. A one-shot worker job would start the
+      // once-a-minute mode throttle empty and read the settings of every
+      // repository with a recorded wait on every job.
       return result;
     }
   );
