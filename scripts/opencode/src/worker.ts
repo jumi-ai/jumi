@@ -711,7 +711,7 @@ export function processWorkerTick(
         api,
         botUsername: config.botUsername,
         logger,
-        nowMs: tickNow(),
+        nowMs: tickNow,
       });
       return result;
     }
@@ -790,7 +790,7 @@ async function processWorkerTickLeased(
       botUsername: config.botUsername,
       row,
       logger,
-      nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+      nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
     });
   });
   // Fenced attempt: a session recorded under one harness mode is never
@@ -845,7 +845,7 @@ async function processWorkerTickLeased(
       owner: row.owner,
       repo: row.repo,
       logger,
-      nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+      nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
     });
     if (extras.breaker) extras.breaker.recordModelReached();
     else await store.recordRoleSuccess("worker");
@@ -1813,7 +1813,7 @@ async function processWorkerTickLeased(
         botUsername: config.botUsername,
         row,
         logger,
-        nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+        nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
       });
       await rependWorkerProvenance(store, row.id);
       return "processed";

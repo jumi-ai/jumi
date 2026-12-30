@@ -1247,13 +1247,19 @@ export async function reclaimExpiredJobs(
   }
   try {
     const { reconcileLimitWaitCommentsOnTick } = await import("./limit_wait_comment.ts");
-    const limitWaitNowMs = typeof opts === "number" ? opts : typeof opts?.now === "function" ? opts.now() : opts?.nowMs;
+    const limitWaitOpts = opts && typeof opts === "object" ? opts : undefined;
+    const limitWaitNow =
+      typeof opts === "number"
+        ? opts
+        : limitWaitOpts && typeof limitWaitOpts.now === "function"
+          ? () => limitWaitOpts.now!()
+          : limitWaitOpts?.nowMs;
     await reconcileLimitWaitCommentsOnTick({
       store,
       api,
       botUsername: config.botUsername,
       logger,
-      ...(typeof limitWaitNowMs === "number" ? { nowMs: limitWaitNowMs } : {}),
+      ...(limitWaitNow !== undefined ? { nowMs: limitWaitNow } : {}),
     });
   } catch (err) {
     logger(`limit wait comment tick failed: ${errorMessage(err)}`);

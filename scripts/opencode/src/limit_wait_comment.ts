@@ -478,14 +478,24 @@ async function newerWaitState(
   return desired ? { active: true, fresh: desired } : { active: true };
 }
 
+type LimitWaitClock = number | (() => number);
+
+function resolveLimitWaitNowMs(clock: LimitWaitClock | undefined): number {
+  return typeof clock === "function" ? clock() : (clock ?? Date.now());
+}
+
 export interface ReconcileLimitWaitCommentOpts {
   store: ReviewJobStore;
   api: unknown;
   botUsername: string;
   target: LimitWaitCommentTarget;
   logger?: (message: string) => void;
-  /** Clock used for claim expiry and the five-minute failed-attempt retry floor. */
-  nowMs?: number;
+  /**
+   * Clock used for claim expiry and the five-minute failed-attempt retry floor.
+   * A getter is only called after the target proves it has a wait or notice to
+   * reconcile, so idle ticks never consume an injected seam clock.
+   */
+  nowMs?: LimitWaitClock;
   /** Row whose model run just started: its wait has ended even while the lease is held. */
   resumedRowId?: number;
   /** Jumi is off for this repository: never start a notice, only finish an existing one. */
@@ -496,7 +506,7 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
   const logger = opts.logger ?? (() => undefined);
   const { store, target } = opts;
   if (!store) return;
-  const nowMs = opts.nowMs ?? Date.now();
+  const nowMs = resolveLimitWaitNowMs(opts.nowMs);
   const failedRetryAfter = nowMs + LIMIT_WAIT_RETRY_MS;
   const label = `${target.owner}/${target.repo}#${target.number}`;
   let claimToken: string | null = null;
@@ -888,7 +898,7 @@ export async function reconcileLimitWaitCommentForRow(opts: {
   botUsername: string;
   row: Pick<ReviewJobRecord, "kind" | "owner" | "repo" | "issueNumber" | "prNumber">;
   logger?: (message: string) => void;
-  nowMs?: number;
+  nowMs?: LimitWaitClock;
   resumedRowId?: number;
 }): Promise<void> {
   const target = limitWaitCommentTarget(opts.row);
@@ -911,7 +921,7 @@ export async function reconcileResumedLimitWaitCommentForRow(opts: {
   botUsername: string;
   row: Pick<ReviewJobRecord, "id" | "kind" | "owner" | "repo" | "issueNumber" | "prNumber">;
   logger?: (message: string) => void;
-  nowMs?: number;
+  nowMs?: LimitWaitClock;
 }): Promise<void> {
   const target = limitWaitCommentTarget(opts.row);
   if (!target) return;
@@ -943,7 +953,7 @@ export async function reconcileLimitWaitCommentsForRepo(opts: {
   owner: string;
   repo: string;
   logger?: (message: string) => void;
-  nowMs?: number;
+  nowMs?: LimitWaitClock;
   forceEnded?: boolean;
 }): Promise<void> {
   const notices = limitWaitNoticesOf(opts.store);
@@ -955,6 +965,8 @@ export async function reconcileLimitWaitCommentsForRepo(opts: {
     opts.logger?.(`limit wait notices read failed ${opts.owner}/${opts.repo}: ${errorMessage(err)}`);
     return;
   }
+  if (records.length === 0) return;
+  const nowMs = resolveLimitWaitNowMs(opts.nowMs);
   for (const record of records) {
     await reconcileLimitWaitComment({
       store: opts.store,
@@ -962,7 +974,7 @@ export async function reconcileLimitWaitCommentsForRepo(opts: {
       botUsername: opts.botUsername,
       target: { owner: record.owner, repo: record.repo, number: record.number },
       ...(opts.logger ? { logger: opts.logger } : {}),
-      ...(opts.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
+      nowMs,
       ...(opts.forceEnded ? { forceEnded: true } : {}),
     });
   }
@@ -976,7 +988,7 @@ export async function finishLimitWaitCommentsForRepo(opts: {
   owner: string;
   repo: string;
   logger?: (message: string) => void;
-  nowMs?: number;
+  nowMs?: LimitWaitClock;
 }): Promise<void> {
   await reconcileLimitWaitCommentsForRepo({ ...opts, forceEnded: true });
 }
@@ -987,7 +999,7 @@ export async function reconcileLimitWaitCommentsOnTick(opts: {
   api: unknown;
   botUsername: string;
   logger?: (message: string) => void;
-  nowMs?: number;
+  nowMs?: LimitWaitClock;
 }): Promise<number> {
   const targets = new Map<string, LimitWaitCommentTarget>();
   const addTarget = (target: LimitWaitCommentTarget | undefined) => {
@@ -1007,6 +1019,8 @@ export async function reconcileLimitWaitCommentsOnTick(opts: {
       addTarget({ owner: record.owner, repo: record.repo, number: record.number });
     }
   }
+  if (targets.size === 0) return 0;
+  const nowMs = resolveLimitWaitNowMs(opts.nowMs);
   for (const target of targets.values()) {
     await reconcileLimitWaitComment({
       store: opts.store,
@@ -1014,7 +1028,7 @@ export async function reconcileLimitWaitCommentsOnTick(opts: {
       botUsername: opts.botUsername,
       target,
       ...(opts.logger ? { logger: opts.logger } : {}),
-      ...(opts.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
+      nowMs,
     });
   }
   return targets.size;
