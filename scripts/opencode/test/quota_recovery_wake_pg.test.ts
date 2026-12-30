@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach } from "bun:test";
+import { afterAll, beforeAll } from "bun:test";
 import { PgReviewJobStore } from "../src/review_jobs.ts";
 import type { SqlClient } from "../src/sql_client.ts";
 import { describeQuotaRecoveryScenarios } from "./harness/quota_recovery.ts";
@@ -19,16 +19,24 @@ describePg("quota recovery wakes waiting jobs (postgres store)", () => {
     await (sql as SqlClient | undefined)?.close?.();
   });
 
-  beforeEach(async () => {
-    if (!pgDatabaseUrl) return;
-    await sql.unsafe(
-      `TRUNCATE review_jobs, runner_quota_readings, jumi_model_runs, jumi_quota_recovery_state RESTART IDENTITY`
-    );
-  });
-
-  describeQuotaRecoveryScenarios("scenarios", async () => store, {
-    setCarriedError: async (_store, rowId, error) => {
-      await sql.unsafe(`UPDATE review_jobs SET error = $2 WHERE id = $1`, [rowId, error]);
+  // Each makeStore() call must hand back an empty store, like the memory
+  // suite's fresh MemoryReviewJobStore: scenarios that loop over variants
+  // within one test call it again, and leftover spend/readings from the
+  // previous pass would refuse the next pass's seed runs at the cap.
+  describeQuotaRecoveryScenarios(
+    "scenarios",
+    async () => {
+      if (pgDatabaseUrl) {
+        await sql.unsafe(
+          `TRUNCATE review_jobs, runner_quota_readings, jumi_model_runs, jumi_quota_recovery_state RESTART IDENTITY`
+        );
+      }
+      return store;
     },
-  });
+    {
+      setCarriedError: async (_store, rowId, error) => {
+        await sql.unsafe(`UPDATE review_jobs SET error = $2 WHERE id = $1`, [rowId, error]);
+      },
+    }
+  );
 });
