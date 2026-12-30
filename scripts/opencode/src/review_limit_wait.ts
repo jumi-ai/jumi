@@ -218,7 +218,8 @@ function capitalize(text: string): string {
  */
 export function reviewLimitWaitDescription(marker: LimitWaitMarker): string {
   const cause = limitWaitLimitLabel(marker.limitName);
-  const opening = cause === LIMIT_WAIT_UNKNOWN_CAUSE ? "Waiting on a limit." : `${capitalize(cause)} limit.`;
+  const named = / limit$/i.test(cause) ? capitalize(cause) : `${capitalize(cause)} limit`;
+  const opening = cause === LIMIT_WAIT_UNKNOWN_CAUSE ? "Waiting on a limit." : `${named}.`;
   const time = limitWaitCheckTimeForMarker(marker);
   const check = time ? `Jumi checks again ${time} or sooner.` : "Jumi checks automatically.";
   return fitDescription(`${opening} ${check} No action needed.`);

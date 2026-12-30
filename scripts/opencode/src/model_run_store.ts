@@ -24,6 +24,7 @@ import {
   parseLimitWaitMarker,
   resumeLimitWaitError,
 } from "./model_run_limit.ts";
+import { type PiAttemptStamp, piAttemptStampToRecord } from "./pi_attempt.ts";
 import { pgLockQuotaRecoveryRevision } from "./quota_recovery_ledger.ts";
 import { type SqlClient, wrapSqlError } from "./sql_client.ts";
 
@@ -137,6 +138,7 @@ export function memoryParkModelRunWait(
     now?: Date;
     issueWorkWakeToken?: string;
     quotaRecoveryRevision?: string;
+    stamp?: { harnessMode?: unknown; piAttempt?: PiAttemptStamp };
   }
 ): Promise<boolean> {
   const row = host.rows.find((candidate) => candidate.id === args.id);
@@ -159,6 +161,26 @@ export function memoryParkModelRunWait(
   delete row.leasedStartedAt;
   row.error = args.marker;
   row.updatedAt = nowMs;
+  if (args.stamp !== undefined) {
+    const record = row as unknown as Record<string, unknown>;
+    const mode = args.stamp.harnessMode;
+    if (typeof mode === "string" && mode !== "" && mode !== "legacy") record.harnessMode = mode;
+    else if (mode === "legacy") delete record.harnessMode;
+    if (args.stamp.piAttempt) {
+      const pi = piAttemptStampToRecord(args.stamp.piAttempt);
+      record.piProfile = pi.piProfile;
+      record.piRole = pi.piRole;
+      record.piModel = pi.piModel;
+      record.piFundingPool = pi.piFundingPool;
+      record.piPayer = pi.piPayer;
+      record.piOutcome = pi.piOutcome;
+      record.piTokensInput = pi.piTokensInput;
+      record.piTokensCacheRead = pi.piTokensCacheRead;
+      record.piTokensOutput = pi.piTokensOutput;
+      record.piTokensCacheWrite = pi.piTokensCacheWrite;
+      record.piTokensReasoning = pi.piTokensReasoning;
+    }
+  }
   return Promise.resolve(true);
 }
 
@@ -256,6 +278,7 @@ export async function pgParkModelRunWait(
     now?: Date;
     issueWorkWakeToken?: string;
     quotaRecoveryRevision?: string;
+    stamp?: { harnessMode?: unknown; piAttempt?: PiAttemptStamp };
   }
 ): Promise<boolean> {
   try {
@@ -269,7 +292,13 @@ export async function pgParkModelRunWait(
         // bump it in their transaction: a changed revision parks due (#1602).
         const current = await pgLockQuotaRecoveryRevision(tx);
         const dueAt = current !== quotaRecoveryRevision ? (args.now ?? new Date()) : args.dueAt;
-        return pgParkQueuedModelRunWait(tx, { id: args.id, leasedBy: args.leasedBy, marker: args.marker, dueAt });
+        return pgParkQueuedModelRunWait(tx, {
+          id: args.id,
+          leasedBy: args.leasedBy,
+          marker: args.marker,
+          dueAt,
+          ...(args.stamp ? { stamp: args.stamp } : {}),
+        });
       });
     }
     return pgParkQueuedModelRunWait(sql, {
@@ -277,6 +306,7 @@ export async function pgParkModelRunWait(
       leasedBy: args.leasedBy,
       marker: args.marker,
       dueAt: args.dueAt,
+      ...(args.stamp ? { stamp: args.stamp } : {}),
     });
   } catch (err) {
     wrapSqlError(err);

@@ -14,7 +14,8 @@ export const MODEL_RUN_LIMIT_NAME = MAX_MODEL_RUNS_PER_24H_ENV;
 
 export class ModelRunLimitWaitError extends Error {
   readonly limitName: string;
-  readonly limit: number;
+  /** Cap value when the limit has one; omitted for event/deadline limits such as a provider reset. */
+  readonly limit?: number;
   readonly dueAtMs: number;
   /** Wake revision token for a repository issue-work wait, checked when parking. */
   readonly issueWorkWakeToken?: string;
@@ -23,7 +24,7 @@ export class ModelRunLimitWaitError extends Error {
 
   constructor(input: {
     limitName?: string;
-    limit: number;
+    limit?: number;
     dueAtMs: number;
     issueWorkWakeToken?: string;
     quotaRecoveryRevision?: string;
@@ -31,7 +32,7 @@ export class ModelRunLimitWaitError extends Error {
     super(`${LIMIT_WAIT_KIND} (${input.limitName ?? MODEL_RUN_LIMIT_NAME})`);
     this.name = "ModelRunLimitWaitError";
     this.limitName = input.limitName ?? MODEL_RUN_LIMIT_NAME;
-    this.limit = input.limit;
+    if (input.limit !== undefined) this.limit = input.limit;
     this.dueAtMs = input.dueAtMs;
     if (input.issueWorkWakeToken !== undefined) this.issueWorkWakeToken = input.issueWorkWakeToken;
     if (input.quotaRecoveryRevision !== undefined) this.quotaRecoveryRevision = input.quotaRecoveryRevision;
@@ -138,7 +139,11 @@ export interface ModelRunCapacityStore {
     marker: string,
     dueAt: Date,
     now?: Date,
-    opts?: { issueWorkWakeToken?: string; quotaRecoveryRevision?: string }
+    opts?: {
+      issueWorkWakeToken?: string;
+      quotaRecoveryRevision?: string;
+      stamp?: { harnessMode?: unknown; piAttempt?: unknown };
+    }
   ): Promise<boolean>;
   countModelRunsInWindow(now?: Date): Promise<number>;
   countModelRunWaiters(limitName?: string): Promise<number>;

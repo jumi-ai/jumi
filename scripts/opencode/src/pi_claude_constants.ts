@@ -31,6 +31,8 @@ export const PI_CLAUDE_COMMAND = "claude" as const;
 export const PI_CLAUDE_PINNED_PI = "1.12.0" as const;
 /** Explicit reasoning effort on every helper invocation. Never lowered silently. */
 export const PI_CLAUDE_EFFORT = "high" as const;
+/** Limit marker name and display cause while waiting for a subscription reset (jumi#1618). */
+export const CLAUDE_SUBSCRIPTION_LIMIT_NAME = "claude-subscription-limit" as const;
 /** Who is billed on this route. Never API credit, never the Go pool. */
 export const PI_CLAUDE_PAYER = "claude-subscription" as const;
 /** Shared funding pool on this route. A rate limit holds this pool and hops. */

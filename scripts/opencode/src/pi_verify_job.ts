@@ -104,6 +104,16 @@ class PiVerifyResumePolicyError extends Error {
   }
 }
 
+/** Carries a confirmed Claude subscription limit out of verify resume without a quota-skip save. */
+class PiVerifyClaudeLimitError extends Error {
+  readonly adapterResult: PiAdapterResult;
+  constructor(adapterResult: PiAdapterResult) {
+    super("verification stopped for Claude subscription limit");
+    this.name = "PiVerifyClaudeLimitError";
+    this.adapterResult = adapterResult;
+  }
+}
+
 /** Result of one Pi worker session plus its pre-push verify. */
 export interface PiWorkerVerifyOutcome {
   adapterResult: PiAdapterResult;
@@ -147,8 +157,10 @@ export async function invokePiWorkerWithVerify(opts: {
   seamWorkdir?: string;
   verifyRunScript?: RepoVerifyRunScript;
   log: (message: string) => void;
+  nowMs?: () => number;
 }): Promise<PiWorkerVerifyOutcome> {
   const log = opts.logger;
+  const claudeNow = () => opts.nowMs?.() ?? Date.now();
   const handle = await startPiWorkerSession({
     workdir: opts.workdir,
     intent: opts.intent,
@@ -168,7 +180,14 @@ export async function invokePiWorkerWithVerify(opts: {
   const finishIncomplete = async (reason: string | undefined, provider: PiProviderOutcome) => {
     await handle.dispose().catch(() => undefined);
     return {
-      adapterResult: piSessionToAdapterResult("incomplete", reason, "pi worker session finished", provider),
+      adapterResult: piSessionToAdapterResult(
+        "incomplete",
+        reason,
+        "pi worker session finished",
+        provider,
+        undefined,
+        opts.nowMs
+      ),
     };
   };
   let first: Awaited<ReturnType<typeof handle.promptTurn>>;
@@ -231,7 +250,14 @@ export async function invokePiWorkerWithVerify(opts: {
   if (!shouldVerify) {
     await handle.dispose().catch(() => undefined);
     return {
-      adapterResult: piSessionToAdapterResult("complete", undefined, "pi worker session finished", first.provider),
+      adapterResult: piSessionToAdapterResult(
+        "complete",
+        undefined,
+        "pi worker session finished",
+        first.provider,
+        undefined,
+        opts.nowMs
+      ),
     };
   }
   if (opts.abortSignal?.aborted) {
@@ -283,9 +309,13 @@ export async function invokePiWorkerWithVerify(opts: {
               false
             );
           if (resumed.timedOut) throw new EngineFailedError("pi worker resume timed out", false);
-          const classified = classifyPiProviderOutcome(resumed.provider, Date.now());
+          const resumedNow = resumed.provider.piClaudeTurn?.usageLimit ? claudeNow() : Date.now();
+          const classified = classifyPiProviderOutcome(resumed.provider, resumedNow);
           if ((classified as { kind: string }).kind === "policy") {
             throw new PiVerifyResumePolicyError(classified);
+          }
+          if ((classified as { kind: string }).kind === "quota" && classified.claudeSubscriptionLimit) {
+            throw new PiVerifyClaudeLimitError(classified);
           }
           if ((classified as { kind: string }).kind === "quota") {
             const creditReason = piCreditReasonOf(classified);
@@ -321,7 +351,7 @@ export async function invokePiWorkerWithVerify(opts: {
     try {
       verified = await runVerify();
     } catch (err) {
-      if (err instanceof PiVerifyResumePolicyError) {
+      if (err instanceof PiVerifyResumePolicyError || err instanceof PiVerifyClaudeLimitError) {
         return { adapterResult: err.adapterResult };
       }
       throw err;
@@ -343,7 +373,14 @@ export async function invokePiWorkerWithVerify(opts: {
     }
     opts.log(`verify ${verified.status}: ${verified.note}`);
     return {
-      adapterResult: piSessionToAdapterResult("complete", undefined, "pi worker session finished", latestProvider),
+      adapterResult: piSessionToAdapterResult(
+        "complete",
+        undefined,
+        "pi worker session finished",
+        latestProvider,
+        undefined,
+        opts.nowMs
+      ),
       verifyNote: verified.note,
     };
   } finally {
