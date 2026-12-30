@@ -25,6 +25,7 @@ import {
   parsePiClaudeStream,
 } from "./pi_claude_response.ts";
 import { assertPiClaudeRequest } from "./pi_claude_routing.ts";
+import type { PiClaudeTurnOutcome } from "./pi_claude_usage_limit.ts";
 import { isRecord } from "./util/object.ts";
 
 export interface PiClaudeStreamSimpleOptions {
@@ -82,6 +83,7 @@ interface StreamMessageShape {
   stopReason: "pending" | "stop" | "toolUse" | "error" | "aborted";
   errorMessage?: string;
   claudeRefusal?: unknown;
+  piClaudeTurn?: PiClaudeTurnOutcome;
   timestamp: number;
 }
 
@@ -93,6 +95,7 @@ function pushError(
     message: string;
     usage?: PiClaudeStreamUsage;
     refusal?: unknown;
+    turn?: PiClaudeTurnOutcome;
     aborted?: boolean;
   }
 ): void {
@@ -106,6 +109,7 @@ function pushError(
     stopReason: input.aborted ? "aborted" : "error",
     errorMessage: input.message,
     ...(input.refusal ? { claudeRefusal: input.refusal } : {}),
+    ...(input.turn ? { piClaudeTurn: input.turn } : {}),
     timestamp: Date.now(),
   };
   stream.push({
@@ -168,9 +172,9 @@ function pushCalls(
   stream.end(message as unknown as AssistantMessage);
 }
 
-function helperFailureSuffix(raw: string): string {
+function helperFailureSuffix(raw: string, quota: boolean): string {
+  if (quota) return " (quota: holds claude-subscription-pool and hops)";
   const kind = classifyPiClaudeError(raw);
-  if (kind === "quota") return " (quota: holds claude-subscription-pool and hops)";
   if (kind === "auth-expired") return " (auth failure: terminal for the route and hops)";
   if (kind === "cancelled") return " (cancelled)";
   return " (provider failure)";
@@ -262,6 +266,10 @@ export function createPiClaudeStreamSimple(opts: PiClaudeStreamSimpleOptions): P
         exited = true;
         const outcome = parsePiClaudeStream(stdoutRaw, requestedModel);
         const usage = outcome.usage;
+        const turnOutcome: PiClaudeTurnOutcome = {
+          helper: true,
+          ...(outcome.usageLimit ? { usageLimit: outcome.usageLimit } : {}),
+        };
         if (aborted || signal?.aborted) {
           pushError(stream, {
             model: { api, provider },
@@ -287,22 +295,26 @@ export function createPiClaudeStreamSimple(opts: PiClaudeStreamSimpleOptions): P
         const stderr = redactPiClaudeText(stderrRaw, token);
         if (code !== 0) {
           const combined = `${stdout}\n${stderr}`.trim() || `helper exited ${code}`;
-          const suffix = helperFailureSuffix(`${stdoutRaw}\n${stderrRaw}`);
+          const suffix = helperFailureSuffix(`${stdoutRaw}\n${stderrRaw}`, outcome.usageLimit !== undefined);
           const message = `${redactPiClaudeText(combined.slice(-2000), token)}${suffix}`;
           pushError(stream, {
             model: { api, provider },
             requestedModel,
             message,
             ...(usage ? { usage } : {}),
+            turn: turnOutcome,
           });
           return;
         }
-        if (outcome.errorResult) {
+        if (outcome.errorResult || outcome.usageLimit) {
           pushError(stream, {
             model: { api, provider },
             requestedModel,
-            message: "claude helper reported an error result",
+            message: outcome.errorResult
+              ? "claude helper reported an error result"
+              : "claude helper reported a subscription limit",
             ...(usage ? { usage } : {}),
+            turn: turnOutcome,
           });
           return;
         }
@@ -316,6 +328,7 @@ export function createPiClaudeStreamSimple(opts: PiClaudeStreamSimpleOptions): P
             requestedModel,
             message,
             ...(evaluationUsage ? { usage: evaluationUsage } : {}),
+            turn: { helper: true },
           });
           return;
         }

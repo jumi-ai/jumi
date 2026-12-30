@@ -48,6 +48,7 @@ export async function settleModelRunLimitWait(opts: {
     carriedError: previous,
     limit: err.limit,
   });
+  const piAttempt = (err as { piAttempt?: unknown }).piAttempt;
   try {
     const parked = await store.parkModelRunWait(
       row.id,
@@ -55,10 +56,11 @@ export async function settleModelRunLimitWait(opts: {
       marker,
       new Date(dueAtMs),
       new Date(nowMs),
-      err.issueWorkWakeToken !== undefined || err.quotaRecoveryRevision !== undefined
+      err.issueWorkWakeToken !== undefined || err.quotaRecoveryRevision !== undefined || piAttempt !== undefined
         ? {
             ...(err.issueWorkWakeToken !== undefined ? { issueWorkWakeToken: err.issueWorkWakeToken } : {}),
             ...(err.quotaRecoveryRevision !== undefined ? { quotaRecoveryRevision: err.quotaRecoveryRevision } : {}),
+            ...(piAttempt !== undefined ? { stamp: { harnessMode: "pi", piAttempt } } : {}),
           }
         : undefined
     );

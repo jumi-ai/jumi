@@ -20,6 +20,7 @@ import {
   type ModelRunRow,
   parseLimitWaitMarker,
 } from "./model_run_limit.ts";
+import { type PiAttemptStamp, piAttemptStampToRecord } from "./pi_attempt.ts";
 import { pgLockQuotaRecoveryRevision } from "./quota_recovery_ledger.ts";
 import { pgTextArrayLiteral, type SqlClient, wrapSqlError } from "./sql_client.ts";
 
@@ -287,8 +288,17 @@ export async function pgInsertApiKeyModelRun(
 /** Park a leased job as a due queued waiter; the single UPDATE site for every PG park path (jumi#1602). */
 export async function pgParkQueuedModelRunWait(
   sql: SqlClient,
-  args: { id: number; leasedBy: string; marker: string; dueAt: Date }
+  args: {
+    id: number;
+    leasedBy: string;
+    marker: string;
+    dueAt: Date;
+    stamp?: { harnessMode?: unknown; piAttempt?: PiAttemptStamp };
+  }
 ): Promise<boolean> {
+  const modeRaw = args.stamp?.harnessMode;
+  const modeValue = modeRaw === "pi" ? "pi" : null;
+  const pi = piAttemptStampToRecord(args.stamp?.piAttempt);
   const rows = asPgRows<{ id: unknown }>(
     await sql.unsafe(
       `UPDATE review_jobs
@@ -297,12 +307,41 @@ export async function pgParkQueuedModelRunWait(
            leased_until = $4::timestamptz,
            leased_started_at = NULL,
            error = $3,
+           harness_mode = COALESCE($5, harness_mode),
+           pi_profile = COALESCE($6, pi_profile),
+           pi_role = COALESCE($7, pi_role),
+           pi_model = COALESCE($8, pi_model),
+           pi_funding_pool = COALESCE($9, pi_funding_pool),
+           pi_payer = COALESCE($10, pi_payer),
+           pi_outcome = COALESCE($11, pi_outcome),
+           pi_tokens_input = COALESCE($12, pi_tokens_input),
+           pi_tokens_cache_read = COALESCE($13, pi_tokens_cache_read),
+           pi_tokens_output = COALESCE($14, pi_tokens_output),
+           pi_tokens_cache_write = COALESCE($15, pi_tokens_cache_write),
+           pi_tokens_reasoning = COALESCE($16, pi_tokens_reasoning),
            updated_at = NOW()
        WHERE id = $1 AND leased_by = $2 AND state = 'leased'
          AND cancel_requested = FALSE
          AND result_markdown IS NULL AND result_reason IS NULL
        RETURNING id`,
-      [args.id, args.leasedBy, args.marker, args.dueAt.toISOString()]
+      [
+        args.id,
+        args.leasedBy,
+        args.marker,
+        args.dueAt.toISOString(),
+        modeValue,
+        pi.piProfile,
+        pi.piRole,
+        pi.piModel,
+        pi.piFundingPool,
+        pi.piPayer,
+        pi.piOutcome,
+        pi.piTokensInput,
+        pi.piTokensCacheRead,
+        pi.piTokensOutput,
+        pi.piTokensCacheWrite,
+        pi.piTokensReasoning,
+      ]
     )
   );
   return rows.length > 0;
@@ -318,6 +357,7 @@ export async function pgParkModelRunWaitWithWake(
     now?: Date;
     issueWorkWakeToken: string;
     quotaRecoveryRevision?: string;
+    stamp?: { harnessMode?: unknown; piAttempt?: PiAttemptStamp };
   }
 ): Promise<boolean> {
   return await sql.begin(async (tx) => {
@@ -343,7 +383,13 @@ export async function pgParkModelRunWaitWithWake(
     const wakeChanged = token !== args.issueWorkWakeToken || quotaChanged;
     const now = args.now ?? new Date();
     const dueAt = wakeChanged ? now : args.dueAt;
-    return pgParkQueuedModelRunWait(tx, { id: args.id, leasedBy: args.leasedBy, marker: args.marker, dueAt });
+    return pgParkQueuedModelRunWait(tx, {
+      id: args.id,
+      leasedBy: args.leasedBy,
+      marker: args.marker,
+      dueAt,
+      ...(args.stamp ? { stamp: args.stamp } : {}),
+    });
   });
 }
 

@@ -33,6 +33,7 @@
  */
 
 import { type ClaudeRefusal, claudeRefusalMessage, isClaudeRefusal } from "./claude_refusal.ts";
+import { isPiClaudeTurnOutcome, type PiClaudeTurnOutcome, resolvePiClaudeUsageLimit } from "./pi_claude_usage_limit.ts";
 import { collectPiSessionTelemetry, piTelemetryFieldsForOutcome } from "./pi_telemetry.ts";
 import { isPolicyRefusalText } from "./policy_refusal.ts";
 import { chooseRandomStartIndex } from "./runners.ts";
@@ -338,6 +339,8 @@ export interface PiAdapterResult {
   providerStatus?: number;
   /** Structured Claude refusal, when the provider adapter classified one (jumi#1472). */
   claudeRefusal?: ClaudeRefusal;
+  /** Confirmed Claude subscription limit with its resolved wait deadline (jumi#1618). */
+  claudeSubscriptionLimit?: { resetAtMs: number; source: import("./pi_claude_usage_limit.ts").PiClaudeLimitSource };
   /** True only when the last provider turn was a benign normal stop (jumi#1413): assistant `stop=stop`, a captured 2xx, and no provider error or caller cancellation, even when a harness check after it (no verdict, no changes) failed the job. Recovery settlement uses this to clear the credit streak; the job's own kind/message/retryability stay unchanged. Absent for auth, cancellation, transient, timeout, and no-model-call outcomes. */
   providerCompleted?: boolean;
 }
@@ -491,6 +494,8 @@ export interface PiProviderOutcome {
   allowanceComplete?: boolean;
   /** Structured Claude safety-classifier refusal or Opus usage mismatch (jumi#1472). */
   claudeRefusal?: ClaudeRefusal;
+  /** Structured outcome of one Claude helper turn, present on every helper error (jumi#1618). */
+  piClaudeTurn?: PiClaudeTurnOutcome;
 }
 
 /** Normalize response headers to a lowercase-name record. */
@@ -616,8 +621,22 @@ export function classifyPiProviderOutcome(
   if (PI_DENIED_RE.test(errorMessage)) return { ...piAdapterDenied(errorMessage.slice(0, 500)), ...telemetry };
   if (PI_AUTH_RE.test(errorMessage)) return { ...piAdapterAuthExpired(errorMessage.slice(0, 500)), ...telemetry };
   if (isPolicyRefusalText(errorMessage)) return { ...piAdapterPolicy(errorMessage.slice(0, 500)), ...telemetry };
-  const creditReason = piCreditExhaustedReason(outcome);
-  if (PI_QUOTA_RE.test(errorMessage) || creditReason !== undefined) {
+  if (outcome?.piClaudeTurn?.usageLimit) {
+    const resolved = resolvePiClaudeUsageLimit(outcome.piClaudeTurn.usageLimit, nowMs);
+    return {
+      ...piAdapterQuota(errorMessage.slice(0, 500) || "Claude subscription limit", {
+        resetting: true,
+        resetAtMs: resolved.resetAtMs,
+        retryAfterMs: Math.max(0, resolved.resetAtMs - nowMs),
+      }),
+      claudeSubscriptionLimit: { resetAtMs: resolved.resetAtMs, source: resolved.source },
+      ...(status !== undefined ? { providerStatus: status } : {}),
+      ...telemetry,
+    };
+  }
+  const claudeHelperOnly = outcome?.piClaudeTurn !== undefined;
+  const creditReason = claudeHelperOnly ? undefined : piCreditExhaustedReason(outcome);
+  if (!claudeHelperOnly && (PI_QUOTA_RE.test(errorMessage) || creditReason !== undefined)) {
     const delaySeconds = piQuotaDelaySeconds(errorMessage);
     const headerRetryAfterMs = parsePiProviderRetryAfterMs(outcome?.headers, nowMs);
     const retryAfterMs = delaySeconds !== undefined ? delaySeconds * 1000 : headerRetryAfterMs;
@@ -631,7 +650,7 @@ export function classifyPiProviderOutcome(
       ...telemetry,
     };
   }
-  const delaySeconds = piQuotaDelaySeconds(errorMessage);
+  const delaySeconds = claudeHelperOnly ? undefined : piQuotaDelaySeconds(errorMessage);
   if (delaySeconds !== undefined) {
     const retryAfterMs = delaySeconds * 1000;
     if (retryAfterMs >= PI_QUOTA_DELAY_QUOTA_MIN_MS) {
@@ -814,19 +833,32 @@ export function readPiAssistantOutcome(branch: readonly unknown[]): {
   stopReason?: string;
   errorMessage?: string;
   claudeRefusal?: ClaudeRefusal;
+  piClaudeTurn?: PiClaudeTurnOutcome;
 } {
   for (let index = branch.length - 1; index >= 0; index--) {
     const entry = branch[index] as {
       type?: unknown;
-      message?: { role?: unknown; stopReason?: unknown; errorMessage?: unknown; claudeRefusal?: unknown };
+      message?: {
+        role?: unknown;
+        stopReason?: unknown;
+        errorMessage?: unknown;
+        claudeRefusal?: unknown;
+        piClaudeTurn?: unknown;
+      };
     };
     if (entry?.type !== "message") continue;
     const message = entry.message;
     if (message?.role !== "assistant") continue;
-    const out: { stopReason?: string; errorMessage?: string; claudeRefusal?: ClaudeRefusal } = {};
+    const out: {
+      stopReason?: string;
+      errorMessage?: string;
+      claudeRefusal?: ClaudeRefusal;
+      piClaudeTurn?: PiClaudeTurnOutcome;
+    } = {};
     if (typeof message.stopReason === "string") out.stopReason = message.stopReason;
     if (typeof message.errorMessage === "string") out.errorMessage = message.errorMessage;
     if (isClaudeRefusal(message.claudeRefusal)) out.claudeRefusal = message.claudeRefusal;
+    if (isPiClaudeTurnOutcome(message.piClaudeTurn)) out.piClaudeTurn = message.piClaudeTurn;
     return out;
   }
   return {};

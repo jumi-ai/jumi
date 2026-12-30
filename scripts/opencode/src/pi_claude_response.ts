@@ -21,6 +21,7 @@ import {
   inspectClaudeStreamEvent,
 } from "./claude_refusal.ts";
 import { type PiClaudeUsage, piClaudeUsageFromPayload } from "./pi_claude_failures.ts";
+import { createPiClaudeUsageCapture, type PiClaudeUsageLimitEvidence } from "./pi_claude_usage_limit.ts";
 import { isRecord } from "./util/object.ts";
 
 export interface PiClaudeStreamUsage extends PiClaudeUsage {
@@ -41,6 +42,8 @@ export interface PiClaudeStreamOutcome {
   refusal?: ClaudeRefusal;
   errorResult: boolean;
   rejectReason?: string;
+  /** Structured subscription-limit evidence from this helper turn's terminal API error/windows. */
+  usageLimit?: PiClaudeUsageLimitEvidence;
 }
 
 export interface PiClaudeEvaluation {
@@ -140,6 +143,7 @@ export function parsePiClaudeStream(stdout: string, requestedModel: string): PiC
   let extraTurns = false;
   let truncated = false;
   let helperToolUse = false;
+  const usageCapture = createPiClaudeUsageCapture();
 
   for (const line of stdout.split("\n")) {
     const trimmed = line.trim();
@@ -152,6 +156,7 @@ export function parsePiClaudeStream(stdout: string, requestedModel: string): PiC
     }
     if (!isRecord(event)) continue;
     inspectClaudeStreamEvent(event, inspection);
+    usageCapture.observe(event);
     const type = event.type;
     if (type === "assistant" && isRecord(event.message)) {
       if (event.parent_tool_use_id !== null && event.parent_tool_use_id !== undefined) {
@@ -246,12 +251,14 @@ export function parsePiClaudeStream(stdout: string, requestedModel: string): PiC
   });
   const usage =
     resultUsage ?? assistantOrder.map((id) => assistantTurns.get(id)?.usage).find((entry) => entry !== undefined);
+  const usageLimit = usageCapture.finish();
   return {
     ...(responseText !== undefined ? { responseText } : {}),
     ...(usage ? { usage } : {}),
     ...(refusalCheck.refusal ? { refusal: refusalCheck.refusal } : {}),
     errorResult: inspection.errorResult,
     ...(rejectReason ? { rejectReason } : {}),
+    ...(usageLimit ? { usageLimit } : {}),
   };
 }
 

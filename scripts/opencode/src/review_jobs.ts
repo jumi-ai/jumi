@@ -2904,7 +2904,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   releaseModelRun = (input: modelRunLimit.ModelRunReleaseInput) => apiKeySpendStore.memoryReleaseModelRun(this, input);
   getApiKeyMonthlySpend = (now?: Date) => apiKeySpendStore.memoryGetApiKeyMonthlySpend(this, now);
   // biome-ignore format: compact durable issue-work adapter
-  parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date, opts?: { issueWorkWakeToken?: string; quotaRecoveryRevision?: string }) => mrs.memoryParkModelRunWait(this, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}), ...opts });
+  parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date, opts?: { issueWorkWakeToken?: string; quotaRecoveryRevision?: string; stamp?: { harnessMode?: unknown; piAttempt?: PiAttemptStamp } }) => mrs.memoryParkModelRunWait(this, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}), ...opts });
   countModelRunsInWindow = (now?: Date) => mrs.memoryCountModelRunsInWindow(this, now);
   countModelRunWaiters = (limitName?: string) => mrs.memoryCountModelRunWaiters(this, limitName);
   admitIssueWork = (input: issueWorkStore.IssueWorkAdmissionInput) =>
@@ -6994,7 +6994,7 @@ export class PgReviewJobStore implements ReviewJobStore {
   releaseModelRun = (input: modelRunLimit.ModelRunReleaseInput) => apiKeySpendStore.pgReleaseModelRun(this.sql, input);
   getApiKeyMonthlySpend = (now?: Date) => apiKeySpendStore.pgGetApiKeyMonthlySpend(this.sql, now);
   // biome-ignore format: compact durable issue-work adapter
-  parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date, opts?: { issueWorkWakeToken?: string; quotaRecoveryRevision?: string }) => mrs.pgParkModelRunWait(this.sql, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}), ...opts });
+  parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date, opts?: { issueWorkWakeToken?: string; quotaRecoveryRevision?: string; stamp?: { harnessMode?: unknown; piAttempt?: PiAttemptStamp } }) => mrs.pgParkModelRunWait(this.sql, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}), ...opts });
   countModelRunsInWindow = (now?: Date) => mrs.pgCountModelRunsInWindow(this.sql, now);
   countModelRunWaiters = (limitName?: string) => mrs.pgCountModelRunWaiters(this.sql, limitName);
   admitIssueWork = (input: issueWorkStore.IssueWorkAdmissionInput) => issueWorkStore.pgAdmitIssueWork(this.sql, input);

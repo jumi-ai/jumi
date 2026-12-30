@@ -29,6 +29,7 @@ export {
   resolvePiClaudeExpectedCliVersion,
 } from "./pi_claude_cli_pin.ts";
 export {
+  CLAUDE_SUBSCRIPTION_LIMIT_NAME,
   isPiClaudeModel,
   PI_CLAUDE_COMMAND,
   PI_CLAUDE_CREDENTIAL_REF,

@@ -227,8 +227,13 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
       if (index + 1 < names.length) continue;
       const deferredAtAlias = deferral();
       if (deferredAtAlias) return deferredAtAlias;
+      const keepClaudeLimit =
+        continuing?.result.claudeSubscriptionLimit !== undefined
+          ? { route: continuing.route, result: continuing.result, stamp: continuing.stamp }
+          : {};
       return {
         status: "failed",
+        ...keepClaudeLimit,
         attempts,
         exhaustedPools: [...exhaustedPools],
         ...(statedQuotaResetAtMs !== undefined ? { quotaResetAtMs: statedQuotaResetAtMs } : {}),
@@ -255,6 +260,9 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
         };
       }
       if (!(await request.lease.isWorktreeSafe())) {
+        if (continuing?.result.claudeSubscriptionLimit !== undefined) {
+          return hopTerminalResult({ ...continuing, attempts, exhaustedPools, statedQuotaResetAtMs });
+        }
         return {
           status: "refused",
           attempts,

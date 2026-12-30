@@ -153,6 +153,7 @@ import { isOrdinaryGithubFollowUpPrRead } from "./github_pr_read.ts";
 import type { ImplementResult } from "./implement.ts";
 import { PR_DESCRIPTION_FILE, type RemainingItem, resolveWorkerPrBody, workerPublishSecrets } from "./implement.ts";
 import { pullAuthorCanPush } from "./permissions.ts";
+import { claudeSubscriptionLimitWaitError, isClaudeSubscriptionLimitResult } from "./pi_claude_wait.ts";
 import {
   isPiFirstPrRecoveryApplicable,
   type PiFirstPrContext,
@@ -313,8 +314,14 @@ export function piSessionToAdapterResult(
   reason: string | undefined,
   message: string,
   provider?: PiProviderOutcome | null,
-  timeout?: { timedOut?: boolean; timeoutMs?: number } | boolean
+  timeout?: { timedOut?: boolean; timeoutMs?: number } | boolean,
+  nowMs?: number | (() => number)
 ): PiAdapterResult {
+  const providerNow = provider?.piClaudeTurn?.usageLimit
+    ? typeof nowMs === "function"
+      ? nowMs()
+      : (nowMs ?? Date.now())
+    : Date.now();
   const telemetry: {
     usage?: PiProviderOutcome["usage"];
     allowanceUsd?: number;
@@ -330,8 +337,13 @@ export function piSessionToAdapterResult(
     if (timeoutResult) return timeoutResult;
   }
   if (status === "complete") {
-    if (provider?.claudeRefusal || provider?.stopReason === "error" || provider?.stopReason === "aborted") {
-      return classifyPiProviderOutcome(provider ?? null);
+    if (
+      provider?.claudeRefusal ||
+      provider?.piClaudeTurn !== undefined ||
+      provider?.stopReason === "error" ||
+      provider?.stopReason === "aborted"
+    ) {
+      return classifyPiProviderOutcome(provider ?? null, providerNow);
     }
     return {
       kind: "ok",
@@ -361,7 +373,7 @@ export function piSessionToAdapterResult(
       ...telemetry,
     };
   }
-  const classified = classifyPiProviderOutcome(provider ?? null);
+  const classified = classifyPiProviderOutcome(provider ?? null, providerNow);
   if (
     provider &&
     (provider.stopReason !== undefined ||
@@ -371,7 +383,8 @@ export function piSessionToAdapterResult(
       provider.allowanceUsd !== undefined ||
       provider.tokenComplete !== undefined ||
       provider.allowanceComplete !== undefined ||
-      provider.claudeRefusal !== undefined)
+      provider.claudeRefusal !== undefined ||
+      provider.piClaudeTurn !== undefined)
   ) {
     const guardRace = piReviewGuardRaceResult({ reason, message, provider, timeout, classified, telemetry });
     return guardRace ?? classified;
@@ -1110,7 +1123,8 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
           result.reason,
           "pi review session finished",
           result.provider,
-          result.timedOut ? { timedOut: true, timeoutMs: result.timeoutMs } : undefined
+          result.timedOut ? { timedOut: true, timeoutMs: result.timeoutMs } : undefined,
+          () => nowMsOf(opts.seams)
         );
         logPiClaudeRefusal(log, route, adapterResult);
         notePiCreditExhausted(creditObservations, opts.seams, log, role, route, piCreditReasonOf(adapterResult));
@@ -1304,6 +1318,14 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     }
     const failedKind = hop.result?.kind ?? "provider-failure";
     if (failedKind === "quota") {
+      if (isClaudeSubscriptionLimitResult(hop.result)) {
+        throw claudeSubscriptionLimitWaitError({
+          result: hop.result,
+          ...(hop.quotaResetAtMs !== undefined ? { hopResetAtMs: hop.quotaResetAtMs } : {}),
+          nowMs: nowMsOf(opts.seams),
+          piAttempt: stamp,
+        });
+      }
       // No saveResult: the tick carries the stamp into `requeueInfra`, and a
       // persisted result would block the requeue.
       const decision = piQuotaDecision(
@@ -2302,6 +2324,7 @@ export async function runPiWorkerJob(
             verifyAttempts: loadedVerify?.attempts ?? 0,
             seamWorkdir,
             verifyRunScript: opts.seams?.verifyRunScript,
+            nowMs: () => nowMsOf(opts.seams),
             log,
           });
           if (invoked.verifyNote !== undefined) piVerifyNote = invoked.verifyNote;
@@ -2367,6 +2390,14 @@ export async function runPiWorkerJob(
         });
       }
       if (hop.result?.kind === "quota") {
+        if (isClaudeSubscriptionLimitResult(hop.result)) {
+          throw claudeSubscriptionLimitWaitError({
+            result: hop.result,
+            ...(hop.quotaResetAtMs !== undefined ? { hopResetAtMs: hop.quotaResetAtMs } : {}),
+            nowMs: nowMsOf(opts.seams),
+            piAttempt: stamp,
+          });
+        }
         // No saveResult: the tick carries the stamp into `requeueInfra`.
         const decision = piQuotaDecision(
           opts.prevError ?? null,

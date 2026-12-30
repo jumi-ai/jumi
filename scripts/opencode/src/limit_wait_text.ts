@@ -13,6 +13,7 @@ import { MAX_API_KEY_USD_PER_MONTH_ENV } from "./api_key_spend.ts";
 import { ISSUE_WORK_NEW_ISSUE_LIMIT_NAME, ISSUE_WORK_OPEN_PR_LIMIT_NAME } from "./issue_work_limit.ts";
 import type { LimitWaitMarker } from "./model_run_limit.ts";
 import { MAX_MODEL_RUNS_PER_24H_ENV } from "./model_run_types.ts";
+import { CLAUDE_SUBSCRIPTION_LIMIT_NAME } from "./pi_claude_constants.ts";
 import { MAX_QUOTA_PERCENT_5H_ENV, MAX_QUOTA_PERCENT_WEEKLY_ENV } from "./subscription_quota.ts";
 
 /** Reason shown for a limit name this build does not know. */
@@ -25,6 +26,7 @@ const LIMIT_CAUSES: Record<string, string> = {
   [MAX_API_KEY_USD_PER_MONTH_ENV]: "monthly API key spending",
   [ISSUE_WORK_NEW_ISSUE_LIMIT_NAME]: "new issues per day",
   [ISSUE_WORK_OPEN_PR_LIMIT_NAME]: "open Jumi PRs per repository",
+  [CLAUDE_SUBSCRIPTION_LIMIT_NAME]: "Claude subscription limit",
 };
 
 const KNOWN_LIMIT_CAUSES = new Set(Object.values(LIMIT_CAUSES));
