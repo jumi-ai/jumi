@@ -513,10 +513,19 @@ export function limitWaitNoticesOf(store: unknown): LimitWaitNoticeStore | undef
   return methods as LimitWaitNoticeStore;
 }
 
+/** Target issue or pull request number for a worker row: issue for implement, PR for follow-up/conflict. */
+export function limitWaitRowTargetNumber(row: {
+  kind: string;
+  issueNumber: number | null;
+  prNumber: number;
+}): number | undefined {
+  if (row.kind === "implement") return row.issueNumber ?? undefined;
+  if (row.kind === "follow-up" || row.kind === "conflict") return row.prNumber;
+  return undefined;
+}
+
 function waitRowMatchesNumber(row: QueuedLimitWaitRow, number: number): boolean {
-  if (row.kind === "implement") return row.issueNumber === number;
-  if (row.kind === "follow-up" || row.kind === "conflict") return row.prNumber === number;
-  return false;
+  return limitWaitRowTargetNumber(row) === number;
 }
 
 function compareNewestFirst(a: QueuedLimitWaitRow, b: QueuedLimitWaitRow): number {

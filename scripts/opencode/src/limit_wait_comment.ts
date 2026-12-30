@@ -21,6 +21,8 @@ import {
   type LimitWaitNoticeFields,
   type LimitWaitNoticeRecord,
   limitWaitNoticesOf,
+  limitWaitRowTargetNumber,
+  memoryListQueuedLimitWaitRows,
   type QueuedLimitWaitRow,
 } from "./limit_wait_comment_store.ts";
 import { type LimitWaitMarker, parseLimitWaitMarker } from "./model_run_limit.ts";
@@ -93,17 +95,9 @@ function limitWaitCommentTarget(row: {
   issueNumber: number | null;
   prNumber: number;
 }): LimitWaitCommentTarget | undefined {
-  if (row.kind === "implement") {
-    const number = row.issueNumber;
-    if (typeof number !== "number" || !Number.isSafeInteger(number) || number <= 0) return undefined;
-    return { owner: row.owner, repo: row.repo, number };
-  }
-  if (row.kind === "follow-up" || row.kind === "conflict") {
-    const number = row.prNumber;
-    if (typeof number !== "number" || !Number.isSafeInteger(number) || number <= 0) return undefined;
-    return { owner: row.owner, repo: row.repo, number };
-  }
-  return undefined;
+  const number = limitWaitRowTargetNumber(row);
+  if (typeof number !== "number" || !Number.isSafeInteger(number) || number <= 0) return undefined;
+  return { owner: row.owner, repo: row.repo, number };
 }
 
 function limitWaitTaskLabel(kind: string): string | undefined {
@@ -236,12 +230,6 @@ function endedWait(target: LimitWaitCommentTarget): DesiredWait {
   };
 }
 
-function rowHasTarget(row: QueuedLimitWaitRow, target: LimitWaitCommentTarget): boolean {
-  if (row.kind === "implement") return row.issueNumber === target.number;
-  if (row.kind === "follow-up" || row.kind === "conflict") return row.prNumber === target.number;
-  return false;
-}
-
 async function listQueuedLimitWaits(
   store: ReviewJobStore,
   target: LimitWaitCommentTarget
@@ -251,28 +239,7 @@ async function listQueuedLimitWaits(
   }
   if (typeof store.listRowsForNumber === "function") {
     const rows = await store.listRowsForNumber(target.owner, target.repo, target.number, 50);
-    return rows
-      .filter(
-        (row) =>
-          row.owner === target.owner &&
-          row.repo === target.repo &&
-          row.state === "queued" &&
-          typeof row.error === "string" &&
-          row.error.startsWith("limit-wait:")
-      )
-      .map((row) => ({
-        id: row.id,
-        kind: row.kind,
-        owner: row.owner,
-        repo: row.repo,
-        issueNumber: row.issueNumber,
-        prNumber: row.prNumber,
-        state: row.state,
-        error: row.error,
-        createdAt: row.createdAt,
-      }))
-      .filter((row) => rowHasTarget(row, target))
-      .sort((a, b) => b.createdAt - a.createdAt || b.id - a.id);
+    return memoryListQueuedLimitWaitRows(rows, target.owner, target.repo, target.number);
   }
   return [];
 }
@@ -280,7 +247,7 @@ async function listQueuedLimitWaits(
 function desiredFromRows(rows: readonly QueuedLimitWaitRow[], target: LimitWaitCommentTarget): DesiredWait | undefined {
   const sorted = [...rows].sort((a, b) => b.createdAt - a.createdAt || b.id - a.id);
   for (const row of sorted) {
-    if (!rowHasTarget(row, target)) continue;
+    if (limitWaitRowTargetNumber(row) !== target.number) continue;
     const marker = parseLimitWaitMarker(row.error);
     if (!marker) continue;
     const desired = buildDesiredWait(target, row, marker);
