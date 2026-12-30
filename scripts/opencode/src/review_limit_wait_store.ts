@@ -22,7 +22,12 @@ export interface ReviewLimitWaitRecord {
   headSha: string;
   /** Review row that owns the pending status; null until a row claims it. */
   rowId: number | null;
-  /** Last description Jumi confirmed on the forge for this head, or null. */
+  /**
+   * Settled description for this head, or null: normally the last one
+   * Jumi confirmed on the forge, but over a precedence verdict/hold it
+   * is the desired limit/running text settled without posting, keeping
+   * the row's resume identity (see `review_limit_wait.ts`).
+   */
   description: string | null;
   /** When set, the pending status must finish as skipped with this reason. */
   endReason: string | null;

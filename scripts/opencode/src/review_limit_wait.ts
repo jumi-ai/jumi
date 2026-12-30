@@ -17,7 +17,11 @@
  * GitHub (the GitHub API maps `warning` to `failure`) — never success and
  * never left pending. A real verdict or pending merge hold always takes
  * precedence, and a pending status whose ownership cannot be established
- * is left alone.
+ * is left alone. Parking over such a status still retains a settled
+ * record naming the parked row: leasing strips the `limit-wait:` marker,
+ * so the record is the only durable proof that an early-check lease
+ * resumed a limit wait (and must not flash "running" over the verdict
+ * or hold while admission is refused again).
  *
  * A durable record (`review_limit_wait_store.ts`) names the owning row and
  * the last confirmed description, claims each head before any forge call,
@@ -42,6 +46,7 @@
  */
 
 import { isCiWaitSkipReason, JUMI_REVIEW_CONTEXT, latestStatuses } from "./ci.ts";
+import { isMaintainerHoldPendingDescription, isSuggestionHoldPendingDescription } from "./exhausted_hold.ts";
 import { isIndependentReviewRefusal } from "./independent_review.ts";
 import { LIMIT_WAIT_UNKNOWN_CAUSE, limitWaitCheckTimeForMarker, limitWaitLimitLabel } from "./limit_wait_text.ts";
 import { type LimitWaitMarker, parseLimitWaitMarker, setActiveModelAdmittedCallback } from "./model_run_limit.ts";
@@ -159,8 +164,7 @@ function reviewSkippedStatusDescription(reason: string): string {
 }
 
 function isPendingHoldDescription(description: string | undefined): boolean {
-  if (typeof description !== "string") return false;
-  return /waiting on maintainer/i.test(description) || /suggestions? waiting for follow-up/i.test(description);
+  return isMaintainerHoldPendingDescription(description) || isSuggestionHoldPendingDescription(description);
 }
 
 function stateOf(status: Check): string {
@@ -192,7 +196,7 @@ async function readLatestReviewStatus(opts: {
 /**
  * True when the latest status already carries a real result (a verdict) or
  * a pending merge hold: those always win over any limit-wait notice, so
- * the notice record is dropped without a write. Terminal skipped /
+ * nothing is posted over them. Terminal skipped /
  * incomplete statuses from an ended episode on the same head are not
  * verdicts: they still settle `plain`/`skipped` desired (dropping the
  * record so the applier does not loop on a terminal latest), but a fresh
@@ -892,7 +896,26 @@ async function applyDesired(opts: {
   }
   const latest = read.kind === "ok" ? read.latest : undefined;
   if (latest && latestTakesPrecedence(latest, desired.kind)) {
-    await applier.dropRecord();
+    // Never post over a verdict or pending merge hold. For an active
+    // (`limit`/`running`) desired the row stays parked or leased and
+    // can be leased again after an early wake, so dropping the record
+    // here would lose the only durable limit-resume identity: leasing
+    // strips the `limit-wait:` marker, the resume arm would find no
+    // record, and the executor would flash "running" over the verdict
+    // or hold before admission refuses again and re-parks. Instead
+    // settle the record on the desired description (the settled shape
+    // `recordShowsDesired` short-circuits ticks on, without a forge
+    // read) while posting nothing. A failed confirm keeps the record
+    // behind the retry floor rather than dropping it. Terminal
+    // (`skipped`/`plain`) desired rows never lease again as a limit
+    // wait, so their records still drop.
+    if (desired.kind === "limit" || desired.kind === "running") {
+      const settledDescription = desired.kind === "limit" ? desired.description : REVIEW_RUNNING_DESCRIPTION;
+      const confirmed = await applier.confirm(settledDescription, null);
+      await applier.release(confirmed ? null : opts.retryLater());
+    } else {
+      await applier.dropRecord();
+    }
     return;
   }
   const targetUrl = async (): Promise<string | undefined> =>

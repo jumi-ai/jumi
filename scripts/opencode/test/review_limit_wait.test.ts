@@ -1379,6 +1379,80 @@ describe("review limit wait status (engine tick)", () => {
     });
   });
 
+  test("legacy early wake over a verdict or pending hold adds no status and leaves it untouched", async () => {
+    for (const seeded of [
+      { state: "failure", description: "Review requested changes" },
+      { state: "pending", description: maintainerHoldPendingDescription(1) },
+    ]) {
+      await withWorkspace(async (workspace) => {
+        const store = new MemoryReviewJobStore();
+        const forge = statusForge();
+        seedStatus(forge, { context: "jumi/opencode-review", ...seeded });
+        await store.admitModelRun({
+          jobId: 999,
+          jobKey: "review:kirmanak/demo#99:other",
+          kind: "review",
+          limit: 1,
+          now: new Date(T0),
+        });
+        // Park on a five-hour limit while the verdict/hold is latest: the
+        // notice posts nothing over it, but the settled record keeps the
+        // row's resume identity for the early wake below.
+        const row = await parkedRow(store, forge, { limitName: MAX_QUOTA_PERCENT_5H_ENV, dueAtMs: NINE });
+        expect(forge.statuses).toHaveLength(1);
+        expect(forge.statuses[0]).toMatchObject(seeded);
+        const settled = (await store.reviewLimitWaitNotices!.list())[0];
+        expect(settled?.rowId).toBe(row.id);
+        expect(settled?.description).toContain("Five-hour subscription use");
+
+        // Another runner's quota recovery wakes the row early (its due
+        // time pulled to now) while admission is still refused here.
+        // Leasing strips the limit marker, so only the retained record
+        // can defer "running" in the legacy executor.
+        row.leasedUntil = T0 + 60_000;
+        let ran = 0;
+        const config = makeConfig({ workdir: workspace, home: workspace, maxModelRunsPer24h: 1 });
+        await processEngineTick(
+          store,
+          config,
+          forge.api,
+          "engine-1",
+          {
+            now: () => T0 + 60_000,
+            gitRunner: frozenGit(),
+            workspacePreparer: async () => undefined,
+            verdictContract: "legacy" as const,
+            openCodeRunner: async () => {
+              ran++;
+              return { status: "ok" as const };
+            },
+          },
+          () => undefined
+        );
+        expect(ran).toBe(0);
+        expect(forge.statuses).toHaveLength(1);
+        expect(forge.statuses[0]).toMatchObject(seeded);
+        expect(forge.comments).toEqual([]);
+        expect(store.rows[0]?.state).toBe("queued");
+        expect(store.modelRuns).toHaveLength(1);
+        expect((await store.reviewLimitWaitNotices!.list())[0]?.rowId).toBe(row.id);
+
+        // The re-park settled over the verdict/hold: the next router tick
+        // spends no forge read on it.
+        const listCalls = forge.control.listCalls;
+        await reconcileReviewLimitWaitOnTick({
+          store,
+          api: forge.api,
+          logger: () => undefined,
+          nowMs: T0 + 120_000,
+        });
+        expect(forge.control.listCalls).toBe(listCalls);
+        expect(forge.statuses).toHaveLength(1);
+        expect(forge.statuses[0]).toMatchObject(seeded);
+      });
+    }
+  });
+
   test("legacy resumed tick shows running again once a model starts, then the verdict", async () => {
     await withWorkspace(async (workspace) => {
       const store = new MemoryReviewJobStore();
