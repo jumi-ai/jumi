@@ -44,6 +44,7 @@ import {
   type ResourceLoader,
   SessionManager,
   SettingsManager,
+  type Skill,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { EngineFailedError } from "./engine.ts";
@@ -71,7 +72,7 @@ import {
   type PiReviewPromptRun,
   type PiReviewPromptTimer,
 } from "./pi_review_timeout.ts";
-import { piSkillPackReadFiles, type VerifiedPiSkillPack } from "./pi_skill_packs.ts";
+import { piSkillPackLogLine, piSkillPackReadFiles, type VerifiedPiSkillPack } from "./pi_skill_packs.ts";
 import {
   allowUnsandboxedReviews,
   ensureSandboxedShellHome,
@@ -114,21 +115,9 @@ export function resolvePiVerdictContract(explicit?: ReviewVerdictContract | null
   return REVIEW_VERDICT_CONTRACT_REQUIRED;
 }
 
-/** Trusted loader: no discovery, plus the one deliberate built-in exception. */
-export function createTrustedPiResourceLoader(
-  baseInstructions?: string,
-  skillPacks?: readonly VerifiedPiSkillPack[]
-): ResourceLoader {
-  const systemPrompt = baseInstructions?.trim()
-    ? `${PI_REVIEW_SYSTEM_PREAMBLE}\n\n<base_instructions>\n${baseInstructions.trim()}\n</base_instructions>`
-    : PI_REVIEW_SYSTEM_PREAMBLE;
-  // The codemode extension is the only exception to "no extensions": an
-  // inline factory with `models: false`, so `builtin:mcp` and
-  // `builtin:tool-search` stay off and no project/head, user, or global Pi
-  // settings, hooks, packages, or MCP servers load (see `pi_codemode.ts`).
-  // Verified pack listings (jumi#1522) are the only skills this loader ever
-  // reports; discovery itself stays off, so head/home skills cannot list.
-  const skills = (skillPacks ?? []).flatMap((pack) =>
+/** Pi skill listing derived only from verified deployment packs. */
+export function piSkillPackPiSkills(skillPacks?: readonly VerifiedPiSkillPack[]): Skill[] {
+  return (skillPacks ?? []).flatMap((pack) =>
     pack.skills.map((skill) => ({
       name: skill.name,
       description: skill.description,
@@ -144,6 +133,23 @@ export function createTrustedPiResourceLoader(
       disableModelInvocation: false,
     }))
   );
+}
+
+/** Trusted loader: no discovery, plus the one deliberate built-in exception. */
+export function createTrustedPiResourceLoader(
+  baseInstructions?: string,
+  skillPacks?: readonly VerifiedPiSkillPack[]
+): ResourceLoader {
+  const systemPrompt = baseInstructions?.trim()
+    ? `${PI_REVIEW_SYSTEM_PREAMBLE}\n\n<base_instructions>\n${baseInstructions.trim()}\n</base_instructions>`
+    : PI_REVIEW_SYSTEM_PREAMBLE;
+  // The codemode extension is the only exception to "no extensions": an
+  // inline factory with `models: false`, so `builtin:mcp` and
+  // `builtin:tool-search` stay off and no project/head, user, or global Pi
+  // settings, hooks, packages, or MCP servers load (see `pi_codemode.ts`).
+  // Verified pack listings (jumi#1522) are the only skills this loader ever
+  // reports; discovery itself stays off, so head/home skills cannot list.
+  const skills = piSkillPackPiSkills(skillPacks);
   return createTrustedPiLoaderWithCodemode(systemPrompt, skills.length > 0 ? skills : undefined);
 }
 
@@ -717,7 +723,7 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
   });
 
   if (opts.skillPacks && opts.skillPacks.length > 0) {
-    log(`pi skill packs: ${opts.skillPacks.map((pack) => `${pack.name}=${pack.digest}`).join(", ")}`);
+    log(piSkillPackLogLine(opts.skillPacks));
   }
   const resourceLoader = createTrustedPiResourceLoader(opts.baseInstructions, opts.skillPacks);
   await resourceLoader.reload();

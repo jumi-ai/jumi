@@ -502,6 +502,7 @@ describe("deploy/contract.md", () => {
       "JUMI_PI_ALLOWED_ROUTES",
       "JUMI_PI_PROFILES_FILE",
       "JUMI_PI_WRITER_REVIEW_ROUTING",
+      "JUMI_PI_SKILL_PACKS_FILE",
       "CHATGPT_OSS_ACCESS_FILE",
     ]);
     expect(parsed.reviewer.ports).toEqual(["3000", "3001", "3010"]);

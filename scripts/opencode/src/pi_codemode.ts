@@ -48,7 +48,7 @@ function createPiCodemodeFactory(): ReturnType<typeof createCodemodeExtension> {
  * the session filesystem access: the session cwd/agentDir are passed to
  * `createAgentSession`, and `noExtensions`/`noSkills`/etc. disable all
  * discovery, so dummy values here cannot widen the loadout. Verified
- * deployment skill-pack listings (reviews only, jumi#1522) ride the
+ * deployment skill-pack listings (reviews and workers, jumi#1522/#1609) ride the
  * `skillsOverride`/`getSkills` surface Pi formats into its system prompt;
  * discovery stays off and no other caller passes them.
  */

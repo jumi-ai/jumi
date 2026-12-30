@@ -2193,6 +2193,25 @@ export async function runPiWorkerJob(
     const piHopSnapshots = piProvenance.snapshots;
     const workerRouteStores = new Map<string, WorkerResultStore>();
     let cleanAttemptPending = false;
+    // Skill packs load once, lazily, at the first eligible route's admission
+    // (after model-free skips, setup, and publication recovery, before the
+    // model-run check records a start), and the verified snapshot rides every
+    // route handoff and verify repair turn in this attempt.
+    let workerSkillPacks: readonly VerifiedPiSkillPack[] = [];
+    let workerSkillPacksLoad: Promise<readonly VerifiedPiSkillPack[]> | undefined;
+    const ensureWorkerSkillPacks = (): Promise<readonly VerifiedPiSkillPack[]> => {
+      workerSkillPacksLoad ??= loadPiSkillPacksForRepo({
+        file: opts.deployment.skillPacksFile,
+        owner: opts.owner,
+        repo: opts.repo,
+        role: "worker",
+        forbiddenRoots: [workdir, opts.config.workdir, opts.config.home, process.env.HOME ?? ""],
+      }).then((packs) => {
+        workerSkillPacks = packs;
+        return packs;
+      });
+      return workerSkillPacksLoad;
+    };
     const hop = await runPiHop({
       routes: piWorkerRoutes.length === 1 ? [piWorkerRoutes[0]!] : [piWorkerRoutes[0]!, piWorkerRoutes[1]!],
       catalog: opts.deployment.catalog,
@@ -2201,7 +2220,14 @@ export async function runPiWorkerJob(
       scope,
       role,
       lease,
-      admitAttempt: () => beforeModelRun(),
+      admitAttempt: async () => {
+        await ensureWorkerSkillPacks();
+        if (opts.kind === "conflict" && conflictPinned) {
+          const { clearStalePiConflictThrowForJob } = await import("./pi_conflict_cap.ts");
+          await clearStalePiConflictThrowForJob(opts, conflictPinned);
+        }
+        await beforeModelRun();
+      },
       ...piCreditHopCallbacks(piCredit),
       beforeRetry: async ({ previous }) => {
         // A credit rejection also needs a verified clean checkout + fresh store;
@@ -2260,6 +2286,7 @@ export async function runPiWorkerJob(
             logger: log,
             routeName: route.name,
             ...(route.effort ? { thinkingLevel: route.effort } : {}),
+            ...(workerSkillPacks.length > 0 ? { skillPacks: workerSkillPacks } : {}),
             activeVerify: loadedVerify?.verify,
             verifyTimeoutMs: loadedVerify?.timeoutMs ?? 0,
             verifyAttempts: loadedVerify?.attempts ?? 0,
@@ -2287,6 +2314,17 @@ export async function runPiWorkerJob(
           piHopSnapshots.push({ route, before: piBefore, after: piAfter });
         }
       },
+    }).catch(async (err) => {
+      // Terminal before inference: save the safe error with no attempt stamp
+      // and let the tick publish it through normal worker failure handling.
+      if (err instanceof PiSkillPackError) {
+        log(err.message);
+        await savePi({ kind: "error", error: err.message });
+        // A pre-inference pack failure is not a conflict merge throw.
+        conflictPinned = undefined;
+        throw new EngineFailedError(err.message, false);
+      }
+      throw err;
     });
 
     throwIfPiShutdownInterrupted(opts);

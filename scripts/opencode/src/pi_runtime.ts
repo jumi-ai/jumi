@@ -44,7 +44,7 @@ export interface PiDeployment {
   allowlist: string[];
   /** Single opt-in toggle for writer/reviewer routing (default off). */
   writerReviewRouting?: boolean;
-  /** Deployment skill-pack catalog file (jumi#1522); unset keeps reviews unchanged. */
+  /** Deployment skill-pack catalog file (jumi#1522, jumi#1609); unset keeps reviews and workers unchanged. */
   skillPacksFile?: string;
 }
 

@@ -73,7 +73,8 @@ import {
   wrapPiModelRuntimeWithResponseCapture,
 } from "./pi_profiles.ts";
 import { runPiPromptWithAbort } from "./pi_prompt_abort.ts";
-import { buildPiSessionEnv, createGuardedPiReadTool } from "./pi_review.ts";
+import { buildPiSessionEnv, createGuardedPiReadTool, piSkillPackPiSkills } from "./pi_review.ts";
+import { piSkillPackLogLine, piSkillPackReadFiles, type VerifiedPiSkillPack } from "./pi_skill_packs.ts";
 import { validateFindingResponse } from "./review_findings.ts";
 import {
   allowUnsandboxedReviews,
@@ -123,13 +124,15 @@ export function piWorkerToolsForIntent(intent: PiWorkerIntent): readonly string[
 /** Trusted loader: no discovery, plus the one deliberate built-in exception. */
 export function createTrustedPiWorkerResourceLoader(
   baseInstructions?: string,
-  intent?: PiWorkerIntent
+  intent?: PiWorkerIntent,
+  skillPacks?: readonly VerifiedPiSkillPack[]
 ): ResourceLoader {
   const role = intent ? `\n\n<role>${PI_WORKER_INTENT_PREAMBLE[intent]}</role>` : "";
   const systemPrompt = baseInstructions?.trim()
     ? `${PI_WORKER_SYSTEM_PREAMBLE}${role}\n\n<base_instructions>\n${baseInstructions.trim()}\n</base_instructions>`
     : `${PI_WORKER_SYSTEM_PREAMBLE}${role}`;
-  return createTrustedPiLoaderWithCodemode(systemPrompt);
+  const skills = piSkillPackPiSkills(skillPacks);
+  return createTrustedPiLoaderWithCodemode(systemPrompt, skills.length > 0 ? skills : undefined);
 }
 
 /** In-memory settings: no telemetry, no update checks, no packages, no agent retry (provider retry on). */
@@ -1109,6 +1112,8 @@ export interface PiWorkerAttemptOptions {
   routeName?: string;
   /** Explicit reasoning effort for this attempt (Grok and Sol require `high`). */
   thinkingLevel?: string;
+  /** Verified deployment skill packs for this attempt (jumi#1609); unset leaves the listing and reads unchanged. */
+  skillPacks?: readonly VerifiedPiSkillPack[];
 }
 
 export interface PiWorkerAttemptResult {
@@ -1265,6 +1270,7 @@ export async function runPiWorkerAttempt(opts: PiWorkerAttemptOptions): Promise<
   const guardedRead = createGuardedPiReadTool({
     cwd: opts.workdir,
     deniedPrefixes: [agentDir, shellHome],
+    ...(opts.skillPacks && opts.skillPacks.length > 0 ? { packFiles: piSkillPackReadFiles(opts.skillPacks) } : {}),
     onCall: (path, denied) => {
       toolCalls.push({ name: "read", args: { path }, ok: !denied, text: denied ? "denied" : "ran" });
     },
@@ -1305,7 +1311,10 @@ export async function runPiWorkerAttempt(opts: PiWorkerAttemptOptions): Promise<
     },
   });
 
-  const resourceLoader = createTrustedPiWorkerResourceLoader(opts.baseInstructions, opts.intent);
+  if (opts.skillPacks && opts.skillPacks.length > 0) {
+    log(piSkillPackLogLine(opts.skillPacks));
+  }
+  const resourceLoader = createTrustedPiWorkerResourceLoader(opts.baseInstructions, opts.intent, opts.skillPacks);
   await resourceLoader.reload();
   const settingsManager = createPiWorkerSettings(opts.intent);
   const sessionManager = SessionManager.inMemory(opts.workdir);
