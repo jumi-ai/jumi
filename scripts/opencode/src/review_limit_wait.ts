@@ -30,7 +30,11 @@
  * floor takes the claim path. A CI-taken-over row settled on plain
  * pending still rechecks the ledger each tick (newer commit, newer
  * verdict, closure) so its record finishes or drops instead of going
- * stale in the bounded tick list. The retry floor lets a router tick finish
+ * stale in the bounded tick list. A plain takeover with no status on
+ * the forge drops its record, and one over this row's own running
+ * pending posts plain unless another active row owns that pending, so
+ * neither loops claim/read/release each tick; any other pending shape
+ * retries behind the floor. The retry floor lets a router tick finish
  * a stale status once forge access returns without rerunning the job.
  * Every forge failure is caught:
  * posting a notice never changes attempts, due time or model calls and
@@ -588,6 +592,7 @@ async function reconcileInner(
         dropRecord: async () => undefined,
         isPlainTarget: (latestDescription) =>
           markerDescription !== undefined && latestDescription === markerDescription,
+        canReplaceRunningWithPlain: async () => !(await hasOtherActiveRowForHead({ store, row })),
         ownsSkipped: async (latest) => {
           const owns =
             opts.ownPending === true ||
@@ -738,7 +743,10 @@ async function reconcileInner(
       endReason: desired.reason,
     });
     if (!confirmed) {
-      await release(null);
+      // The record still does not show the end: keep it behind the
+      // retry floor instead of releasing cleanly, which would let the
+      // per-second tick re-claim it every time.
+      await release(retryLater());
       return;
     }
     record = { ...record, endReason: desired.reason };
@@ -762,6 +770,7 @@ async function reconcileInner(
       release,
       dropRecord,
       isPlainTarget: (latestDescription) => isReviewLimitWaitDescription(latestDescription),
+      canReplaceRunningWithPlain: async () => !(await hasOtherActiveRowForHead({ store, row })),
       ownsSkipped: async (latest) => {
         const latestDescription = (latest.description ?? "").trim();
         const owns =
@@ -803,6 +812,13 @@ interface DesiredApplier {
   dropRecord(): Promise<void>;
   /** Whether a pending description may be replaced by plain pending. */
   isPlainTarget(latestDescription: string): boolean;
+  /**
+   * Whether a latest "running" pending may be replaced by plain pending:
+   * only when no other active row on the head could own that running
+   * status. When another row owns it, the takeover drops its record
+   * instead of overwriting the running status or looping on it.
+   */
+  canReplaceRunningWithPlain(): Promise<boolean>;
   /** Whether this row owns the latest pending status for a skipped finish. */
   ownsSkipped(latest: Check): Promise<boolean>;
   /** End reason a plain-pending confirm must preserve (record path only). */
@@ -915,25 +931,48 @@ async function applyDesired(opts: {
       await confirmPending(REVIEW_PLAIN_PENDING_DESCRIPTION, applier.plainEndReason);
       return;
     }
-    if (latest && stateOf(latest) === "pending" && applier.isPlainTarget((latest.description ?? "").trim())) {
-      const posted = await postStatus({
-        api,
-        owner: key.owner,
-        repo: key.repo,
-        headSha: key.headSha,
-        state: "pending",
-        description: REVIEW_PLAIN_PENDING_DESCRIPTION,
-        targetUrl: await targetUrl(),
-      });
-      if (!posted) {
-        logger(`review plain pending status post failed ${label}`);
-        await applier.release(opts.retryLater());
-        return;
-      }
-      await confirmPending(REVIEW_PLAIN_PENDING_DESCRIPTION, applier.plainEndReason);
+    // Nothing on the forge to convert to plain (for example a Pi park
+    // whose post failed before the lease consumed its marker): drop the
+    // record, mirroring the skipped branch, instead of releasing it
+    // cleanly and re-claiming/re-reading the forge on every tick.
+    if (!latest) {
+      await applier.dropRecord();
       return;
     }
-    await applier.release(null);
+    // A legacy first attempt can leave "running" as the latest pending
+    // when the park post that would have replaced it failed (the record
+    // still shows null/running). Replace it with plain pending unless
+    // another active row on the head owns that running status; then the
+    // record drops and that row keeps its status. Settling either way
+    // stops the per-tick claim/read/release loop.
+    if (isPendingWith(REVIEW_RUNNING_DESCRIPTION)) {
+      if (!(await applier.canReplaceRunningWithPlain())) {
+        await applier.dropRecord();
+        return;
+      }
+    } else if (!(stateOf(latest) === "pending" && applier.isPlainTarget((latest.description ?? "").trim()))) {
+      // Any other pending shape is not provably this row's to convert:
+      // leave it alone behind the retry floor rather than releasing
+      // cleanly, which would re-claim and re-read the forge every tick
+      // while the record still does not show plain pending.
+      await applier.release(opts.retryLater());
+      return;
+    }
+    const posted = await postStatus({
+      api,
+      owner: key.owner,
+      repo: key.repo,
+      headSha: key.headSha,
+      state: "pending",
+      description: REVIEW_PLAIN_PENDING_DESCRIPTION,
+      targetUrl: await targetUrl(),
+    });
+    if (!posted) {
+      logger(`review plain pending status post failed ${label}`);
+      await applier.release(opts.retryLater());
+      return;
+    }
+    await confirmPending(REVIEW_PLAIN_PENDING_DESCRIPTION, applier.plainEndReason);
     return;
   }
 

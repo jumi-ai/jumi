@@ -397,6 +397,191 @@ describe("review limit wait status (direct reconciliation)", () => {
     expect(forge.statuses.some((status) => status.description?.startsWith("Jumi review skipped"))).toBe(false);
   });
 
+  test("a CI wait skip over a legacy running status (park post failed) settles on plain instead of looping every tick", async () => {
+    const store = new MemoryReviewJobStore();
+    const forge = statusForge();
+    // Legacy first attempt posted "running"; the park post then failed
+    // during a forge outage, leaving the record with no description.
+    seedStatus(forge, { context: "jumi/opencode-review", state: "pending", description: REVIEW_RUNNING_DESCRIPTION });
+    await store.enqueue(makeJob());
+    const row = store.rows[0]!;
+    row.error = encodeLimitWaitMarker({
+      limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+      dueAtMs: NINE,
+      parkedAtMs: T0,
+      limit: 10,
+    });
+    forge.control.outage = true;
+    await reconcileReviewLimitWaitForRow({ store, api: forge.api, row, logger: () => undefined, nowMs: T0 });
+    forge.control.outage = false;
+    expect(forge.statuses).toHaveLength(1);
+    expect((await store.reviewLimitWaitNotices!.list())[0]?.description).toBeNull();
+    // The parked row leases inside the failure floor (marker consumed)
+    // and settles skipped on the CI wait reason.
+    const leased = await store.leaseJobById(row.id, "tester", 60_000, new Date(T0 + 120_000));
+    expect(leased.leased).toBe(true);
+    expect(store.rows[0]?.error).toBeNull();
+    await store.markPublished(
+      row.id,
+      "tester",
+      { state: "skipped", reason: CI_PENDING_REASON },
+      new Date(T0 + 120_000)
+    );
+    await reconcileReviewLimitWaitForRow({ store, api: forge.api, row, logger: () => undefined, nowMs: T0 + 400_000 });
+    expect(forge.statuses.at(-1)).toMatchObject({ state: "pending", description: REVIEW_PLAIN_PENDING_DESCRIPTION });
+    expect((await store.reviewLimitWaitNotices!.list())[0]?.description).toBe(REVIEW_PLAIN_PENDING_DESCRIPTION);
+    // Settled on plain: later ticks neither claim nor re-read the forge.
+    const counts = countNoticeClaims(store);
+    const listCalls = forge.control.listCalls;
+    const createCalls = forge.control.createCalls;
+    await reconcileReviewLimitWaitOnTick({ store, api: forge.api, logger: () => undefined, nowMs: T0 + 460_000 });
+    await reconcileReviewLimitWaitOnTick({ store, api: forge.api, logger: () => undefined, nowMs: T0 + 520_000 });
+    expect(forge.control.listCalls).toBe(listCalls);
+    expect(forge.control.createCalls).toBe(createCalls);
+    expect(counts.claim).toBe(0);
+  });
+
+  test("a CI wait skip with no status on the forge (Pi park post failed) drops the record instead of looping", async () => {
+    const store = new MemoryReviewJobStore();
+    const forge = statusForge();
+    await store.enqueue(makeJob());
+    const row = store.rows[0]!;
+    row.error = encodeLimitWaitMarker({
+      limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+      dueAtMs: NINE,
+      parkedAtMs: T0,
+      limit: 10,
+    });
+    // Pi never posted "running", and the park post fails in the outage:
+    // no status of ours ever lands on the forge.
+    forge.control.outage = true;
+    await reconcileReviewLimitWaitForRow({ store, api: forge.api, row, logger: () => undefined, nowMs: T0 });
+    forge.control.outage = false;
+    expect(forge.statuses).toEqual([]);
+    expect((await store.reviewLimitWaitNotices!.list())[0]?.description).toBeNull();
+    const leased = await store.leaseJobById(row.id, "tester", 60_000, new Date(T0 + 120_000));
+    expect(leased.leased).toBe(true);
+    await store.markPublished(row.id, "tester", { state: "skipped", reason: CI_FAILED_REASON }, new Date(T0 + 120_000));
+    await reconcileReviewLimitWaitForRow({ store, api: forge.api, row, logger: () => undefined, nowMs: T0 + 400_000 });
+    // Nothing to convert to plain: no status is created and the record
+    // drops, so later ticks spend no claim and no forge read on it.
+    expect(forge.statuses).toEqual([]);
+    expect(await store.reviewLimitWaitNotices!.list()).toEqual([]);
+    const listCalls = forge.control.listCalls;
+    await reconcileReviewLimitWaitOnTick({ store, api: forge.api, logger: () => undefined, nowMs: T0 + 460_000 });
+    expect(forge.control.listCalls).toBe(listCalls);
+    expect(forge.statuses).toEqual([]);
+  });
+
+  test("a CI wait skip over a running status another active row owns drops the record without posting plain", async () => {
+    const store = new MemoryReviewJobStore();
+    const forge = statusForge();
+    seedStatus(forge, { context: "jumi/opencode-review", state: "pending", description: REVIEW_RUNNING_DESCRIPTION });
+    await store.enqueue(makeJob());
+    const row = store.rows[0]!;
+    row.error = encodeLimitWaitMarker({
+      limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+      dueAtMs: NINE,
+      parkedAtMs: T0,
+      limit: 10,
+    });
+    forge.control.outage = true;
+    await reconcileReviewLimitWaitForRow({ store, api: forge.api, row, logger: () => undefined, nowMs: T0 });
+    forge.control.outage = false;
+    const leased = await store.leaseJobById(row.id, "tester", 60_000, new Date(T0 + 120_000));
+    expect(leased.leased).toBe(true);
+    await store.markPublished(
+      row.id,
+      "tester",
+      { state: "skipped", reason: CI_PENDING_REASON },
+      new Date(T0 + 120_000)
+    );
+    // Another queued review row on the same head owns the running status.
+    await store.enqueue(makeJob({ delivery: "delivery-2" }));
+    expect(store.rows[1]).toMatchObject({ state: "queued", headSha: "headsha" });
+    await reconcileReviewLimitWaitForRow({ store, api: forge.api, row, logger: () => undefined, nowMs: T0 + 400_000 });
+    expect(forge.statuses).toHaveLength(1);
+    expect(forge.statuses.at(-1)?.description).toBe(REVIEW_RUNNING_DESCRIPTION);
+    expect(await store.reviewLimitWaitNotices!.list()).toEqual([]);
+    const listCalls = forge.control.listCalls;
+    await reconcileReviewLimitWaitOnTick({ store, api: forge.api, logger: () => undefined, nowMs: T0 + 460_000 });
+    expect(forge.control.listCalls).toBe(listCalls);
+    expect(forge.statuses.at(-1)?.description).toBe(REVIEW_RUNNING_DESCRIPTION);
+  });
+
+  test("a CI wait skip over an unprovable pending description keeps the record behind the retry floor", async () => {
+    const store = new MemoryReviewJobStore();
+    const forge = statusForge();
+    await store.enqueue(makeJob());
+    const row = store.rows[0]!;
+    row.error = encodeLimitWaitMarker({
+      limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+      dueAtMs: NINE,
+      parkedAtMs: T0,
+      limit: 10,
+    });
+    forge.control.outage = true;
+    await reconcileReviewLimitWaitForRow({ store, api: forge.api, row, logger: () => undefined, nowMs: T0 });
+    forge.control.outage = false;
+    seedStatus(forge, { context: "jumi/opencode-review", state: "pending", description: "external check pending" });
+    const leased = await store.leaseJobById(row.id, "tester", 60_000, new Date(T0 + 120_000));
+    expect(leased.leased).toBe(true);
+    await store.markPublished(
+      row.id,
+      "tester",
+      { state: "skipped", reason: CI_PENDING_REASON },
+      new Date(T0 + 120_000)
+    );
+    await reconcileReviewLimitWaitForRow({ store, api: forge.api, row, logger: () => undefined, nowMs: T0 + 400_000 });
+    // Left alone, and not released cleanly: the record now retries only
+    // after the five-minute floor instead of on every tick.
+    expect(forge.statuses).toHaveLength(1);
+    expect(forge.statuses.at(-1)?.description).toBe("external check pending");
+    const record = (await store.reviewLimitWaitNotices!.list())[0]!;
+    expect(record.description).toBeNull();
+    expect(record.retryAfterMs).toBe(T0 + 400_000 + 5 * 60_000);
+    const listCalls = forge.control.listCalls;
+    await reconcileReviewLimitWaitOnTick({ store, api: forge.api, logger: () => undefined, nowMs: T0 + 460_000 });
+    expect(forge.control.listCalls).toBe(listCalls);
+  });
+
+  test("an explicit end whose record confirm fails stays behind the retry floor until a later tick finishes it", async () => {
+    const store = new MemoryReviewJobStore();
+    const forge = statusForge();
+    const row = await parkedRow(store, forge, { limitName: MAX_MODEL_RUNS_PER_24H_ENV, dueAtMs: NINE });
+    expect(forge.statuses).toHaveLength(1);
+    const notices = store.reviewLimitWaitNotices!;
+    const confirm = notices.confirm.bind(notices);
+    let failNext = true;
+    notices.confirm = async (...args: Parameters<typeof confirm>) => {
+      if (failNext) {
+        failNext = false;
+        return false;
+      }
+      return confirm(...args);
+    };
+    row.state = "cancelled";
+    row.resultReason = "PR is closed";
+    await reconcileReviewLimitWaitForRow({
+      store,
+      api: forge.api,
+      row,
+      logger: () => undefined,
+      nowMs: T0 + 60_000,
+      reason: "PR closed",
+    });
+    expect(forge.statuses).toHaveLength(1);
+    const record = (await notices.list())[0]!;
+    expect(record.endReason).toBeNull();
+    expect(record.retryAfterMs).toBe(T0 + 60_000 + 5 * 60_000);
+    const listCalls = forge.control.listCalls;
+    await reconcileReviewLimitWaitOnTick({ store, api: forge.api, logger: () => undefined, nowMs: T0 + 120_000 });
+    expect(forge.control.listCalls).toBe(listCalls);
+    await reconcileReviewLimitWaitOnTick({ store, api: forge.api, logger: () => undefined, nowMs: T0 + 400_000 });
+    expect(forge.statuses.at(-1)).toMatchObject({ state: "warning", description: "Jumi review skipped: PR closed" });
+    expect(await notices.list()).toEqual([]);
+  });
+
   test("a push after a plain CI takeover finishes the old commit skipped on the next tick", async () => {
     const store = new MemoryReviewJobStore();
     const forge = statusForge();
@@ -776,6 +961,26 @@ describe("review limit wait status (direct reconciliation)", () => {
     row.state = "skipped";
     row.resultReason = CI_PENDING_REASON;
     await reconcileReviewLimitWaitForRow({ store, api: forge.api, row, logger: () => undefined, nowMs: T0 + 60_000 });
+    expect(forge.statuses.at(-1)).toMatchObject({ state: "pending", description: REVIEW_PLAIN_PENDING_DESCRIPTION });
+  });
+
+  test("without a record store, a CI-taken-over skipped row replaces a legacy running status with plain", async () => {
+    const store = new MemoryReviewJobStore();
+    (store as unknown as { reviewLimitWaitNotices?: unknown }).reviewLimitWaitNotices = undefined;
+    const forge = statusForge();
+    seedStatus(forge, { context: "jumi/opencode-review", state: "pending", description: REVIEW_RUNNING_DESCRIPTION });
+    await store.enqueue(makeJob());
+    const row = store.rows[0]!;
+    row.error = encodeLimitWaitMarker({
+      limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+      dueAtMs: NINE,
+      parkedAtMs: T0,
+      limit: 10,
+    });
+    row.state = "skipped";
+    row.resultReason = CI_PENDING_REASON;
+    await reconcileReviewLimitWaitForRow({ store, api: forge.api, row, logger: () => undefined, nowMs: T0 + 60_000 });
+    expect(forge.statuses).toHaveLength(2);
     expect(forge.statuses.at(-1)).toMatchObject({ state: "pending", description: REVIEW_PLAIN_PENDING_DESCRIPTION });
   });
 
