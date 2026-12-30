@@ -22,13 +22,22 @@ import {
   isVisibilityWaitMarker,
   visibilityFailureFromError,
 } from "./github_visibility.ts";
+import { releaseIssueWorkOnLimitWait } from "./issue_work_admission.ts";
 import { isDeferredOwnerRateLimit } from "./owner_rate_limit_defer.ts";
 import { isPiCreditWaitMarker } from "./pi_credit_marker.ts";
 import { hasPersistedResult, type ReviewJobRecord, type ReviewJobStore } from "./review_jobs.ts";
 import { errorMessage } from "./util/error.ts";
 
 export interface PiVisibilityTickOpts {
-  store: Pick<ReviewJobStore, "get" | "requeueInfra" | "expireLease" | "isCancelRequested" | "markCancelled">;
+  store: Pick<
+    ReviewJobStore,
+    | "get"
+    | "requeueInfra"
+    | "expireLease"
+    | "isCancelRequested"
+    | "markCancelled"
+    | "releaseIssueWorkPlaceIfNoModelStart"
+  >;
   row: ReviewJobRecord;
   leasedBy: string;
   nowMs: number | (() => number);
@@ -404,6 +413,12 @@ async function reconcileWaitRequeueFailure(
   if (current.state === "queued") {
     if (current.leasedBy == null && current.error === wait.marker && generationOf(current) === expectedGeneration) {
       logVisibilityWait(deps, wait);
+      await releaseIssueWorkOnLimitWait({
+        store: deps.store,
+        row: deps.row,
+        nowMs: visibilityNowMs(deps),
+        logger: deps.logger,
+      });
       await deps.onRecovery?.();
     } else {
       deps.logger(`${deps.role} visibility wait stopped ${deps.row.jobKey}: queued state confirmed`);
@@ -459,6 +474,12 @@ async function handleVisibilityWaitRequeue(deps: PiVisibilityTickOpts, wait: Vis
   }
   if (acknowledged) {
     logVisibilityWait(deps, wait);
+    await releaseIssueWorkOnLimitWait({
+      store: deps.store,
+      row: deps.row,
+      nowMs: visibilityNowMs(deps),
+      logger: deps.logger,
+    });
     await deps.onRecovery?.();
     return true;
   }

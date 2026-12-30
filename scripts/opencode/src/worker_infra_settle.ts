@@ -14,7 +14,7 @@ import {
   readRowForFailurePublish,
   settleInfraFailure,
 } from "./infra_reconcile.ts";
-import { settleIssueWorkTerminal } from "./issue_work_admission.ts";
+import { releaseIssueWorkOnLimitWait, settleIssueWorkTerminal } from "./issue_work_admission.ts";
 import { advancePiFollowUpFailureRound, piFollowUpFailureAdvanceOf } from "./pi_followup_failure.ts";
 import type { IssueApi } from "./ports.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
@@ -237,6 +237,7 @@ export async function settleWorkerInfraFailure(opts: WorkerInfraSettleOpts): Pro
       }
     },
     onCancelled: (current, settled) => settleCancelledWorker(opts, current, { markCancelled: false, settled }),
+    onRequeued: () => releaseIssueWorkOnLimitWait({ store, row, nowMs: opts.nowMs, logger }),
     onRecovery: () => rependWorkerProvenance(store, row.id),
   });
 }

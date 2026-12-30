@@ -1921,7 +1921,7 @@ async function processWorkerTickLeased(
         // tick path never calls `saveResult`, which would block the requeue).
         // Legacy quota errors carry no stamp and keep the existing behavior.
         const piAttempt = (err as { piAttempt?: import("./pi_attempt.ts").PiAttemptStamp }).piAttempt;
-        await store.requeueInfra(
+        const requeued = await store.requeueInfra(
           row.id,
           leasedBy,
           err.backoffMs,
@@ -1930,6 +1930,7 @@ async function processWorkerTickLeased(
           failedRunner,
           piAttempt ? { harnessMode: "pi", piAttempt } : undefined
         );
+        if (requeued) await releaseIssueWorkOnLimitWait({ store, row, nowMs, logger });
         if (extras.quotaCooldown) extras.quotaCooldown.recordWaitUntil(now + err.backoffMs);
         else await store.recordRoleQuotaWait("worker", now + err.backoffMs);
         logDiagnostic(logger, "opencode_quota_wait", {
@@ -1958,7 +1959,7 @@ async function processWorkerTickLeased(
         row,
         leasedBy,
         err,
-        nowMs: Date.now(),
+        nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
         logger,
         failedRunner: failedRunnerNameForWorkerRetry(config, err),
       });

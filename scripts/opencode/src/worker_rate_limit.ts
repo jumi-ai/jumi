@@ -35,6 +35,7 @@ import {
   requeueInfraAfterFailure,
   settleCancelWithExpiry,
 } from "./infra_reconcile.ts";
+import { releaseIssueWorkOnLimitWait } from "./issue_work_admission.ts";
 import { effectivePiRetryError } from "./pi_pool_hold.ts";
 import type { IssueApi } from "./ports.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
@@ -103,6 +104,7 @@ export async function settleWorkerGithubRateLimit(input: SettleWorkerGithubRateL
     if (outcome.status === "requeued" || outcome.status === "reconciled-queued") {
       const resetSuffix = decision.resetAtMs != null ? ` reset=${new Date(decision.resetAtMs).toISOString()}` : "";
       logger(`github-rate-limit-wait ${row.jobKey} backoff=${decision.backoffMs} n=${decision.count}${resetSuffix}`);
+      await releaseIssueWorkOnLimitWait({ store, row, nowMs, logger });
       await rependWorkerProvenance(store, row.id);
       return;
     }

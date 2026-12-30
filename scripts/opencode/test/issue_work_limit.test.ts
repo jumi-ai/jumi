@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { buildBoardGroups } from "../src/board.ts";
 import { loadConfig } from "../src/config.ts";
+import { EngineFailedError } from "../src/engine.ts";
+import {
+  encodeGithubRateLimitMarker,
+  GithubRateLimitWaitError,
+  isGithubRateLimitWaitMarker,
+} from "../src/github_rate_limit.ts";
+import { decideVisibilityWait, isVisibilityWaitMarker, PiVisibilityWaitError } from "../src/github_visibility.ts";
 import { handleGithubWebhookEvent } from "../src/github_webhook.ts";
 import { ensureIssueWorkAdmission } from "../src/issue_work_admission.ts";
 import {
@@ -17,6 +24,7 @@ import {
   parseLimitWaitMarker,
 } from "../src/model_run_limit.ts";
 import { settleModelRunLimitWait } from "../src/model_run_wait.ts";
+import { encodeQuotaWaitMarker, QuotaWaitError } from "../src/quota.ts";
 import { MemoryReviewJobStore, WORKER_JOB_KINDS } from "../src/review_jobs.ts";
 import { processWorkerTick } from "../src/worker.ts";
 import { loadWorkerConfig } from "../src/worker_config.ts";
@@ -67,6 +75,36 @@ function workerApi(opts: { pulls: () => Promise<unknown[]>; settings?: string })
     },
     listOpenPulls: async () => (await opts.pulls()) as never,
   });
+}
+
+async function seedPreModelHolderAndWaiter(store: MemoryReviewJobStore) {
+  await store.enqueueIssue(makeIssueJob({ issueNumber: 1, delivery: "d1" }));
+  const holder = (await store.lease("holder-setup", 60_000, new Date(T0), WORKER_JOB_KINDS))!;
+  await store.enqueueIssue(makeIssueJob({ issueNumber: 2, delivery: "d2" }));
+  const waiter = (await store.lease("waiter-setup", 60_000, new Date(T0), WORKER_JOB_KINDS))!;
+  const refused = await store.admitIssueWork({
+    jobId: waiter.id,
+    jobKey: waiter.jobKey,
+    owner: "kirmanak",
+    repo: "demo",
+    issueNumber: 2,
+    limits: { maxOpenPrs: 1, maxNewIssuesPerDay: null },
+    modelRunLimit: null,
+    now: new Date(T0),
+    readOpenPulls: async () => ({ openJumiPullCount: 1, existingIssueWork: false }),
+  });
+  if (refused.status !== "wait" || !refused.wakeToken) throw new Error("waiter did not wait");
+  const marker = encodeLimitWaitMarker({
+    limitName: "MAX_OPEN_PRS_PER_REPO",
+    dueAtMs: T0 + MODEL_RUN_WINDOW_MS,
+    parkedAtMs: T0,
+    carriedError: null,
+  });
+  await store.parkModelRunWait(waiter.id, "waiter-setup", marker, new Date(T0 + MODEL_RUN_WINDOW_MS), new Date(T0), {
+    issueWorkWakeToken: refused.wakeToken,
+  });
+  await store.releaseLease(holder.id, "holder-setup");
+  return { holder, waiter };
 }
 
 function makeTicker(
@@ -1770,5 +1808,169 @@ describe("follow-up issue work limit cases", () => {
     const woken = (await store.get(row.id))!;
     expect(woken.state).toBe("queued");
     expect(woken.leasedUntil).toBeLessThanOrEqual(Date.now());
+  });
+
+  test("a pre-model GitHub rate-limit requeue releases the fresh place, wakes a waiter and resumes cleanly", async () => {
+    await withWorkspace(async (home) => {
+      const store = new MemoryReviewJobStore();
+      const api = workerApi({ pulls: async () => [] });
+      const { holder, waiter } = await seedPreModelHolderAndWaiter(store);
+      const nowMs = T0 + 100;
+      const wait = new GithubRateLimitWaitError({
+        action: "requeue",
+        count: 1,
+        firstHitAt: nowMs,
+        backoffMs: 60_000,
+        marker: encodeGithubRateLimitMarker(1, nowMs, nowMs + 60_000),
+        resetAtMs: nowMs + 60_000,
+        budgetRemainingMs: 600_000,
+      });
+      await processWorkerTick(
+        store,
+        makeWorkerConfig({ home, maxOpenPrsPerRepo: 1 }),
+        api,
+        "worker-1",
+        {
+          now: () => nowMs,
+          implement: (async () => {
+            await ensureIssueWorkAdmission();
+            throw wait;
+          }) as never,
+        },
+        () => {}
+      );
+      const requeued = (await store.get(holder.id))!;
+      expect(requeued.state).toBe("queued");
+      expect(isGithubRateLimitWaitMarker(requeued.error)).toBe(true);
+      expect(store.modelRuns).toHaveLength(0);
+      expect(store.issueWorkPlaces).toHaveLength(0);
+      expect((await store.get(waiter.id))?.leasedUntil).toBeLessThanOrEqual(nowMs);
+
+      const resumed: number[] = [];
+      await processWorkerTick(
+        store,
+        makeWorkerConfig({ home, maxOpenPrsPerRepo: 1 }),
+        api,
+        "worker-2",
+        {
+          now: () => nowMs + 60_100,
+          implement: (async (opts: { job: { issueNumber: number } }) => {
+            await ensureIssueWorkAdmission();
+            await beforeModelRun();
+            resumed.push(opts.job.issueNumber);
+            return { status: "skipped", reason: "done" };
+          }) as never,
+        },
+        () => {}
+      );
+      expect(resumed).toEqual([1]);
+      expect((await store.get(holder.id))?.state).toBe("skipped");
+      expect(store.modelRuns).toHaveLength(1);
+      expect(store.modelRuns[0]?.jobId).toBe(holder.id);
+      expect(store.modelRuns[0]?.newIssueStart).toBe(true);
+      expect(store.issueWorkPlaces).toHaveLength(0);
+    });
+  });
+
+  test("a pre-model infra requeue releases the fresh place and wakes a waiter", async () => {
+    await withWorkspace(async (home) => {
+      const store = new MemoryReviewJobStore();
+      const api = workerApi({ pulls: async () => [] });
+      const { holder, waiter } = await seedPreModelHolderAndWaiter(store);
+      const nowMs = T0 + 100;
+      await processWorkerTick(
+        store,
+        makeWorkerConfig({ home, maxOpenPrsPerRepo: 1 }),
+        api,
+        "worker-1",
+        {
+          now: () => nowMs,
+          implement: (async () => {
+            await ensureIssueWorkAdmission();
+            throw new EngineFailedError("spawn opencode ENOENT", true);
+          }) as never,
+        },
+        () => {}
+      );
+      const requeued = (await store.get(holder.id))!;
+      expect(requeued.state).toBe("queued");
+      expect(requeued.error?.startsWith("infra-retry:")).toBe(true);
+      expect(store.modelRuns).toHaveLength(0);
+      expect(store.issueWorkPlaces).toHaveLength(0);
+      expect((await store.get(waiter.id))?.leasedUntil).toBeLessThanOrEqual(nowMs);
+    });
+  });
+
+  test("a pre-model quota wait releases the fresh place and wakes a waiter", async () => {
+    await withWorkspace(async (home) => {
+      const store = new MemoryReviewJobStore();
+      const api = workerApi({ pulls: async () => [] });
+      const { holder, waiter } = await seedPreModelHolderAndWaiter(store);
+      const nowMs = T0 + 100;
+      const decision = {
+        action: "requeue" as const,
+        count: 1,
+        firstHitAt: nowMs,
+        backoffMs: 60_000,
+        marker: encodeQuotaWaitMarker(1, nowMs),
+        budgetRemainingMs: 600_000,
+      };
+      await processWorkerTick(
+        store,
+        makeWorkerConfig({ home, maxOpenPrsPerRepo: 1 }),
+        api,
+        "worker-1",
+        {
+          now: () => nowMs,
+          implement: (async () => {
+            await ensureIssueWorkAdmission();
+            throw new QuotaWaitError(decision);
+          }) as never,
+        },
+        () => {}
+      );
+      const requeued = (await store.get(holder.id))!;
+      expect(requeued.state).toBe("queued");
+      expect(requeued.error?.startsWith("quota-wait:")).toBe(true);
+      expect(store.modelRuns).toHaveLength(0);
+      expect(store.issueWorkPlaces).toHaveLength(0);
+      expect((await store.get(waiter.id))?.leasedUntil).toBeLessThanOrEqual(nowMs);
+    });
+  });
+
+  test("a pre-model visibility wait releases the fresh place and wakes a waiter", async () => {
+    await withWorkspace(async (home) => {
+      const store = new MemoryReviewJobStore();
+      const api = workerApi({ pulls: async () => [] });
+      const { holder, waiter } = await seedPreModelHolderAndWaiter(store);
+      const nowMs = T0 + 100;
+      const decision = decideVisibilityWait(null, nowMs, {
+        kind: "unknown",
+        causeCode: "read-403",
+        causeLabel: "repository read (403)",
+      });
+      if (decision.action !== "requeue") throw new Error("expected a visibility wait");
+      const wait = new PiVisibilityWaitError(decision);
+      await processWorkerTick(
+        store,
+        makeWorkerConfig({ home, maxOpenPrsPerRepo: 1 }),
+        api,
+        "worker-1",
+        {
+          now: () => nowMs,
+          implement: (async () => {
+            await ensureIssueWorkAdmission();
+            throw wait;
+          }) as never,
+        },
+        () => {}
+      );
+      const requeued = (await store.get(holder.id))!;
+      expect(requeued.state).toBe("queued");
+      expect(isVisibilityWaitMarker(requeued.error)).toBe(true);
+      expect(store.modelRuns).toHaveLength(0);
+      expect(store.issueWorkPlaces).toHaveLength(0);
+      expect((await store.get(waiter.id))?.leasedUntil).toBeLessThanOrEqual(nowMs);
+    });
   });
 });

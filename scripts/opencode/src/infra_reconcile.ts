@@ -369,6 +369,8 @@ export interface SettleInfraFailureOpts {
   /** Publish one saved failure; throw to trigger lease expiry and recovery. */
   publish: (saved: ReviewJobRecord, origin: InfraPublishOrigin) => Promise<void>;
   onCancelled?: (row: ReviewJobRecord, settled: boolean) => Promise<void> | void;
+  /** Release a fresh issue-work place after a confirmed requeue (pre-model limit waits). */
+  onRequeued?: () => Promise<void> | void;
   /** Re-pend a retried/released row (worker provenance; no-op for engine). */
   onRecovery?: () => Promise<void> | void;
 }
@@ -482,8 +484,10 @@ export async function settleInfraFailure(opts: SettleInfraFailureOpts): Promise<
   });
   if (outcome.status === "requeued") {
     logger(`infra-retry ${row.jobKey} backoff=${decision.backoffMs} n=${decision.count}`);
+    await opts.onRequeued?.();
     await opts.onRecovery?.();
   } else if (outcome.status === "reconciled-queued") {
+    await opts.onRequeued?.();
     await opts.onRecovery?.();
   } else if (outcome.status === "saved-result") {
     await publishInfraFailureWithRecovery(opts, outcome.row, "saved-result");
