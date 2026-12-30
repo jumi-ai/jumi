@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { MAX_API_KEY_USD_PER_MONTH_ENV } from "../../src/api_key_spend.ts";
@@ -10,6 +10,7 @@ import { prepareQuotaRuntime } from "../../src/quota_ledger.ts";
 import type { ReviewJobStore } from "../../src/review_jobs.ts";
 import type { NamedRunner } from "../../src/runners.ts";
 import type { QuotaAccount, QuotaReading } from "../../src/subscription_quota.ts";
+import { resetTokenMetricsForTests } from "../../src/token_metrics.ts";
 import { processWorkerTick } from "../../src/worker.ts";
 import { makeIssueApi } from "../fakes/forge.ts";
 import { makeIssueJob, makeWorkerConfig } from "../fixtures.ts";
@@ -315,6 +316,13 @@ export function describeApiKeyCreditRefusalScenarios(
   hooks: ApiKeyCreditRefusalHooks = {}
 ): void {
   describe(name, () => {
+    // runClaude records process-wide token metrics; clear them after every
+    // scenario (Bun runs afterEach even when the test fails) so no counters
+    // leak into whichever test file runs next in this shared process.
+    afterEach(() => {
+      resetTokenMetricsForTests();
+    });
+
     test("ten qualifying refusals leave $0 and ten counted starts; a same-month $2.50 run leaves $2.50", async () => {
       const store = await makeStore();
       const refuseScript = claudeScript([billingAssistant(), zeroResult()], { uniqueSession: true });
