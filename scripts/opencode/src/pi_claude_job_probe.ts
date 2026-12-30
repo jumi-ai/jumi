@@ -207,7 +207,15 @@ function promptText(body: Record<string, unknown>): string {
   const messages = Array.isArray(body.messages) ? body.messages : [];
   const texts: string[] = [];
   for (const message of messages) {
-    if (!isRecord(message) || !Array.isArray(message.content)) continue;
+    if (!isRecord(message)) continue;
+    // Claude Code sends plain-string content when the fresh turn cwd is not
+    // inside a git repository (no gitStatus system-reminder), and block
+    // arrays when it attaches that context. Accept both shapes.
+    if (typeof message.content === "string") {
+      texts.push(message.content);
+      continue;
+    }
+    if (!Array.isArray(message.content)) continue;
     for (const block of message.content) {
       if (isRecord(block) && block.type === "text" && typeof block.text === "string") texts.push(block.text);
     }
