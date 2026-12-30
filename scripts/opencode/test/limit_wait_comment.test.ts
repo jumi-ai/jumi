@@ -987,4 +987,96 @@ describe("limit wait comment ledger claims and retries", () => {
       expect(forge.calls()).toEqual({ find: 3, create: 1, update: 2 });
     });
   });
+
+  test("an expired claim's late older edit cannot overwrite the newer confirmed body and the next pass restores it", async () => {
+    await withDirs(async (home, workdir) => {
+      const store = new MemoryReviewJobStore();
+      const forge = statefulComments();
+      await store.enqueueIssue(
+        makeIssueJob({ issueNumber: 12, prNumber: 50, mode: "follow-up", headSha: "headsha", delivery: "f1" })
+      );
+      await tick(store, forge.api, home, workdir, {
+        now: T0,
+        extras: throwing(
+          "followUp",
+          new ModelRunLimitWaitError({
+            limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+            limit: 1,
+            dueAtMs: T0 + DAY,
+          })
+        ),
+      });
+      const olderRow = store.rows.find((row) => row.delivery === "f1")!;
+      olderRow.error = encodeLimitWaitMarker({
+        limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+        limit: 1,
+        dueAtMs: T0 + 2 * DAY,
+        parkedAtMs: T0,
+        carriedError: null,
+      });
+      const gate = deferredGate();
+      forge.state.updateGates.push(gate.promise);
+      const older = reconcileLimitWaitCommentForRow({
+        store,
+        api: forge.api,
+        botUsername: "jumi",
+        row: olderRow,
+        nowMs: T0 + 1_000,
+      });
+      await waitFor(() => forge.calls().update === 1, "the older edit to start");
+
+      await store.enqueueIssue(
+        makeIssueJob({ issueNumber: 13, prNumber: 50, mode: "conflict", headSha: "headsha2", delivery: "c1" })
+      );
+      const newerRow = store.rows.find((row) => row.delivery === "c1")!;
+      newerRow.error = encodeLimitWaitMarker({
+        limitName: MAX_QUOTA_PERCENT_WEEKLY_ENV,
+        limit: 80,
+        dueAtMs: T0 + 4 * DAY,
+        parkedAtMs: T0 + 2_000,
+        carriedError: null,
+      });
+      // The older claim expires while its edit is in flight; the newer wait claims and confirms.
+      const newerNow = T0 + 1_000 + 2 * 60_000 + 1;
+      await reconcileLimitWaitCommentForRow({
+        store,
+        api: forge.api,
+        botUsername: "jumi",
+        row: newerRow,
+        nowMs: newerNow,
+      });
+      expect(forge.comments[0]!.body).toContain("conflict resolution task");
+      expect(forge.comments[0]!.body).toContain("weekly subscription use");
+      expect(forge.stats()).toEqual({ creates: 1, edits: 1 });
+      const newerConfirmed = await store.limitWaitNotices.get("kirmanak", "demo", 50);
+      expect(newerConfirmed?.body).toContain("weekly subscription use");
+      expect(newerConfirmed?.waitRowId).toBe(newerRow.id);
+
+      gate.release();
+      await older;
+      expect(forge.comments[0]!.body).toContain("follow-up task");
+      const afterLate = await store.limitWaitNotices.get("kirmanak", "demo", 50);
+      expect(afterLate?.body).toContain("weekly subscription use");
+      expect(afterLate?.body).not.toContain("follow-up task");
+      expect(afterLate?.waitRowId).toBe(newerRow.id);
+      expect(afterLate?.needsCheck).toBe(true);
+
+      // The next pass notices the late overwrite and shows the newest wait again.
+      await reconcileLimitWaitCommentForRow({
+        store,
+        api: forge.api,
+        botUsername: "jumi",
+        row: newerRow,
+        nowMs: newerNow + 1_000,
+      });
+      expect(forge.comments.filter((c) => c.index === 50)).toHaveLength(1);
+      expect(forge.comments[0]!.body).toContain("conflict resolution task");
+      expect(forge.comments[0]!.body).toContain("weekly subscription use");
+      expect(forge.comments[0]!.body).not.toContain("follow-up task");
+      const final = await store.limitWaitNotices.get("kirmanak", "demo", 50);
+      expect(final?.body).toBe(forge.comments[0]!.body);
+      expect(final?.waitRowId).toBe(newerRow.id);
+      expect(final?.needsCheck).toBe(false);
+    });
+  });
 });

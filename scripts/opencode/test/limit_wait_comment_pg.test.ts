@@ -238,4 +238,93 @@ describePg("Pg limit wait comments against real postgres", () => {
     expect(notice?.waitRowId).toBe(newerId);
     expect(forge.calls()).toEqual({ find: 3, create: 1, update: 2 });
   });
+
+  test("an expired claim's late older edit cannot overwrite the newer confirmed body and the next pass restores it", async () => {
+    const forge = statefulLimitWaitComments();
+    await store.enqueueIssue(
+      makeIssueJob({ issueNumber: 12, prNumber: 50, mode: "follow-up", headSha: "headsha", delivery: "f1" })
+    );
+    const olderId = await rowIdByDelivery("f1");
+    await setRowError(
+      olderId,
+      encodeLimitWaitMarker({
+        limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+        limit: 1,
+        dueAtMs: T0 + DAY,
+        parkedAtMs: T0,
+        carriedError: null,
+      })
+    );
+    const target = { owner: "kirmanak", repo: "demo", number: 50 };
+    await reconcileLimitWaitComment({ store, api: forge.api, botUsername: "jumi", target, nowMs: T0 });
+    expect(forge.comments[0]!.body).toContain("follow-up task");
+
+    await setRowError(
+      olderId,
+      encodeLimitWaitMarker({
+        limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+        limit: 1,
+        dueAtMs: T0 + 2 * DAY,
+        parkedAtMs: T0,
+        carriedError: null,
+      })
+    );
+    const gate = deferredGate();
+    forge.state.updateGates.push(gate.promise);
+    const older = reconcileLimitWaitComment({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      target,
+      nowMs: T0 + 1_000,
+    });
+    await waitFor(() => forge.calls().update === 1, "the older edit to start");
+
+    await store.enqueueIssue(
+      makeIssueJob({ issueNumber: 13, prNumber: 50, mode: "conflict", headSha: "headsha2", delivery: "c1" })
+    );
+    const newerId = await rowIdByDelivery("c1");
+    await setRowError(
+      newerId,
+      encodeLimitWaitMarker({
+        limitName: MAX_QUOTA_PERCENT_WEEKLY_ENV,
+        limit: 80,
+        dueAtMs: T0 + 4 * DAY,
+        parkedAtMs: T0 + 2_000,
+        carriedError: null,
+      })
+    );
+    const newerNow = T0 + 1_000 + 2 * 60_000 + 1;
+    await reconcileLimitWaitComment({ store, api: forge.api, botUsername: "jumi", target, nowMs: newerNow });
+    expect(forge.comments[0]!.body).toContain("conflict resolution task");
+    expect(forge.comments[0]!.body).toContain("weekly subscription use");
+    const newerConfirmed = await store.limitWaitNotices.get("kirmanak", "demo", 50);
+    expect(newerConfirmed?.body).toContain("weekly subscription use");
+    expect(newerConfirmed?.waitRowId).toBe(newerId);
+
+    gate.release();
+    await older;
+    expect(forge.comments[0]!.body).toContain("follow-up task");
+    const afterLate = await store.limitWaitNotices.get("kirmanak", "demo", 50);
+    expect(afterLate?.body).toContain("weekly subscription use");
+    expect(afterLate?.body).not.toContain("follow-up task");
+    expect(afterLate?.waitRowId).toBe(newerId);
+    expect(afterLate?.needsCheck).toBe(true);
+
+    await reconcileLimitWaitComment({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      target,
+      nowMs: newerNow + 1_000,
+    });
+    expect(forge.comments.filter((c) => c.index === 50)).toHaveLength(1);
+    expect(forge.comments[0]!.body).toContain("conflict resolution task");
+    expect(forge.comments[0]!.body).toContain("weekly subscription use");
+    expect(forge.comments[0]!.body).not.toContain("follow-up task");
+    const final = await store.limitWaitNotices.get("kirmanak", "demo", 50);
+    expect(final?.body).toBe(forge.comments[0]!.body);
+    expect(final?.waitRowId).toBe(newerId);
+    expect(final?.needsCheck).toBe(false);
+  });
 });

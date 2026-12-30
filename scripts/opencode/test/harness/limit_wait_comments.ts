@@ -16,6 +16,8 @@ interface LimitWaitCommentState {
   findGate: Promise<void> | null;
   /** When set, the next update waits for the gate before answering. */
   updateGate: Promise<void> | null;
+  /** One-shot gates consumed by the next updates in order. */
+  updateGates: Promise<void>[];
 }
 
 /** Stateful fake forge comment API shared by the memory and PostgreSQL comment tests. */
@@ -29,6 +31,7 @@ export function statefulLimitWaitComments(
     failUpdate: false,
     findGate: null,
     updateGate: null,
+    updateGates: [],
   };
   const calls = { find: 0, create: 0, update: 0 };
   let nextId = 1;
@@ -60,7 +63,8 @@ export function statefulLimitWaitComments(
     },
     updateIssueComment: async (_owner, _repo, commentId, body) => {
       calls.update++;
-      if (state.updateGate) await state.updateGate;
+      const gate = state.updateGates.shift() ?? state.updateGate;
+      if (gate) await gate;
       if (state.failUpdate) throw new Error("forge unavailable");
       edits++;
       const found = comments.find((c) => c.id === commentId);
