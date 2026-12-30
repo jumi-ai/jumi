@@ -23,6 +23,7 @@ import {
   DefaultResourceLoader,
   type ResourceLoader,
   SettingsManager,
+  type Skill,
 } from "@earendil-works/pi-coding-agent";
 import { PI_PROVIDER_RETRY } from "./pi_profiles.ts";
 
@@ -46,9 +47,15 @@ function createPiCodemodeFactory(): ReturnType<typeof createCodemodeExtension> {
  * never executable configuration. The loader's own cwd/agentDir never grant
  * the session filesystem access: the session cwd/agentDir are passed to
  * `createAgentSession`, and `noExtensions`/`noSkills`/etc. disable all
- * discovery, so dummy values here cannot widen the loadout.
+ * discovery, so dummy values here cannot widen the loadout. Verified
+ * deployment skill-pack listings (reviews and workers, jumi#1522/#1609) ride the
+ * `skillsOverride`/`getSkills` surface Pi formats into its system prompt;
+ * discovery stays off and no other caller passes them.
  */
-export function createTrustedPiLoaderWithCodemode(systemPrompt: string): ResourceLoader {
+export function createTrustedPiLoaderWithCodemode(
+  systemPrompt: string,
+  verifiedSkills?: readonly Skill[]
+): ResourceLoader {
   const settings = SettingsManager.inMemory({
     compaction: { enabled: false },
     retry: { enabled: false, provider: { ...PI_PROVIDER_RETRY } },
@@ -69,7 +76,7 @@ export function createTrustedPiLoaderWithCodemode(systemPrompt: string): Resourc
     noContextFiles: true,
     systemPromptOverride: () => systemPrompt,
     appendSystemPromptOverride: () => [],
-    skillsOverride: () => ({ skills: [], diagnostics: [] }) as never,
+    skillsOverride: () => ({ skills: [...(verifiedSkills ?? [])], diagnostics: [] }) as never,
     promptsOverride: () => ({ prompts: [], diagnostics: [] }) as never,
     themesOverride: () => ({ themes: [], diagnostics: [] }) as never,
     agentsFilesOverride: () => ({ agentsFiles: [] }) as never,
@@ -82,9 +89,13 @@ export function createTrustedPiLoaderWithCodemode(systemPrompt: string): Resourc
     getSystemPrompt: () => string | undefined;
   };
   const getSystemPrompt = loader.getSystemPrompt.bind(loader);
+  const getSkills = loader.getSkills.bind(loader);
   return {
     getExtensions: loader.getExtensions.bind(loader),
-    getSkills: loader.getSkills.bind(loader),
+    getSkills: () =>
+      verifiedSkills && verifiedSkills.length > 0
+        ? { skills: verifiedSkills.map((skill) => ({ ...skill })), diagnostics: [] }
+        : getSkills(),
     getPrompts: loader.getPrompts.bind(loader),
     getThemes: loader.getThemes.bind(loader),
     getAgentsFiles: loader.getAgentsFiles.bind(loader),

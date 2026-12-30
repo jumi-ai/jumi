@@ -334,6 +334,11 @@ export function loadConfig(env: Env = process.env): ServiceConfig {
   // the contract gate sees the optional key. Never read in legacy mode.
   void optionalEnv(resolved, "JUMI_PI_PROFILES_FILE");
   void optionalEnv(resolved, "JUMI_PI_WRITER_REVIEW_ROUTING");
+  // Deployment-owned Pi skill-pack catalog (`src/pi_skill_packs.ts`); read
+  // here so the contract gate sees the optional key for reviewer, worker, and
+  // one-shot job env. Runtime reads it via `loadPiDeployment`; unset keeps
+  // reviews and workers unchanged.
+  void optionalEnv(resolved, "JUMI_PI_SKILL_PACKS_FILE");
   // Mounted Sol bearer file (`src/pi_sol.ts`): the published Secret must mount
   // outside the Pi shell sandbox readable roots. Read here so the contract
   // gate sees the optional key; the sandbox check runs at Pi session startup.

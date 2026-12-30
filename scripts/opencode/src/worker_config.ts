@@ -223,6 +223,10 @@ export function loadWorkerConfig(env: Env = process.env, opts: { requireWebhookS
   // the contract gate sees the optional key. Never read in legacy mode.
   void optionalEnv(resolved, "JUMI_PI_PROFILES_FILE");
   void optionalEnv(resolved, "JUMI_PI_WRITER_REVIEW_ROUTING");
+  // Deployment-owned Pi skill-pack catalog (`src/pi_skill_packs.ts`); read
+  // here so the contract gate sees the optional worker key. Runtime reads it
+  // via `loadPiDeployment`; unset keeps workers unchanged.
+  void optionalEnv(resolved, "JUMI_PI_SKILL_PACKS_FILE");
   // Mounted Sol bearer file (`src/pi_sol.ts`): must mount outside the Pi shell
   // sandbox readable roots. Read here so the contract gate sees the key.
   void optionalEnv(resolved, "CHATGPT_OSS_ACCESS_FILE");

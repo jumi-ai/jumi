@@ -161,24 +161,19 @@ async function conflictLatchStore(opts: {
 }
 
 /**
- * Same-pair suppression plus stale `mergeThrow` cleanup. Returns a terminal
- * skip reason when the pinned pair was already attempted, otherwise clears a
- * stale throw record for a different pair and returns undefined.
+ * Same-pair suppression: read-only so a model-free skip needs no catalog and
+ * a later pre-inference pack failure leaves conflict accounting untouched.
+ * Returns a terminal skip reason when the pinned pair was already attempted.
  */
 async function checkPiConflictPinnedPair(opts: {
   home: string;
   owner: string;
   repo: string;
   issueNumber: number;
-  prNumber: number;
   pinned: PiConflictPinnedPair;
   skipLatches?: import("./skip_latches.ts").SkipLatchStore;
-  log?: (message: string) => void;
-  now?: () => Date;
 }): Promise<{ status: "skipped"; reason: string } | undefined> {
-  const { readConflictLatch, writeConflictLatch, isMergeThrowStale, conflictStateWithoutMergeThrow } = await import(
-    "./conflict.ts"
-  );
+  const { readConflictLatch } = await import("./conflict.ts");
   const store = await conflictLatchStore(opts);
   const key = { owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber };
   const current = await readConflictLatch(store, key);
@@ -191,16 +186,57 @@ async function checkPiConflictPinnedPair(opts: {
   ) {
     return { status: "skipped", reason: "same head and base already attempted" };
   }
-  if (isMergeThrowStale(current, pinned.headSha, pinned.baseSha)) {
-    const cleared = conflictStateWithoutMergeThrow(current, {
-      prNumber: opts.prNumber,
-      now: opts.now ?? (() => new Date()),
-    });
-    await writeConflictLatch(store, key, cleared).catch(() => {
-      throw new Error("pi conflict outcome write failed");
-    });
-  }
   return undefined;
+}
+
+/** Clear a stale `mergeThrow` from a different pair before a real attempt. */
+async function clearStalePiConflictThrow(opts: {
+  home: string;
+  owner: string;
+  repo: string;
+  issueNumber: number;
+  prNumber: number;
+  pinned: PiConflictPinnedPair;
+  skipLatches?: import("./skip_latches.ts").SkipLatchStore;
+  now?: () => Date;
+}): Promise<void> {
+  const { readConflictLatch, writeConflictLatch, isMergeThrowStale, conflictStateWithoutMergeThrow } = await import(
+    "./conflict.ts"
+  );
+  const store = await conflictLatchStore(opts);
+  const key = { owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber };
+  const current = await readConflictLatch(store, key);
+  if (!isMergeThrowStale(current, opts.pinned.headSha, opts.pinned.baseSha)) return;
+  const cleared = conflictStateWithoutMergeThrow(current, {
+    prNumber: opts.prNumber,
+    now: opts.now ?? (() => new Date()),
+  });
+  await writeConflictLatch(store, key, cleared).catch(() => {
+    throw new Error("pi conflict outcome write failed");
+  });
+}
+
+export async function clearStalePiConflictThrowForJob(
+  job: {
+    owner: string;
+    repo: string;
+    issueNumber: number;
+    prNumber?: number;
+    config: { home: string };
+    skipLatches?: import("./skip_latches.ts").SkipLatchStore;
+  },
+  pinned: PiConflictPinnedPair
+): Promise<void> {
+  if (job.prNumber === undefined) return;
+  await clearStalePiConflictThrow({
+    home: job.config.home,
+    owner: job.owner,
+    repo: job.repo,
+    issueNumber: job.issueNumber,
+    prNumber: job.prNumber,
+    pinned,
+    ...(job.skipLatches ? { skipLatches: job.skipLatches } : {}),
+  });
 }
 
 /**
@@ -473,7 +509,6 @@ export async function suppressPiConflictSamePair(
     owner: jobOpts.owner,
     repo: jobOpts.repo,
     issueNumber: jobOpts.issueNumber,
-    prNumber: jobOpts.prNumber,
     pinned,
     ...(jobOpts.skipLatches ? { skipLatches: jobOpts.skipLatches } : {}),
   });
