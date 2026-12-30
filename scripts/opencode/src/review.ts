@@ -2343,6 +2343,11 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
     }
   }
 
+  // Snapshot the whole active chain allowed by the repository before
+  // independent preference, cooldowns or quota rests narrow the attempt
+  // order. Blocked waits count runners skipped at selection from this set.
+  const activeWaitChain = effectiveChain && effectiveChain.length > 0 ? [...effectiveChain] : activeReviewChain(opts);
+
   if (opts.home || opts.skipLatches || process.env.DATABASE_URL) {
     const stuckRef = {
       home: opts.home,
@@ -2586,6 +2591,8 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
   };
   const engine = withEngineChain(contractEngine, {
     chain: effectiveChain,
+    activeChain: activeWaitChain,
+    ...(opts.failedRunner ? { failedRunner: opts.failedRunner } : {}),
     fallbackModel: effectiveFallbackModel,
     fallbackVariant: effectiveFallbackVariant,
     // Already rotated above for quota/provenance correctness; keep order here

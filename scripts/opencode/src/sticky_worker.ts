@@ -12,6 +12,7 @@ import {
   filterCooledPreservingOrder,
   type IndependentReviewConfig,
   type NamedRunner,
+  orderChainForRetry,
   resolveRunnerSelection,
   rotateChainForStart,
 } from "./runners.ts";
@@ -190,6 +191,7 @@ export async function buildActiveWorkerEngine(input: {
   cooldownNowMs?: () => number;
   authFingerprints?: Record<string, string | undefined>;
   quotaRuntime?: QuotaRuntime;
+  failedRunner?: string | null;
   owner: string;
   repo: string;
   prNumber: number;
@@ -227,7 +229,17 @@ export async function buildActiveWorkerEngine(input: {
     ...(input.authFingerprints ? { fingerprints: input.authFingerprints } : {}),
   });
   const activeChain =
-    chosenChain && cooldownOrdering ? filterCooledPreservingOrder(chosenChain, cooldownOrdering) : chosenChain;
+    chosenChain && input.failedRunner
+      ? orderChainForRetry(
+          chosenChain,
+          selection,
+          input.runnerRandom ?? Math.random,
+          input.failedRunner,
+          cooldownOrdering
+        )
+      : chosenChain && cooldownOrdering
+        ? filterCooledPreservingOrder(chosenChain, cooldownOrdering)
+        : chosenChain;
   const activeResolution = { ...resolution, chain: activeChain };
   logStickyWorkerSelection(
     input.log,
@@ -238,6 +250,8 @@ export async function buildActiveWorkerEngine(input: {
   );
   const engine = withEngineChain(input.baseEngine, {
     chain: activeChain,
+    ...(chosenChain && chosenChain.length > 0 ? { activeChain: chosenChain } : {}),
+    ...(input.failedRunner ? { failedRunner: input.failedRunner } : {}),
     selection,
     random: () => 0,
     worktreeDirty: worktreeDirtyProbe(input.loop),

@@ -159,6 +159,8 @@ export async function beginClaimedWorktree(
   }
   const engine = withEngineChain(resolveEngine(opts, opts.fallbackEngine), {
     chain: effectiveChain,
+    ...(opts.chain && opts.chain.length > 0 ? { activeChain: opts.chain } : {}),
+    ...(opts.failedRunner ? { failedRunner: opts.failedRunner } : {}),
     fallbackModel: opts.fallbackModel,
     fallbackVariant: opts.fallbackVariant,
     selection: runnerSelection,
