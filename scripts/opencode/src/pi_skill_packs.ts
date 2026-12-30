@@ -13,9 +13,13 @@
  * catalog or mount changes never alter a running attempt, a route handoff
  * inside it, or a worker verify repair turn.
  *
- * A valid pack is text only: a root `plugin.json` (Agent Plugins 1.0.0
- * manifest subset, no hooks/MCP/scripts), an optional root `LICENSE`, and
- * `skills/<name>/SKILL.md` files with Markdown references beside them.
+ * A valid pack is text only: a root `plugin.json` validated offline
+ * against the Agent Plugins 1.0.0 schema (only `$schema` and `name` are
+ * required; unknown keys such as `skills`, hooks, MCP servers, and
+ * scripts are rejected, and an `extensions` object is accepted but inert),
+ * an optional root `LICENSE`, and `skills/<name>/SKILL.md` files with
+ * Markdown references beside them. Skill frontmatter values take the
+ * meaning the installed Pi SDK parser gives them.
  * Kubernetes ConfigMap projections (file and directory links into the
  * `..data` timestamp storage) are read as their logical files; the backing
  * storage itself is never a logical file. The SHA-256 pin covers every
@@ -30,6 +34,7 @@
 import { createHash } from "node:crypto";
 import { lstat, readdir, readFile, readlink, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, resolve, sep } from "node:path";
+import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 
 /** Deployment-owned Pi skill pack catalog file. Unset leaves Pi reviews and workers unchanged. */
 export const PI_SKILL_PACKS_FILE_ENV = "JUMI_PI_SKILL_PACKS_FILE" as const;
@@ -47,7 +52,9 @@ const SAFE_PACK_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const SKILL_NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const REPO_PART_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 const DIGEST_RE = /^(?:sha256:)?([0-9a-fA-F]{64})$/;
-const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const MANIFEST_NAME_RE = /^[a-z0-9][a-z0-9._-]*$/;
+const SEMVER_RE =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
 const TIMESTAMP_DIR_RE = /^\.\.\d/;
 
 /** Terminal skill-pack failure with a safe, publishable message. */
@@ -234,59 +241,58 @@ function decodeUtf8(bytes: Buffer, fail: (reason: string) => PiSkillPackError): 
   }
 }
 
-function unquoteYamlScalar(value: string, fail: (reason: string) => PiSkillPackError): string {
-  const trimmed = value.trim();
-  if (trimmed.startsWith('"')) {
-    try {
-      const parsed: unknown = JSON.parse(trimmed);
-      if (typeof parsed !== "string") throw new Error("not a string");
-      return parsed;
-    } catch {
-      throw fail("invalid skill frontmatter");
-    }
-  }
-  if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) {
-    return trimmed.slice(1, -1).replace(/''/g, "'");
-  }
-  const comment = trimmed.indexOf(" #");
-  return (comment >= 0 ? trimmed.slice(0, comment) : trimmed).trim();
+/**
+ * Whether the text carries the delimited frontmatter block Pi's parser
+ * extracts: after BOM removal and newline normalization it must start
+ * with `---` and contain a following `\n---`. Mirrors the delimiter
+ * detection of the installed SDK's own frontmatter extractor; the SDK
+ * parser below decides every value.
+ */
+function hasDelimitedFrontmatter(text: string): boolean {
+  const stripped = text.startsWith("\uFEFF") ? text.slice(1) : text;
+  const normalized = stripped.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  return normalized.startsWith("---") && normalized.indexOf("\n---", 3) !== -1;
 }
 
-/** Flat frontmatter subset: scalar `key: value` lines plus continuations. */
-function parseSkillFrontmatter(text: string, fail: (reason: string) => PiSkillPackError): Record<string, string> {
-  const body = text.startsWith("\uFEFF") ? text.slice(1) : text;
-  const lines = body.split(/\r\n|\r|\n/);
-  if ((lines[0] ?? "").trimEnd() !== "---") throw fail("invalid skill frontmatter");
-  const end = lines.findIndex((line, index) => index > 0 && line.trimEnd() === "---");
-  if (end === -1) throw fail("invalid skill frontmatter");
-  const out: Record<string, string> = {};
-  let lastKey: string | null = null;
-  for (const line of lines.slice(1, end)) {
-    if (!line.trim() || line.trimStart().startsWith("#")) continue;
-    if (/^[ \t]/.test(line)) {
-      if (!lastKey) throw fail("invalid skill frontmatter");
-      const extra = unquoteYamlScalar(line.trim(), fail);
-      out[lastKey] = `${out[lastKey]} ${extra}`.trim();
-      continue;
-    }
-    const match = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line);
-    if (!match?.[1]) throw fail("invalid skill frontmatter");
-    if (match[1] in out) throw fail("invalid skill frontmatter");
-    lastKey = match[1];
-    out[lastKey] = unquoteYamlScalar(match[2] ?? "", fail);
+/**
+ * Parse SKILL.md frontmatter with the installed Pi SDK parser so folded
+ * and literal text, quoted scalars, tags, aliases, BOMs, and CRLF mean
+ * exactly what Pi gives them. The YAML logger the SDK parser uses
+ * reports warnings through `process.emitWarning` (or `console.warn`),
+ * which prints the source line to stderr; muffle both for this
+ * synchronous call so parser text never reaches stderr, and any parse
+ * failure surfaces only as the fixed safe reason.
+ */
+function parseSkillFrontmatter(text: string, fail: (reason: string) => PiSkillPackError): Record<string, unknown> {
+  if (!hasDelimitedFrontmatter(text)) throw fail("invalid skill frontmatter");
+  const originalEmitWarning = process.emitWarning;
+  const originalWarn = console.warn;
+  process.emitWarning = (() => {}) as typeof process.emitWarning;
+  console.warn = () => {};
+  let frontmatter: unknown;
+  try {
+    frontmatter = parseFrontmatter(text).frontmatter;
+  } catch {
+    throw fail("invalid skill frontmatter");
+  } finally {
+    process.emitWarning = originalEmitWarning;
+    console.warn = originalWarn;
   }
-  return out;
+  if (!isRecord(frontmatter)) throw fail("invalid skill frontmatter");
+  return frontmatter;
 }
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
-function validatePluginManifest(
-  parsed: unknown,
-  skillNames: ReadonlySet<string>,
-  fail: (reason: string) => PiSkillPackError
-): void {
+/**
+ * Validate `plugin.json` offline against the Agent Plugins 1.0.0 schema:
+ * only `$schema` and `name` are required, every other schema field is
+ * optional, unknown keys are rejected, and `extensions` — an object
+ * whose entries are objects — is accepted but has no effect here.
+ */
+function validatePluginManifest(parsed: unknown, fail: (reason: string) => PiSkillPackError): void {
   const invalid = (): never => {
     throw fail("invalid plugin.json");
   };
@@ -302,26 +308,25 @@ function validatePluginManifest(
     "homepage",
     "repository",
     "keywords",
-    "skills",
+    "extensions",
   ]);
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) invalid();
   }
-  if ("$schema" in record && record.$schema !== AGENT_PLUGINS_SCHEMA) invalid();
-  if (!isNonEmptyString(record.name) || record.name.length > 64 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(record.name)) {
+  if (record.$schema !== AGENT_PLUGINS_SCHEMA) invalid();
+  if (typeof record.name !== "string" || record.name.length > 64 || !MANIFEST_NAME_RE.test(record.name)) {
     invalid();
   }
-  if (!isNonEmptyString(record.version) || !SEMVER_RE.test(record.version)) invalid();
-  if (!isNonEmptyString(record.description)) invalid();
+  if ("version" in record && (typeof record.version !== "string" || !SEMVER_RE.test(record.version))) invalid();
+  if ("description" in record && !isNonEmptyString(record.description)) invalid();
   if ("author" in record) {
     const author = record.author;
-    if (typeof author === "string") {
-      if (!author.trim()) invalid();
-    } else if (isRecord(author)) {
-      if (!isNonEmptyString(author.name)) invalid();
+    if (isRecord(author)) {
+      // Every author field is optional in the schema, so `{}` is valid;
+      // any field that is present must be a nonempty string.
       for (const key of Object.keys(author)) {
         if (!["name", "email", "url"].includes(key)) invalid();
-        if (key !== "name" && author[key] !== undefined && !isNonEmptyString(author[key])) invalid();
+        if (!isNonEmptyString(author[key])) invalid();
       }
     } else invalid();
   }
@@ -345,20 +350,13 @@ function validatePluginManifest(
     const keywords = record.keywords;
     if (!Array.isArray(keywords) || keywords.some((keyword) => !isNonEmptyString(keyword))) invalid();
   }
-  if ("skills" in record) {
-    const pointsToSkills = (point: unknown): boolean => {
-      if (typeof point !== "string") return false;
-      const normalized = point.replace(/^\.\//, "").replace(/\/+$/, "");
-      if (normalized === "skills") return true;
-      const match = /^skills\/([^/]+)$/.exec(normalized);
-      return match?.[1] !== undefined && skillNames.has(match[1]);
-    };
-    const declared = record.skills;
-    if (typeof declared === "string") {
-      if (!pointsToSkills(declared)) invalid();
-    } else if (!Array.isArray(declared) || declared.length === 0 || declared.some((point) => !pointsToSkills(point))) {
-      invalid();
-    }
+  if ("extensions" in record) {
+    const extensions = record.extensions;
+    if (isRecord(extensions)) {
+      for (const value of Object.values(extensions)) {
+        if (!isRecord(value)) invalid();
+      }
+    } else invalid();
   }
 }
 
@@ -499,6 +497,8 @@ async function loadVerifiedPack(
   if (skillNames.size === 0) throw fail("no skills in pack");
 
   const texts = new Map<string, string>();
+  // The Markdown size limit is enforced here, before the manifest or any
+  // frontmatter is parsed below.
   for (const rel of [...files.keys()].sort()) {
     const text = decodeUtf8(files.get(rel)!, fail);
     if (rel.endsWith(".md")) {
@@ -515,20 +515,21 @@ async function loadVerifiedPack(
   } catch {
     throw fail("invalid plugin.json");
   }
-  validatePluginManifest(manifest, skillNames, fail);
+  validatePluginManifest(manifest, fail);
 
   const skills: PiSkillPackSkillListing[] = [];
   for (const skillName of [...skillNames].sort()) {
     if (skillName.length > 64 || !SKILL_NAME_RE.test(skillName)) throw fail("invalid skill name");
     const rel = `skills/${skillName}/SKILL.md`;
     const frontmatter = parseSkillFrontmatter(texts.get(rel)!, fail);
-    if (frontmatter.name !== skillName) throw fail("skill name mismatch");
-    if (!frontmatter.description?.trim()) throw fail("missing skill description");
-    const disable = (frontmatter["disable-model-invocation"] ?? "").trim().toLowerCase();
-    if (disable === "true") throw fail("model invocation disabled");
+    if (typeof frontmatter.name !== "string" || frontmatter.name !== skillName) throw fail("skill name mismatch");
+    const description = frontmatter.description;
+    if (typeof description !== "string" || !description.trim()) throw fail("missing skill description");
+    if (frontmatter["disable-model-invocation"] === true) throw fail("model invocation disabled");
     skills.push({
       name: skillName,
-      description: frontmatter.description.trim(),
+      // Listed with its parsed whitespace, exactly as Pi gives it.
+      description,
       filePath: join(mount, rel),
       baseDir: join(mount, "skills", skillName),
     });

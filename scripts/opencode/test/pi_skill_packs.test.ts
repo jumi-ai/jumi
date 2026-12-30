@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import {
   loadPiSkillPacksForRepo,
   PI_SKILL_PACK_MAX_MARKDOWN_UNITS,
@@ -18,7 +19,6 @@ const PLUGIN = {
   version: "1.2.3",
   description: "Approved review guidance",
   license: "Apache-2.0",
-  skills: "./skills",
 };
 
 function skillText(name: string, description: string, body = "APPROVED-BODY\n"): string {
@@ -370,35 +370,127 @@ describe("pi skill pack contents", () => {
     return loadSingle(catalog);
   }
 
-  test("missing and invalid plugin.json manifests fail", async () => {
+  test("plugin.json validates against the Agent Plugins 1.0.0 schema field by field", async () => {
     await withTempDirs(["jumi-packs-"], async (root) => {
       const noManifest = standardFiles();
       delete noManifest["plugin.json"];
       await expectPackError(loadWith(root!, noManifest), "missing plugin.json");
       const invalidJson = { ...standardFiles(), "plugin.json": `{oops ${SECRET}` };
       await expectPackError(loadWith(root!, invalidJson), "invalid plugin.json");
-      const variants: Array<Record<string, unknown>> = [
+      const withManifest = (manifest: unknown) => ({
+        ...standardFiles(),
+        "plugin.json": `${JSON.stringify(manifest)}\n`,
+      });
+      // The minimal manifest — only the two fields the schema requires — loads.
+      const minimal = { $schema: PLUGIN.$schema, name: "minimal-pack" };
+      expect(await loadWith(root!, withManifest(minimal))).toHaveLength(1);
+      // Every other schema field, changed one at a time from the minimal
+      // manifest, loads with a well-typed value. `extensions` entries are
+      // objects and are inert: their contents are never consulted.
+      const validOptionals: Array<Record<string, unknown>> = [
+        { version: "1.2.3" },
+        { version: "1.2.3-alpha.1+build.5" },
+        { description: "Approved guidance" },
+        { author: { name: "Ada", email: "ada@example.com", url: "https://example.com/ada" } },
+        { author: { email: "ada@example.com" } },
+        { author: {} },
+        { license: "Apache-2.0" },
+        { homepage: "https://example.com/pack" },
+        { repository: "https://github.com/acme/pack" },
+        { repository: { type: "git", url: "https://github.com/acme/pack.git", directory: "packs/approved" } },
+        { keywords: ["review", "guidance"] },
+        { keywords: [] },
+        { extensions: {} },
+        { extensions: { "code-mode": {} } },
+        { extensions: { "code-mode": { path: "./extensions/code-mode.ts", settings: { anything: [1, true] } } } },
+        { name: "a".repeat(64) },
+        { name: "a" },
+        { name: "pack_name.v2-x" },
+      ];
+      for (const optional of validOptionals) {
+        expect(
+          await loadWith(root!, withManifest({ ...minimal, name: "approved-guidance", ...optional }))
+        ).toHaveLength(1);
+      }
+      // One field at a time from a valid manifest: wrong types, empty
+      // optional strings, name limits and pattern, non-semver versions,
+      // non-object extensions entries, and unknown keys all fail.
+      const without = (key: string) => {
+        const manifest: Record<string, unknown> = { ...PLUGIN };
+        delete manifest[key];
+        return manifest;
+      };
+      const invalid: Array<Record<string, unknown>> = [
+        without("$schema"),
+        without("name"),
+        { ...PLUGIN, $schema: "https://example.invalid/schema.json" },
+        { ...PLUGIN, $schema: 42 },
+        { ...PLUGIN, $schema: null },
         { ...PLUGIN, name: "" },
+        { ...PLUGIN, name: "a".repeat(65) },
+        { ...PLUGIN, name: "Approved-Guidance" },
+        { ...PLUGIN, name: "-leading" },
+        { ...PLUGIN, name: ".leading" },
         { ...PLUGIN, name: "bad name" },
+        { ...PLUGIN, name: "bad/name" },
+        { ...PLUGIN, name: 42 },
+        { ...PLUGIN, version: "" },
         { ...PLUGIN, version: "1.2" },
         { ...PLUGIN, version: "latest" },
-        { ...PLUGIN, description: " " },
-        { ...PLUGIN, $schema: "https://example.invalid/schema.json" },
+        { ...PLUGIN, version: "v1.2.3" },
+        { ...PLUGIN, version: "01.2.3" },
+        { ...PLUGIN, version: "1.2.3-" },
+        { ...PLUGIN, version: "1.2.3-alpha..1" },
+        { ...PLUGIN, version: 123 },
+        { ...PLUGIN, description: "" },
+        { ...PLUGIN, description: "   " },
+        { ...PLUGIN, description: 42 },
+        { ...PLUGIN, description: null },
+        { ...PLUGIN, author: { name: "" } },
+        { ...PLUGIN, author: { name: 42 } },
+        { ...PLUGIN, author: { email: "" } },
+        { ...PLUGIN, author: { url: 42 } },
+        { ...PLUGIN, author: { name: "Ada", extra: "x" } },
+        { ...PLUGIN, author: "Ada" },
+        { ...PLUGIN, author: [] },
+        { ...PLUGIN, author: null },
+        { ...PLUGIN, license: "" },
+        { ...PLUGIN, license: 42 },
+        { ...PLUGIN, license: "MIT!!!" },
+        { ...PLUGIN, homepage: "" },
+        { ...PLUGIN, homepage: 42 },
+        { ...PLUGIN, repository: "" },
+        { ...PLUGIN, repository: 42 },
+        { ...PLUGIN, repository: { type: "git" } },
+        { ...PLUGIN, repository: { url: "" } },
+        { ...PLUGIN, repository: { url: "https://example.com/x", extra: 1 } },
+        { ...PLUGIN, repository: { url: 42 } },
+        { ...PLUGIN, keywords: "review" },
+        { ...PLUGIN, keywords: ["ok", ""] },
+        { ...PLUGIN, keywords: [42] },
+        { ...PLUGIN, keywords: null },
+        { ...PLUGIN, extensions: [] },
+        { ...PLUGIN, extensions: "./extensions" },
+        { ...PLUGIN, extensions: null },
+        { ...PLUGIN, extensions: 42 },
+        { ...PLUGIN, extensions: { ext: "./extensions/ext.ts" } },
+        { ...PLUGIN, extensions: { ext: 42 } },
+        { ...PLUGIN, extensions: { ext: null } },
+        { ...PLUGIN, extensions: { ext: [] } },
+        { ...PLUGIN, skills: "./skills" },
+        { ...PLUGIN, skills: ["./skills/approved-review"] },
         { ...PLUGIN, hooks: { SessionStart: [] } },
         { ...PLUGIN, mcpServers: {} },
         { ...PLUGIN, scripts: ["x"] },
-        { ...PLUGIN, unknownKey: true },
-        { ...PLUGIN, author: { email: "a@b" } },
-        { ...PLUGIN, license: "" },
-        { ...PLUGIN, keywords: ["ok", ""] },
-        { ...PLUGIN, skills: "./elsewhere" },
-        { ...PLUGIN, skills: ["./skills/missing-skill"] },
-        { ...PLUGIN, skills: [] },
+        { ...PLUGIN, interface: {} },
+        { ...PLUGIN, unknownKey: SECRET },
       ];
-      for (const manifest of variants) {
-        const files = { ...standardFiles(), "plugin.json": `${JSON.stringify(manifest)}\n` };
-        const message = await expectPackError(loadWith(root!, files), "invalid plugin.json");
+      for (const manifest of invalid) {
+        const message = await expectPackError(loadWith(root!, withManifest(manifest)), "invalid plugin.json");
         expect(message).not.toContain(SECRET);
+      }
+      for (const manifest of [[], "text", 42, null]) {
+        await expectPackError(loadWith(root!, withManifest(manifest)), "invalid plugin.json");
       }
     });
   });
@@ -431,13 +523,82 @@ describe("pi skill pack contents", () => {
     });
   });
 
-  test("skill frontmatter rules fail closed", async () => {
+  test("skill frontmatter takes the meanings Pi's parser gives them", async () => {
     await withTempDirs(["jumi-packs-"], async (root) => {
+      const withSkill = (text: string) => ({ ...standardFiles(), "skills/approved-review/SKILL.md": text });
+      const piDescription = (text: string): string =>
+        (parseFrontmatter(text).frontmatter as Record<string, unknown>).description as string;
+      // Valid forms load with the listing description Pi's parser produces,
+      // parsed whitespace included.
+      const validTexts: string[] = [
+        "---\nname: approved-review\ndescription: >-\n  Use when the\n  provider is down.\n---\nbody\n",
+        "---\nname: approved-review\ndescription: >-\n  First paragraph\n  continues here.\n\n  Second paragraph.\n---\nbody\n",
+        "---\nname: approved-review\ndescription: |-\n  line one\n  line two\n---\nbody\n",
+        "---\nname: approved-review\ndescription: |\n  line one\n  line two\n---\nbody\n",
+        `---\nname: approved-review\ndescription: "Quoted: with colon" # trailing comment\n---\nbody\n`,
+        "---\nname: approved-review\ndescription: 'It''s quoted'\n---\nbody\n",
+        "---\nname: approved-review\ndescription: first line\n  second line\n---\nbody\n",
+        "\uFEFF---\nname: approved-review\ndescription: after a byte order mark\n---\nbody\n",
+        "---\r\nname: approved-review\r\ndescription: over CRLF lines\r\n---\r\nbody\r\n",
+        "\uFEFF---\r\nname: approved-review\r\ndescription: >-\r\n  folded over CRLF\r\n---\r\nbody\r\n",
+        `---\nname: approved-review\ndescription: ok\ndisable-model-invocation: "true"\n---\nbody\n`,
+        "---\nname: approved-review\ndescription: ok\ndisable-model-invocation: yes\n---\nbody\n",
+        "---\nname: approved-review\ndescription: ok\ndisable-model-invocation: false\n---\nbody\n",
+      ];
+      for (const text of validTexts) {
+        const packs = await loadWith(root!, withSkill(text));
+        expect(packs[0]?.skills[0]?.description).toBe(piDescription(text));
+      }
+      const folded = "---\nname: approved-review\ndescription: >-\n  Use when the\n  provider is down.\n---\nbody\n";
+      expect((await loadWith(root!, withSkill(folded)))[0]?.skills[0]?.description).toBe(
+        "Use when the provider is down."
+      );
+      const bomb =
+        `---\nname: approved-review\ndescription: ok\nnote: ${SECRET}\n` +
+        "base: &b [x]\na1: &a1 [*b,*b]\na2: &a2 [*a1,*a1]\na3: &a3 [*a2,*a2]\na4: &a4 [*a3,*a3]\n" +
+        "a5: &a5 [*a4,*a4]\na6: &a6 [*a5,*a5]\na7: &a7 [*a6,*a6]\na8: &a8 [*a7,*a7]\na9: &a9 [*a8,*a8]\n" +
+        "disable-model-invocation: *a9\n---\nbody\n";
       const variants: Array<{ text: string; needle: string }> = [
         { text: "# no frontmatter\n", needle: "invalid skill frontmatter" },
         { text: "---\nname: approved-review\ndescription: x\n", needle: "invalid skill frontmatter" },
+        { text: "---\nname: approved-review\ndescription: ok\n...\nbody\n", needle: "invalid skill frontmatter" },
+        {
+          text: "# title first\n---\nname: approved-review\ndescription: ok\n---\nbody\n",
+          needle: "invalid skill frontmatter",
+        },
+        {
+          text: "\n---\nname: approved-review\ndescription: ok\n---\nbody\n",
+          needle: "invalid skill frontmatter",
+        },
+        { text: "---\n- a\n- b\n---\nbody\n", needle: "invalid skill frontmatter" },
+        { text: "---\njust text\n---\nbody\n", needle: "invalid skill frontmatter" },
+        {
+          text: `---\nname: approved-review\nname: approved-review\ndescription: ok\n---\nbody\n`,
+          needle: "invalid skill frontmatter",
+        },
+        {
+          text: `---\nname: approved-review\ndescription: ok\n\tbad: ${SECRET}\n---\nbody\n`,
+          needle: "invalid skill frontmatter",
+        },
+        { text: bomb, needle: "invalid skill frontmatter" },
         { text: skillText("other-name", "Approved"), needle: "skill name mismatch" },
+        { text: "---\nname: 42\ndescription: ok\n---\nbody\n", needle: "skill name mismatch" },
+        { text: "---\nname:\n- approved-review\ndescription: ok\n---\nbody\n", needle: "skill name mismatch" },
+        { text: "---\nname: true\ndescription: ok\n---\nbody\n", needle: "skill name mismatch" },
+        { text: "---\ndescription: ok\n---\nbody\n", needle: "skill name mismatch" },
+        { text: `---\nname: " approved-review "\ndescription: ok\n---\nbody\n`, needle: "skill name mismatch" },
         { text: `---\nname: approved-review\ndescription: "  "\n---\nbody\n`, needle: "missing skill description" },
+        { text: "---\nname: approved-review\n---\nbody\n", needle: "missing skill description" },
+        { text: "---\nname: approved-review\ndescription: 42\n---\nbody\n", needle: "missing skill description" },
+        { text: "---\nname: approved-review\ndescription: true\n---\nbody\n", needle: "missing skill description" },
+        {
+          text: "---\nname: approved-review\ndescription:\n- a\n- b\n---\nbody\n",
+          needle: "missing skill description",
+        },
+        {
+          text: "---\nname: approved-review\ndescription: >-\n---\nbody\n",
+          needle: "missing skill description",
+        },
         {
           text: `---\nname: approved-review\ndescription: ok\ndisable-model-invocation: true\n---\nbody\n`,
           needle: "model invocation disabled",
@@ -447,27 +608,45 @@ describe("pi skill pack contents", () => {
           needle: "model invocation disabled",
         },
         {
-          text: `---\nname: approved-review\nname: approved-review\ndescription: ok\n---\nbody\n`,
-          needle: "invalid skill frontmatter",
+          text: `---\nname: approved-review\ndescription: ok\ndisable-model-invocation: !!bool true\n---\nbody\n`,
+          needle: "model invocation disabled",
+        },
+        {
+          text: `---\nname: approved-review\ndescription: ok\nflag: &flag true\ndisable-model-invocation: *flag\n---\nbody\n`,
+          needle: "model invocation disabled",
         },
       ];
       for (const variant of variants) {
-        const files = { ...standardFiles(), "skills/approved-review/SKILL.md": variant.text };
-        await expectPackError(loadWith(root!, files), variant.needle);
+        const message = await expectPackError(loadWith(root!, withSkill(variant.text)), variant.needle);
+        expect(message).not.toContain(SECRET);
       }
-      // Quoted descriptions load.
-      const quoted = {
-        ...standardFiles(),
-        "skills/approved-review/SKILL.md": `---\nname: approved-review\ndescription: "Quoted: with colon"\n---\nbody\n`,
+    });
+  });
+
+  test("a frontmatter warning never reaches stderr, even when the skill loads", async () => {
+    await withTempDirs(["jumi-packs-"], async (root) => {
+      const marker = "WARNING-SOURCE-LINE-MARKER";
+      // Pi parses this successfully, but the YAML logger warns with the
+      // collection-key source line; the loader must muffle that warning.
+      const text = `---\nname: approved-review\ndescription: ok guidance\n? [${marker}]\n: value\n---\nbody\n`;
+      const seen: string[] = [];
+      const originalEmitWarning = process.emitWarning;
+      const originalWarn = console.warn;
+      process.emitWarning = ((warning: unknown) => {
+        seen.push(String(warning));
+      }) as typeof process.emitWarning;
+      console.warn = (...args: unknown[]) => {
+        seen.push(args.map((arg) => String(arg)).join(" "));
       };
-      const packs = await loadWith(root!, quoted);
-      expect(packs[0]?.skills[0]?.description).toBe("Quoted: with colon");
-      // disable-model-invocation: false is fine.
-      const enabled = {
-        ...standardFiles(),
-        "skills/approved-review/SKILL.md": `---\nname: approved-review\ndescription: ok\ndisable-model-invocation: false\n---\nbody\n`,
-      };
-      expect(await loadWith(root!, enabled)).toHaveLength(1);
+      let packs: Awaited<ReturnType<typeof loadPiSkillPacksForRepo>>;
+      try {
+        packs = await loadWith(root!, { ...standardFiles(), "skills/approved-review/SKILL.md": text });
+      } finally {
+        process.emitWarning = originalEmitWarning;
+        console.warn = originalWarn;
+      }
+      expect(packs[0]?.skills[0]?.description).toBe("ok guidance");
+      expect(seen.join("\n")).not.toContain(marker);
     });
   });
 
@@ -505,6 +684,15 @@ describe("pi skill pack contents", () => {
         "skills/approved-review/references/checklist.md": "y".repeat(8001),
       };
       await expectPackError(loadWith(root!, refOver), "markdown too large");
+      // The size check runs before any frontmatter parsing: oversize
+      // malformed YAML reports its size, never the parser's complaint.
+      const overAndMalformed = {
+        ...standardFiles(),
+        "skills/approved-review/SKILL.md":
+          `---\nname: approved-review\ndescription: ok\n\tbad: ${SECRET}\n---\n` + "x".repeat(8001),
+      };
+      expect(overAndMalformed["skills/approved-review/SKILL.md"]!.length).toBeGreaterThan(8000);
+      await expectPackError(loadWith(root!, overAndMalformed), "markdown too large");
     });
   });
 
