@@ -605,11 +605,16 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
     };
     const applyDesiredToExisting = async (
       existing: { id: number; body?: string },
-      parsed: ParsedComment,
+      parsed: ParsedComment | undefined,
       freshDesired: DesiredWait
     ): Promise<void> => {
       let desired = freshDesired;
-      if (parsed.state.ended !== true && typeof parsed.state.rowId === "number" && parsed.state.rowId > desired.rowId) {
+      if (
+        parsed &&
+        parsed.state.ended !== true &&
+        typeof parsed.state.rowId === "number" &&
+        parsed.state.rowId > desired.rowId
+      ) {
         const newer = await newerWaitState(store, target, parsed.state.rowId);
         if (newer.active) {
           // A newer wait row already owns the comment (or arrived after this
@@ -650,10 +655,10 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
     };
     const applyEndedToExisting = async (
       existing: { id: number; body?: string },
-      parsed: ParsedComment,
+      parsed: ParsedComment | undefined,
       ended: DesiredWait
     ): Promise<void> => {
-      if (opts.forceEnded !== true && parsed.state.ended !== true && typeof parsed.state.rowId === "number") {
+      if (opts.forceEnded !== true && parsed && parsed.state.ended !== true && typeof parsed.state.rowId === "number") {
         const newer = await newerWaitState(store, target, parsed.state.rowId);
         if (newer.active) {
           // A newer wait landed after this pass read the ledger: never end it.
@@ -696,63 +701,35 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
       await releaseClaim(null);
     };
     const marker = limitWaitCommentMarker(target.owner, target.repo, target.number);
-    if (desiredWait) {
+    const lookupExisting = async (): Promise<
+      | { kind: "found"; existing: { id: number; body?: string }; parsed?: ParsedComment }
+      | { kind: "missing" }
+      | { kind: "stop" }
+      | { kind: "unavailable" }
+    > => {
       if (!opts.botUsername) {
-        // Direct close/reconcile calls without the bot login can still finish
-        // the comment Jumi recorded for this target.
+        // Direct close/reconcile calls without the bot login fall back to the
+        // comment Jumi recorded for this target instead of searching.
         const commentId = record?.commentId ?? null;
-        const update = (opts.api as Partial<LimitWaitCommentApi> | undefined)?.updateIssueComment;
-        if (commentId == null || typeof update !== "function") {
-          await releaseClaim(null);
-          return;
+        if (commentId == null) return { kind: "missing" };
+        if (typeof (opts.api as Partial<LimitWaitCommentApi> | undefined)?.updateIssueComment !== "function") {
+          logger(`limit wait comment api unavailable ${label}`);
+          return { kind: "unavailable" };
         }
-        const latest = await refreshDesired();
-        if (!latest.ok) {
-          await releaseClaim(null);
-          return;
-        }
-        if (!latest.desired) {
-          const ended = endedWait(target);
-          if (!(await stillHoldingClaim())) {
-            await releaseClaim(null);
-            return;
-          }
-          try {
-            await update.call(opts.api, target.owner, target.repo, commentId, ended.body);
-          } catch (err) {
-            logger(`limit wait comment end failed ${label}: ${errorMessage(err)}`);
-            await releaseClaim(failedRetryAfter);
-            return;
-          }
-          const deleted = await deleteClaimedNotice(store, target, claimToken, logger);
-          if (!deleted && claimToken !== null) {
-            await markNoticeNeedsCheck(store, target, commentId, nowMs, logger);
-          }
-          await releaseClaim(null);
-          return;
-        }
-        desiredWait = latest.desired;
-        if (!(await stillHoldingClaim())) {
-          await releaseClaim(null);
-          return;
-        }
-        try {
-          await update.call(opts.api, target.owner, target.repo, commentId, desiredWait.body);
-        } catch (err) {
-          logger(`limit wait comment edit failed ${label}: ${errorMessage(err)}`);
-          await releaseClaim(failedRetryAfter);
-          return;
-        }
-        await confirmWritten(commentId, desiredWait);
-        await releaseClaim(null);
-        return;
+        const body = record && !record.needsCheck ? record.body : null;
+        if (body == null) return { kind: "found", existing: { id: commentId } };
+        const parsed = parseOwnedComment(body, marker);
+        return {
+          kind: "found",
+          existing: { id: commentId, body },
+          ...(parsed ? { parsed } : {}),
+        };
       }
       if (!hasCommentApi(opts.api)) {
         logger(`limit wait comment api unavailable ${label}`);
-        await releaseClaim(null);
-        return;
+        return { kind: "unavailable" };
       }
-      const lookup = await findOwnedLimitWaitComment({
+      return findOwnedLimitWaitComment({
         api: opts.api,
         target,
         botUsername: opts.botUsername,
@@ -760,8 +737,15 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
         label,
         logger,
       });
+    };
+    if (desiredWait) {
+      const lookup = await lookupExisting();
       if (lookup.kind === "stop") {
         await releaseClaim(failedRetryAfter);
+        return;
+      }
+      if (lookup.kind === "unavailable") {
+        await releaseClaim(null);
         return;
       }
       const afterFind = await refreshDesired();
@@ -782,6 +766,10 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
         await releaseClaim(null);
         return;
       }
+      if (!opts.botUsername) {
+        await releaseClaim(null);
+        return;
+      }
       desiredWait = afterFind.desired;
       if (!(await stillHoldingClaim())) {
         await releaseClaim(null);
@@ -789,7 +777,12 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
       }
       let created: unknown;
       try {
-        created = await opts.api.createIssueComment(target.owner, target.repo, target.number, desiredWait.body);
+        created = await (opts.api as LimitWaitCommentApi).createIssueComment(
+          target.owner,
+          target.repo,
+          target.number,
+          desiredWait.body
+        );
       } catch (err) {
         logger(`limit wait comment post failed ${label}: ${errorMessage(err)}`);
         await releaseClaim(failedRetryAfter);
@@ -822,52 +815,13 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
       }
     }
     const ended = endedWait(target);
-    if (!opts.botUsername) {
-      const commentId = record.commentId ?? null;
-      const update = (opts.api as Partial<LimitWaitCommentApi> | undefined)?.updateIssueComment;
-      if (commentId == null || typeof update !== "function") {
-        await releaseClaim(null);
-        return;
-      }
-      if (!(await stillHoldingClaim())) {
-        await releaseClaim(null);
-        return;
-      }
-      try {
-        await update.call(opts.api, target.owner, target.repo, commentId, ended.body);
-      } catch (err) {
-        logger(`limit wait comment end failed ${label}: ${errorMessage(err)}`);
-        await releaseClaim(failedRetryAfter);
-        return;
-      }
-      const afterEnded = await refreshDesired();
-      if (!afterEnded.ok || afterEnded.desired) {
-        await confirmWritten(commentId, ended);
-        await releaseClaim(null);
-        return;
-      }
-      const deleted = await deleteClaimedNotice(store, target, claimToken, logger);
-      if (!deleted && claimToken !== null) {
-        await markNoticeNeedsCheck(store, target, commentId, nowMs, logger);
-      }
-      await releaseClaim(null);
-      return;
-    }
-    if (!hasCommentApi(opts.api)) {
-      logger(`limit wait comment api unavailable ${label}`);
-      await releaseClaim(null);
-      return;
-    }
-    const lookup = await findOwnedLimitWaitComment({
-      api: opts.api,
-      target,
-      botUsername: opts.botUsername,
-      marker,
-      label,
-      logger,
-    });
+    const lookup = await lookupExisting();
     if (lookup.kind === "stop") {
       await releaseClaim(failedRetryAfter);
+      return;
+    }
+    if (lookup.kind === "unavailable") {
+      await releaseClaim(null);
       return;
     }
     if (lookup.kind === "missing") {

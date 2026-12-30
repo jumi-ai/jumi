@@ -770,6 +770,57 @@ describe("limit wait resume, reuse and cancellation", () => {
 });
 
 describe("limit wait comment ledger claims and retries", () => {
+  test("a direct reconcile without the bot login edits and ends the recorded comment", async () => {
+    await withDirs(async (home, workdir) => {
+      const store = new MemoryReviewJobStore();
+      const forge = statefulComments();
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d1" }));
+      await tick(store, forge.api, home, workdir, {
+        now: T0,
+        extras: throwing(
+          "implement",
+          new ModelRunLimitWaitError({
+            limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+            limit: 1,
+            dueAtMs: T0 + DAY,
+          })
+        ),
+      });
+      const comment = forge.comments[0]!;
+      expect(comment.body).toContain("2026-01-03 09:00 UTC");
+
+      const row = store.rows[0]!;
+      row.error = encodeLimitWaitMarker({
+        limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+        limit: 1,
+        dueAtMs: T0 + 2 * DAY,
+        parkedAtMs: T0,
+        carriedError: null,
+      });
+      await reconcileLimitWaitCommentForRow({
+        store,
+        api: forge.api,
+        botUsername: "",
+        row,
+        nowMs: T0 + 1_000,
+      });
+      expect(forge.comments.find((c) => c.id === comment.id)!.body).toContain("2026-01-04 09:00 UTC");
+      expect(forge.stats()).toEqual({ creates: 1, edits: 1 });
+
+      await store.drop(row.jobKey);
+      await reconcileLimitWaitCommentForRow({
+        store,
+        api: forge.api,
+        botUsername: "",
+        row,
+        nowMs: T0 + 2_000,
+      });
+      expect(forge.comments.find((c) => c.id === comment.id)!.body).toContain("This wait has ended.");
+      expect(await store.limitWaitNotices.get("kirmanak", "demo", 12)).toBeUndefined();
+      expect(forge.stats()).toEqual({ creates: 1, edits: 2 });
+    });
+  });
+
   test("a park and a router tick at the same moment leave exactly one comment", async () => {
     await withDirs(async (home, workdir) => {
       const store = new MemoryReviewJobStore();
