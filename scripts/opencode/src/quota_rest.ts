@@ -35,7 +35,21 @@ export interface QuotaRunnerLike {
   auth?: string;
 }
 
-type QuotaDecisionRuntime = Pick<QuotaRuntime, "store" | "limits" | "refresh" | "log" | "apiKeySpend">;
+type QuotaDecisionRuntime = Pick<
+  QuotaRuntime,
+  "store" | "limits" | "refresh" | "log" | "apiKeySpend" | "getQuotaRecoveryRevision"
+>;
+
+/** Capture the recovery revision before a rest decision reads fresh quota state. */
+async function captureQuotaRecoveryRevision(runtime: QuotaDecisionRuntime): Promise<string | undefined> {
+  if (!runtime.getQuotaRecoveryRevision) return undefined;
+  try {
+    return await runtime.getQuotaRecoveryRevision();
+  } catch (err) {
+    runtime.log?.(`quota recovery revision lookup failed: ${err instanceof Error ? err.message : String(err)}`);
+    return undefined;
+  }
+}
 
 function logSkippedResting(runner: QuotaRunnerLike, log?: (message: string) => void): void {
   if (!log) return;
@@ -129,6 +143,7 @@ export async function prepareQuotaRunnersForSpawn<T extends QuotaRunnerLike>(inp
   /** The runner at the requested index was skipped, so the shifted runner is a fresh spawn. */
   replacedCurrent?: boolean;
 }> {
+  const quotaRecoveryRevision = await captureQuotaRecoveryRevision(input.runtime);
   await refreshQuotaRuntime(input.runtime);
   const filtered = await filterRestingForSpawn(input);
   if (filtered.removed <= 0 || filtered.continuationKept) return { runners: filtered.runners, index: filtered.index };
@@ -138,6 +153,7 @@ export async function prepareQuotaRunnersForSpawn<T extends QuotaRunnerLike>(inp
     runners: input.runners,
     nowMs: input.nowMs,
     cooledUntil: input.cooledUntil,
+    quotaRecoveryRevision,
   });
   if (wait) return { runners: filtered.runners, index: filtered.index, wait, ...replaced };
   if (filtered.index >= filtered.runners.length) {
@@ -148,6 +164,7 @@ export async function prepareQuotaRunnersForSpawn<T extends QuotaRunnerLike>(inp
       runners: filtered.removedResting,
       nowMs: input.nowMs,
       cooledUntil: input.cooledUntil,
+      quotaRecoveryRevision,
     });
     if (removedWait) return { runners: filtered.runners, index: filtered.index, wait: removedWait, ...replaced };
   }
@@ -163,6 +180,7 @@ export async function prepareQuotaRunnersForSpawn<T extends QuotaRunnerLike>(inp
       runners: filtered.removedRestingAfter,
       nowMs: input.nowMs,
       cooledUntil: input.cooledUntil,
+      quotaRecoveryRevision,
     });
     if (hopWait) return { runners: filtered.runners, index: filtered.index, hopWait, ...replaced };
   }
@@ -200,6 +218,7 @@ export async function pruneRestingWithWait<T extends QuotaRunnerLike>(input: {
   cooledUntil: (runner: QuotaRunnerLike) => number | undefined;
   log?: (message: string) => void;
 }): Promise<{ runners: T[]; wait?: ModelRunLimitWaitError }> {
+  const quotaRecoveryRevision = await captureQuotaRecoveryRevision(input.runtime);
   await refreshQuotaRuntime(input.runtime);
   const pruned = await removeRestingAfter(input);
   const wait = quotaChainWaitError({
@@ -207,6 +226,7 @@ export async function pruneRestingWithWait<T extends QuotaRunnerLike>(input: {
     runners: input.originalRunners,
     nowMs: input.nowMs,
     cooledUntil: input.cooledUntil,
+    quotaRecoveryRevision,
   });
   return { runners: pruned.runners, ...(wait ? { wait } : {}) };
 }
@@ -235,7 +255,8 @@ export function chainAnchorIndex<T>(
 function quotaWaitErrorForAccount(
   account: QuotaAccount,
   runtime: Pick<QuotaRuntime, "store" | "limits">,
-  nowMs: number
+  nowMs: number,
+  quotaRecoveryRevision?: string
 ): ModelRunLimitWaitError | undefined {
   const status = quotaAccountStatus(runtime.store, account, runtime.limits, nowMs);
   if (!status.resting) return undefined;
@@ -245,6 +266,7 @@ function quotaWaitErrorForAccount(
     limitName: limitInfo.limitName,
     limit: limitInfo.limit,
     dueAtMs: Math.max(status.restUntilMs ?? nowMs + 1, nowMs + 1),
+    ...(quotaRecoveryRevision !== undefined ? { quotaRecoveryRevision } : {}),
   });
 }
 
@@ -289,6 +311,7 @@ interface QuotaChainWaitInput {
   cooledUntil: (runner: QuotaRunnerLike) => number | undefined;
   /** Resting runners already filtered out of the attempt order. */
   extraResting?: readonly QuotaRunnerLike[];
+  quotaRecoveryRevision?: string;
 }
 
 /**
@@ -318,6 +341,7 @@ function quotaChainWaitError(input: QuotaChainWaitInput): ModelRunLimitWaitError
     limitName: resting.limitName,
     limit: resting.limit,
     dueAtMs: Math.max(earliest, nowMs + 1),
+    ...(input.quotaRecoveryRevision !== undefined ? { quotaRecoveryRevision: input.quotaRecoveryRevision } : {}),
   });
 }
 
@@ -344,8 +368,9 @@ export async function assertQuotaAllowsSpawn(runtime: QuotaRuntime, opts: Engine
   const account = runnerQuotaAccount(profile);
   if (!account) return;
   if (await isRealContinuationForSpawn(profile, opts)) return;
+  const quotaRecoveryRevision = await captureQuotaRecoveryRevision(runtime);
   await refreshQuotaRuntime(runtime);
-  const wait = quotaWaitErrorForAccount(account, runtime, runtime.now());
+  const wait = quotaWaitErrorForAccount(account, runtime, runtime.now(), quotaRecoveryRevision);
   if (wait) throw wait;
 }
 

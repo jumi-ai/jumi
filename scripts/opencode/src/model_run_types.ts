@@ -18,14 +18,23 @@ export class ModelRunLimitWaitError extends Error {
   readonly dueAtMs: number;
   /** Wake revision token for a repository issue-work wait, checked when parking. */
   readonly issueWorkWakeToken?: string;
+  /** Quota recovery revision captured before the rest decision, checked when parking. */
+  readonly quotaRecoveryRevision?: string;
 
-  constructor(input: { limitName?: string; limit: number; dueAtMs: number; issueWorkWakeToken?: string }) {
+  constructor(input: {
+    limitName?: string;
+    limit: number;
+    dueAtMs: number;
+    issueWorkWakeToken?: string;
+    quotaRecoveryRevision?: string;
+  }) {
     super(`${LIMIT_WAIT_KIND} (${input.limitName ?? MODEL_RUN_LIMIT_NAME})`);
     this.name = "ModelRunLimitWaitError";
     this.limitName = input.limitName ?? MODEL_RUN_LIMIT_NAME;
     this.limit = input.limit;
     this.dueAtMs = input.dueAtMs;
     if (input.issueWorkWakeToken !== undefined) this.issueWorkWakeToken = input.issueWorkWakeToken;
+    if (input.quotaRecoveryRevision !== undefined) this.quotaRecoveryRevision = input.quotaRecoveryRevision;
   }
 }
 
@@ -105,6 +114,8 @@ export interface ModelRunCostResult {
   /** True when a positive reported total replaced costs on this report. */
   recorded?: boolean;
   chargedUsd?: number;
+  /** Month spend before this record/release applied, in the same month bounds. */
+  priorMonthSpendUsd?: number;
 }
 
 export interface ApiKeyMonthSpend {
@@ -127,11 +138,13 @@ export interface ModelRunCapacityStore {
     marker: string,
     dueAt: Date,
     now?: Date,
-    opts?: { issueWorkWakeToken?: string }
+    opts?: { issueWorkWakeToken?: string; quotaRecoveryRevision?: string }
   ): Promise<boolean>;
   countModelRunsInWindow(now?: Date): Promise<number>;
   countModelRunWaiters(limitName?: string): Promise<number>;
   wakeQuotaRestWaiters?(limitNames: readonly string[], now?: Date): Promise<number>;
+  /** Current quota recovery revision, captured before a rest decision and rechecked at park time. */
+  getQuotaRecoveryRevision?(): Promise<string>;
 }
 
 export interface ModelRunRow {

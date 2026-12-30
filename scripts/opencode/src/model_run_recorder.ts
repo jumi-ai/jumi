@@ -18,7 +18,7 @@ import {
   ModelRunLimitRecordError,
   ModelRunLimitWaitError,
 } from "./model_run_types.ts";
-import { resolveQuotaRuntime } from "./subscription_quota.ts";
+import { quotaRecoveryLimitNames, resolveQuotaRuntime } from "./subscription_quota.ts";
 import { errorMessage } from "./util/error.ts";
 
 export interface ActiveIssueWorkState {
@@ -122,6 +122,16 @@ async function beginModelRun(input?: {
   let runId: number | null = null;
   if (!lease.admitted || apiKey) {
     try {
+      // Capture the recovery revision before admission decides: a recovery
+      // landing after this read but before park advances it and parks due.
+      let quotaRecoveryRevision: string | undefined;
+      if (apiKey && typeof lease.store.getQuotaRecoveryRevision === "function") {
+        try {
+          quotaRecoveryRevision = await lease.store.getQuotaRecoveryRevision();
+        } catch (revErr) {
+          state.log?.(`api-key quota recovery revision lookup failed: ${errorMessage(revErr)}`);
+        }
+      }
       const result = await lease.store.admitModelRun({
         jobId: lease.jobId,
         jobKey: lease.jobKey,
@@ -153,6 +163,9 @@ async function beginModelRun(input?: {
           ...(result.limitName ? { limitName: result.limitName } : {}),
           limit: result.limit ?? state.limit ?? 0,
           dueAtMs: result.dueAtMs ?? nowMs,
+          ...(apiKey && result.limitName === MAX_API_KEY_USD_PER_MONTH_ENV && quotaRecoveryRevision !== undefined
+            ? { quotaRecoveryRevision }
+            : {}),
         });
       }
       if (!lease.admitted) lease.admitted = true;
@@ -197,9 +210,16 @@ async function beginModelRun(input?: {
           capUsd: state.usdCap,
         });
       }
-      if (state.usdCap != null && cost.monthSpendUsd < state.usdCap) {
+      // A recovery is spend crossing down through the cap (jumi#1602): a later
+      // cost that stays under the cap does not wake again. Ledgers that do not
+      // report prior spend keep the previous wake-on-under-cap behavior.
+      const crossedBelowCap =
+        state.usdCap != null &&
+        cost.monthSpendUsd < state.usdCap &&
+        (cost.priorMonthSpendUsd === undefined || cost.priorMonthSpendUsd >= state.usdCap);
+      if (crossedBelowCap) {
         try {
-          await lease.store.wakeQuotaRestWaiters?.([MAX_API_KEY_USD_PER_MONTH_ENV], finishNow);
+          await lease.store.wakeQuotaRestWaiters?.(quotaRecoveryLimitNames(), finishNow);
         } catch (wakeErr) {
           active.log?.(`api-key spend waiter wake failed: ${errorMessage(wakeErr)}`);
         }

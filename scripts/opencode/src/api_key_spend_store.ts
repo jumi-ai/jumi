@@ -19,6 +19,7 @@ import {
   type ModelRunReleaseInput,
   type ModelRunRow,
 } from "./model_run_types.ts";
+import { pgBumpQuotaRecoveryRevision } from "./quota_recovery_ledger.ts";
 import { type SqlClient, wrapSqlError } from "./sql_client.ts";
 
 export const API_KEY_SPEND_SCHEMA_SQL = `
@@ -105,14 +106,22 @@ function memoryMaxReportedTotal(host: MemoryModelRunHost, sessionId: string, exc
 function memorySpendResult(
   host: MemoryModelRunHost,
   nowMs: number,
-  recorded?: { chargedUsd: number }
+  recorded?: { chargedUsd: number },
+  priorMonthSpendUsd?: number
 ): ModelRunCostResult {
   const { monthStartMs, nextMonthStartMs } = utcMonthBounds(nowMs);
+  const monthSpendUsd = memoryMonthSpendUsd(host, nowMs);
+  // A spend decrease may end the cap rest (this layer does not know the cap);
+  // advance the recovery revision so a job between refusal and park rechecks.
+  if (priorMonthSpendUsd !== undefined && monthSpendUsd < priorMonthSpendUsd) {
+    host.quotaRecoveryRevision = (host.quotaRecoveryRevision ?? 0) + 1;
+  }
   return {
     monthStartMs,
     nextMonthStartMs,
-    monthSpendUsd: memoryMonthSpendUsd(host, nowMs),
+    monthSpendUsd,
     ...(recorded ? { recorded: true, chargedUsd: recorded.chargedUsd } : {}),
+    ...(priorMonthSpendUsd !== undefined ? { priorMonthSpendUsd } : {}),
   };
 }
 
@@ -177,12 +186,14 @@ export function memoryRecordModelRunCost(
   input: ModelRunCostInput
 ): Promise<ModelRunCostResult> {
   const nowMs = input.now?.getTime() ?? Date.now();
+  const priorMonthSpendUsd = memoryMonthSpendUsd(host, nowMs);
   const row = host.modelRuns.find((candidate) => candidate.id === input.runId);
-  if (!row || row.apiKey !== true) return Promise.resolve(memorySpendResult(host, nowMs));
+  if (!row || row.apiKey !== true)
+    return Promise.resolve(memorySpendResult(host, nowMs, undefined, priorMonthSpendUsd));
   const inputSession = typeof input.sessionId === "string" ? input.sessionId.trim() : "";
   if (!row.sessionId && inputSession) row.sessionId = inputSession;
   const total = typeof input.totalCostUsd === "number" && Number.isFinite(input.totalCostUsd) ? input.totalCostUsd : 0;
-  if (total <= 0) return Promise.resolve(memorySpendResult(host, nowMs));
+  if (total <= 0) return Promise.resolve(memorySpendResult(host, nowMs, undefined, priorMonthSpendUsd));
   const sessionId = typeof row.sessionId === "string" && row.sessionId.trim() ? row.sessionId.trim() : null;
   const baseline = sessionId ? memoryMaxReportedTotal(host, sessionId, row.id) : 0;
   if (row.costReported === true) {
@@ -190,10 +201,10 @@ export function memoryRecordModelRunCost(
       typeof row.reportedTotalUsd === "number" && Number.isFinite(row.reportedTotalUsd) ? row.reportedTotalUsd : 0;
     const base = Math.max(baseline, ownTotal);
     const increase = Math.max(0, total - base);
-    if (increase <= 0) return Promise.resolve(memorySpendResult(host, nowMs));
+    if (increase <= 0) return Promise.resolve(memorySpendResult(host, nowMs, undefined, priorMonthSpendUsd));
     row.costUsd = (typeof row.costUsd === "number" && Number.isFinite(row.costUsd) ? row.costUsd : 0) + increase;
     row.reportedTotalUsd = Math.max(base, total);
-    return Promise.resolve(memorySpendResult(host, nowMs, { chargedUsd: increase }));
+    return Promise.resolve(memorySpendResult(host, nowMs, { chargedUsd: increase }, priorMonthSpendUsd));
   }
   const increase = Math.max(0, total - baseline);
   if (sessionId) {
@@ -211,7 +222,7 @@ export function memoryRecordModelRunCost(
   row.costReported = true;
   row.reportedTotalUsd = Math.max(baseline, total);
   if (sessionId) row.sessionId = sessionId;
-  return Promise.resolve(memorySpendResult(host, nowMs, { chargedUsd: increase }));
+  return Promise.resolve(memorySpendResult(host, nowMs, { chargedUsd: increase }, priorMonthSpendUsd));
 }
 
 export function memoryReleaseModelRun(
@@ -219,9 +230,10 @@ export function memoryReleaseModelRun(
   input: ModelRunReleaseInput
 ): Promise<ModelRunCostResult> {
   const nowMs = input.now?.getTime() ?? Date.now();
+  const priorMonthSpendUsd = memoryMonthSpendUsd(host, nowMs);
   const row = host.modelRuns.find((candidate) => candidate.id === input.runId);
   if (row && row.apiKey === true && row.costReported !== true) row.costUsd = 0;
-  return Promise.resolve(memorySpendResult(host, nowMs));
+  return Promise.resolve(memorySpendResult(host, nowMs, undefined, priorMonthSpendUsd));
 }
 
 export function memoryGetApiKeyMonthlySpend(host: MemoryModelRunHost, now = new Date()): Promise<ApiKeyMonthSpend> {
@@ -343,12 +355,17 @@ export async function pgRecordModelRunCost(sql: SqlClient, input: ModelRunCostIn
   try {
     return await sql.begin(async (tx) => {
       await tx.unsafe(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, ["jumi_model_run_limit"]);
+      const priorMonthSpendUsd = (await pgMonthSpendUsd(tx, now.getTime())).spentUsd;
       const spend = async (recorded?: { chargedUsd: number }): Promise<ModelRunCostResult> => {
         const month = await pgMonthSpendUsd(tx, now.getTime());
+        // A spend decrease may end the cap rest; advance the recovery revision
+        // in this transaction so a job between refusal and park rechecks.
+        if (month.spentUsd < priorMonthSpendUsd) await pgBumpQuotaRecoveryRevision(tx);
         return {
           monthStartMs: month.monthStartMs,
           nextMonthStartMs: month.nextMonthStartMs,
           monthSpendUsd: month.spentUsd,
+          priorMonthSpendUsd,
           ...(recorded ? { recorded: true, chargedUsd: recorded.chargedUsd } : {}),
         };
       };
@@ -435,16 +452,19 @@ export async function pgReleaseModelRun(sql: SqlClient, input: ModelRunReleaseIn
   try {
     return await sql.begin(async (tx) => {
       await tx.unsafe(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, ["jumi_model_run_limit"]);
+      const priorMonthSpendUsd = (await pgMonthSpendUsd(tx, now.getTime())).spentUsd;
       await tx.unsafe(
         `UPDATE jumi_model_runs SET cost_usd = 0
          WHERE id = $1 AND api_key = TRUE AND cost_reported = FALSE`,
         [input.runId]
       );
       const month = await pgMonthSpendUsd(tx, now.getTime());
+      if (month.spentUsd < priorMonthSpendUsd) await pgBumpQuotaRecoveryRevision(tx);
       return {
         monthStartMs: month.monthStartMs,
         nextMonthStartMs: month.nextMonthStartMs,
         monthSpendUsd: month.spentUsd,
+        priorMonthSpendUsd,
       };
     });
   } catch (err) {

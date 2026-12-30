@@ -8,6 +8,7 @@
 
 import { buildApiKeySpendSnapshot, resolveApiKeyUsdCap } from "./api_key_spend.ts";
 import { type ApiKeyMonthSpend, isLimitWaitMarker, parseLimitWaitMarker } from "./model_run_limit.ts";
+import { pgBumpQuotaRecoveryRevision } from "./quota_recovery_ledger.ts";
 import { type SqlClient, wrapSqlError } from "./sql_client.ts";
 import {
   normalizeQuotaReading,
@@ -35,23 +36,30 @@ export async function pgRecordRunnerQuotaReading(sql: SqlClient, raw: QuotaReadi
   const reading = normalizeQuotaReading(raw);
   if (!reading) return;
   try {
-    await sql.unsafe(
-      `INSERT INTO runner_quota_readings (account, window_name, percent, reset_at, observed_at, updated_at)
-       VALUES ($1, $2, $3, $4::timestamptz, $5::timestamptz, NOW())
-       ON CONFLICT (account, window_name) DO UPDATE SET
-         percent = EXCLUDED.percent,
-         reset_at = EXCLUDED.reset_at,
-         observed_at = EXCLUDED.observed_at,
-         updated_at = NOW()
-       WHERE EXCLUDED.observed_at >= runner_quota_readings.observed_at`,
-      [
-        reading.account,
-        reading.window,
-        reading.percent,
-        new Date(reading.resetAtMs).toISOString(),
-        new Date(reading.observedAtMs).toISOString(),
-      ]
-    );
+    await sql.begin(async (tx) => {
+      const rows = (await tx.unsafe(
+        `INSERT INTO runner_quota_readings (account, window_name, percent, reset_at, observed_at, updated_at)
+         VALUES ($1, $2, $3, $4::timestamptz, $5::timestamptz, NOW())
+         ON CONFLICT (account, window_name) DO UPDATE SET
+           percent = EXCLUDED.percent,
+           reset_at = EXCLUDED.reset_at,
+           observed_at = EXCLUDED.observed_at,
+           updated_at = NOW()
+         WHERE EXCLUDED.observed_at >= runner_quota_readings.observed_at
+         RETURNING account`,
+        [
+          reading.account,
+          reading.window,
+          reading.percent,
+          new Date(reading.resetAtMs).toISOString(),
+          new Date(reading.observedAtMs).toISOString(),
+        ]
+      )) as Array<{ account: unknown }>;
+      // An accepted newer reading may end a rest (this layer does not know the
+      // configured limits); advance the revision so a job between refusal and
+      // park rechecks instead of sleeping on the old deadline.
+      if (rows.length > 0) await pgBumpQuotaRecoveryRevision(tx);
+    });
   } catch (err) {
     wrapSqlError(err);
   }
@@ -100,32 +108,48 @@ export async function pgWakeQuotaRestWaiters(
   try {
     const patterns = limitNames.map((name) => `limit-wait:${escapeLike(encodeURIComponent(name))}:%`);
     const clauses = patterns.map((_, index) => `error LIKE $${index + 2} ESCAPE '!'`).join(" OR ");
-    const result = await sql.unsafe(
-      // Stamp the release time instead of clearing leased_until: the worker
-      // priority order counts an implement's due age from leased_until, so a
-      // cleared value would fall back to created_at and count the whole
-      // rest as due time (#1543). A past leased_until stays runnable.
-      `UPDATE review_jobs
+    // Bump the recovery revision in the same transaction as the wake: a job
+    // refused before this recovery but not yet parked rechecks the revision
+    // at park time and parks due, instead of losing this wake (#1602).
+    return await sql.begin(async (tx) => {
+      await pgBumpQuotaRecoveryRevision(tx);
+      const result = await tx.unsafe(
+        // Stamp the release time instead of clearing leased_until: the worker
+        // priority order counts an implement's due age from leased_until, so a
+        // cleared value would fall back to created_at and count the whole
+        // rest as due time (#1543). A past leased_until stays runnable.
+        `UPDATE review_jobs
        SET leased_until = $1::timestamptz, updated_at = NOW()
        WHERE state = 'queued' AND leased_until IS NOT NULL AND leased_until > $1::timestamptz
          AND (${clauses})
        RETURNING id`,
-      [now.toISOString(), ...patterns]
-    );
-    return Array.isArray(result) ? result.length : 0;
+        [now.toISOString(), ...patterns]
+      );
+      return Array.isArray(result) ? result.length : 0;
+    });
   } catch (err) {
     wrapSqlError(err);
   }
 }
 
+export interface MemoryQuotaWakeHost {
+  rows: Array<{ state: string; error: string | null; leasedUntil: number | null; updatedAt: number }>;
+  quotaRecoveryRevision?: number;
+}
+
 export function memoryWakeQuotaRestWaiters(
-  rows: Array<{ state: string; error: string | null; leasedUntil: number | null; updatedAt: number }>,
+  host: MemoryQuotaWakeHost,
   limitNames: readonly string[],
   nowMs = Date.now()
 ): number {
   const names = new Set(limitNames);
+  if (names.size === 0) return 0;
+  // Advance the recovery revision even when no row is parked yet: a job
+  // between refusal and park rechecks it and parks due (#1602). Callers hold
+  // the store lock (or the synchronous body is atomic), matching the PG tx.
+  host.quotaRecoveryRevision = (host.quotaRecoveryRevision ?? 0) + 1;
   let woken = 0;
-  for (const row of rows) {
+  for (const row of host.rows) {
     if (row.state !== "queued" || row.leasedUntil == null || row.leasedUntil <= nowMs) continue;
     if (!isLimitWaitMarker(row.error)) continue;
     const parsed = parseLimitWaitMarker(row.error);
@@ -143,6 +167,7 @@ export interface QuotaReadingLedger {
   listRunnerQuotaReadings?(): Promise<QuotaReading[]>;
   recordRunnerQuotaReading?(reading: QuotaReading): Promise<void>;
   wakeQuotaRestWaiters?(limitNames: readonly string[], now?: Date): Promise<number>;
+  getQuotaRecoveryRevision?(): Promise<string>;
   getApiKeyMonthlySpend?(now?: Date): Promise<ApiKeyMonthSpend>;
 }
 
@@ -190,6 +215,13 @@ export async function prepareQuotaRuntime(input: PrepareQuotaRuntimeInput): Prom
             wakeWaiters: async ({ limitNames }: { limitNames: string[] }) => {
               await ledger.wakeQuotaRestWaiters?.(limitNames, new Date(baseNow()));
             },
+          }
+        : {}),
+    ...(input.prior?.getQuotaRecoveryRevision
+      ? { getQuotaRecoveryRevision: input.prior.getQuotaRecoveryRevision }
+      : typeof ledger.getQuotaRecoveryRevision === "function"
+        ? {
+            getQuotaRecoveryRevision: async () => await ledger.getQuotaRecoveryRevision?.(),
           }
         : {}),
     ...((input.log ?? input.prior?.log) ? { log: input.log ?? input.prior?.log } : {}),

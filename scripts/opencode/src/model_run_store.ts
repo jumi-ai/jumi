@@ -23,6 +23,7 @@ import {
   parseLimitWaitMarker,
   resumeLimitWaitError,
 } from "./model_run_limit.ts";
+import { pgLockQuotaRecoveryRevision } from "./quota_recovery_ledger.ts";
 import { type SqlClient, wrapSqlError } from "./sql_client.ts";
 
 export const MODEL_RUNS_SCHEMA_SQL = `
@@ -52,6 +53,7 @@ export interface MemoryModelRunHost {
     resultReason: string | null;
     updatedAt: number;
   }>;
+  quotaRecoveryRevision?: number;
 }
 
 function nextModelRunId(host: MemoryModelRunHost): number {
@@ -133,6 +135,7 @@ export function memoryParkModelRunWait(
     dueAt: Date;
     now?: Date;
     issueWorkWakeToken?: string;
+    quotaRecoveryRevision?: string;
   }
 ): Promise<boolean> {
   const row = host.rows.find((candidate) => candidate.id === args.id);
@@ -145,9 +148,13 @@ export function memoryParkModelRunWait(
   const wakeChanged =
     args.issueWorkWakeToken !== undefined &&
     memoryIssueWorkWakeToken(host as never, owner, repo) !== args.issueWorkWakeToken;
+  // A quota recovery landing between refusal and park advances the revision;
+  // park due instead of losing that wake (#1602).
+  const quotaWakeChanged =
+    args.quotaRecoveryRevision !== undefined && String(host.quotaRecoveryRevision ?? 0) !== args.quotaRecoveryRevision;
   row.state = "queued";
   row.leasedBy = null;
-  row.leasedUntil = wakeChanged ? nowMs : args.dueAt.getTime();
+  row.leasedUntil = wakeChanged || quotaWakeChanged ? nowMs : args.dueAt.getTime();
   delete row.leasedStartedAt;
   row.error = args.marker;
   row.updatedAt = nowMs;
@@ -247,11 +254,38 @@ export async function pgParkModelRunWait(
     dueAt: Date;
     now?: Date;
     issueWorkWakeToken?: string;
+    quotaRecoveryRevision?: string;
   }
 ): Promise<boolean> {
   try {
     if (args.issueWorkWakeToken !== undefined) {
       return await pgParkModelRunWaitWithWake(sql, { ...args, issueWorkWakeToken: args.issueWorkWakeToken });
+    }
+    if (args.quotaRecoveryRevision !== undefined) {
+      const quotaRecoveryRevision = args.quotaRecoveryRevision;
+      return await sql.begin(async (tx) => {
+        // Locking the revision row serializes against recovery wakes, which
+        // bump it in their transaction: a changed revision parks due (#1602).
+        const current = await pgLockQuotaRecoveryRevision(tx);
+        const dueAt = current !== quotaRecoveryRevision ? (args.now ?? new Date()) : args.dueAt;
+        const rows = asPgRows<{ id: unknown }>(
+          await tx.unsafe(
+            `UPDATE review_jobs
+             SET state = 'queued',
+                 leased_by = NULL,
+                 leased_until = $4::timestamptz,
+                 leased_started_at = NULL,
+                 error = $3,
+                 updated_at = NOW()
+             WHERE id = $1 AND leased_by = $2 AND state = 'leased'
+               AND cancel_requested = FALSE
+               AND result_markdown IS NULL AND result_reason IS NULL
+             RETURNING id`,
+            [args.id, args.leasedBy, args.marker, dueAt.toISOString()]
+          )
+        );
+        return rows.length > 0;
+      });
     }
     const rows = asPgRows<{ id: unknown }>(
       await sql.unsafe(

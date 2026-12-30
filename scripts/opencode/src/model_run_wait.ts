@@ -54,7 +54,12 @@ export async function settleModelRunLimitWait(opts: {
       marker,
       new Date(dueAtMs),
       new Date(nowMs),
-      err.issueWorkWakeToken !== undefined ? { issueWorkWakeToken: err.issueWorkWakeToken } : undefined
+      err.issueWorkWakeToken !== undefined || err.quotaRecoveryRevision !== undefined
+        ? {
+            ...(err.issueWorkWakeToken !== undefined ? { issueWorkWakeToken: err.issueWorkWakeToken } : {}),
+            ...(err.quotaRecoveryRevision !== undefined ? { quotaRecoveryRevision: err.quotaRecoveryRevision } : {}),
+          }
+        : undefined
     );
     if (parked) {
       logger(`limit-wait ${row.jobKey} limit=${err.limitName} due=${new Date(dueAtMs).toISOString()}`);
