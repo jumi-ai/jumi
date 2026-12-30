@@ -458,6 +458,8 @@ export async function cancelLedgerWorkerJobs(opts: {
   /** Legacy deployment allowlist field; ignored for the required-owner decision. */
   ownerPolicy?: import("./owner_settings.ts").OwnerPolicy;
   reviewTrust?: HandleWorkerWebhookDeps["reviewTrust"];
+  /** Clock for the limit-wait notice reconcile (tests pass a fixed tick time). */
+  nowMs?: number;
 }): Promise<{ key: string; cancelled: true }> {
   const key = cancelKey(opts.owner, opts.repo, opts.issueNumber);
   // A held suggestion `pending` must resolve before the latch wipe below destroys the only record of it.
@@ -504,6 +506,20 @@ export async function cancelLedgerWorkerJobs(opts: {
       opts.logger?.(`stopped comment failed ${key}: ${errorMessage(err)}`);
     }
   }
+  try {
+    const { reconcileLimitWaitCommentsForRepo } = await import("./limit_wait_comment.ts");
+    await reconcileLimitWaitCommentsForRepo({
+      store: opts.store as unknown as import("./review_jobs.ts").ReviewJobStore,
+      api: opts.api,
+      botUsername: opts.botUsername,
+      owner: opts.owner,
+      repo: opts.repo,
+      ...(opts.logger ? { logger: opts.logger } : {}),
+      ...(opts.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
+    });
+  } catch (err) {
+    opts.logger?.(`limit wait comment cancel reconcile failed ${key}: ${errorMessage(err)}`);
+  }
   return { key, cancelled: true };
 }
 
@@ -518,6 +534,9 @@ export async function handleWorkerWebhookEvent(
 ): Promise<Response> {
   const logger = deps.logger ?? ((message: string) => console.log(message));
   const followupDelivery = stableFollowUpDelivery(delivery, rawBody, event ?? eventType ?? "webhook", opts);
+  // Worker-server deps carry the ledger only through `issueWorkStore`;
+  // resolve once so every close path settles rows and wait comments.
+  const settleStore = deps.issueWorkStore ?? deps.review ?? deps.queue;
   if (event === "ping" || eventType === "ping") return json(200, { ok: true });
   // Gitea admission before any event-specific forge read, ledger op, or follow-up.
   {
@@ -683,7 +702,7 @@ export async function handleWorkerWebhookEvent(
           if (wakeOwner && wakeRepo) {
             try {
               await wakeIssueWorkForClosedPull({
-                store: (deps.issueWorkStore ?? deps.review ?? deps.queue) as IssueWorkWakeStore | undefined,
+                store: settleStore as IssueWorkWakeStore | undefined,
                 owner: wakeOwner,
                 repo: wakeRepo,
                 action,
@@ -725,13 +744,14 @@ export async function handleWorkerWebhookEvent(
               if (owner && repo) {
                 const settled = await settleReviewsForClosedPull(
                   deps.sits,
-                  deps.review,
+                  settleStore,
                   owner,
                   repo,
                   prNumber,
                   logger,
                   {
                     api: deps.api,
+                    botUsername: policy.botUsername,
                   }
                 );
                 if (settled.deferred) {
@@ -746,13 +766,14 @@ export async function handleWorkerWebhookEvent(
               if (owner && repo) {
                 const settled = await settleReviewsForClosedPull(
                   undefined,
-                  deps.review,
+                  settleStore,
                   owner,
                   repo,
                   prNumber,
                   logger,
                   {
                     api: deps.api,
+                    botUsername: policy.botUsername,
                   }
                 );
                 if (settled.deferred) {
@@ -771,8 +792,9 @@ export async function handleWorkerWebhookEvent(
             const [owner, repo] = payload.repository.full_name.split("/");
             const prNumber = payload.pull_request.number;
             if (owner && repo) {
-              const settled = await settleReviewsForClosedPull(deps.sits, deps.review, owner, repo, prNumber, logger, {
+              const settled = await settleReviewsForClosedPull(deps.sits, settleStore, owner, repo, prNumber, logger, {
                 api: deps.api,
+                botUsername: policy.botUsername,
               });
               if (settled.deferred) {
                 return json(503, { error: "close deferred: forge unavailable" });
@@ -793,8 +815,9 @@ export async function handleWorkerWebhookEvent(
             const [owner, repo] = payload.repository.full_name.split("/");
             const prNumber = payload.pull_request.number;
             if (owner && repo) {
-              const settled = await settleReviewsForClosedPull(deps.sits, deps.review, owner, repo, prNumber, logger, {
+              const settled = await settleReviewsForClosedPull(deps.sits, settleStore, owner, repo, prNumber, logger, {
                 api: deps.api,
+                botUsername: policy.botUsername,
               });
               if (settled.deferred) {
                 return json(503, { error: "close deferred: forge unavailable" });
@@ -1062,7 +1085,7 @@ export async function handleWorkerWebhookEvent(
         if (allowed) {
           try {
             await wakeIssueWorkForPush({
-              store: (deps.issueWorkStore ?? deps.review ?? deps.queue) as IssueWorkWakeStore | undefined,
+              store: settleStore as IssueWorkWakeStore | undefined,
               api: deps.api,
               payload,
               logger,
@@ -1365,6 +1388,17 @@ export async function handleWorkerWebhookEvent(
         if (owner && repo) {
           if (deps.handoffs) await deps.handoffs.deleteForIssue(owner, repo, payload.issue.number);
           await deleteCheckpointForIssueViaForge(deps.api ?? {}, owner, repo, payload.issue.number, { log: logger });
+          const store = settleStore as unknown as import("./review_jobs.ts").ReviewJobStore | undefined;
+          if (store && deps.api) {
+            const { reconcileLimitWaitCommentForClosedTarget } = await import("./limit_wait_comment.ts");
+            await reconcileLimitWaitCommentForClosedTarget({
+              store,
+              api: deps.api,
+              botUsername: policy.botUsername,
+              target: { owner, repo, number: payload.issue.number },
+              logger,
+            });
+          }
         }
       } catch {
         // Best-effort handoff/checkpoint cleanup only.

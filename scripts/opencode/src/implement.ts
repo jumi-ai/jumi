@@ -1893,14 +1893,21 @@ export async function implementIssue(
           }).catch((err) => log(`attachments staging failed: ${errorMessage(err)}`));
         };
         await writeTaskFiles(opts.job);
-        await upsertWorkerComment(
-          opts.api,
-          owner,
-          repo,
-          issueNumber,
-          opts.botUsername,
-          "Jumi is implementing this issue."
-        );
+        // Post progress only once a model actually starts: an early limit
+        // check must never update the visible progress sticky.
+        let progressPosted = false;
+        const postProgress = async () => {
+          if (progressPosted) return;
+          await upsertWorkerComment(
+            opts.api,
+            owner,
+            repo,
+            issueNumber,
+            opts.botUsername,
+            "Jumi is implementing this issue."
+          );
+          progressPosted = true;
+        };
 
         // Set when the chain refused an incomplete hop, so no child ran at all.
         let hopDeclined = false;
@@ -1945,6 +1952,7 @@ export async function implementIssue(
             workerMcp: workerMcpRef,
             logger: log,
             abortSignal: opts.abortSignal,
+            onModelAdmitted: postProgress,
             onPid: loop.engineOnPid(opts.onPid),
           };
           runner = undefined;

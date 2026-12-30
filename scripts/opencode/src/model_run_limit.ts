@@ -31,6 +31,7 @@ export {
   beforeModelRun,
   bindActiveModelRunLease,
   runWithModelRunRecorder,
+  setActiveModelAdmittedCallback,
   withModelRunAdmission,
 } from "./model_run_recorder.ts";
 export * from "./model_run_types.ts";
@@ -57,6 +58,8 @@ export interface LimitWaitMarker {
   dueAtMs: number;
   parkedAtMs: number;
   carriedError?: string;
+  /** The recorded cap values at wait time (a zero repository cap omits a check time). */
+  limit?: number;
 }
 
 export function isLimitWaitMarker(error: string | null | undefined): boolean {
@@ -68,17 +71,27 @@ export function encodeLimitWaitMarker(input: {
   dueAtMs: number;
   parkedAtMs: number;
   carriedError?: string | null;
+  limit?: number | null;
 }): string {
   const limitName = encodeURIComponent(input.limitName ?? MODEL_RUN_LIMIT_NAME);
   const carried = input.carriedError ? toBase64Url(input.carriedError) : "-";
-  return `${LIMIT_WAIT_PREFIX}${limitName}:${Math.trunc(input.dueAtMs)}:${Math.trunc(input.parkedAtMs)}:${carried || "-"}`;
+  const base = `${LIMIT_WAIT_PREFIX}${limitName}:${Math.trunc(input.dueAtMs)}:${Math.trunc(input.parkedAtMs)}:${carried || "-"}`;
+  return typeof input.limit === "number" && Number.isFinite(input.limit) && input.limit >= 0
+    ? `${base}:${input.limit}`
+    : base;
 }
 
 export function parseLimitWaitMarker(error: string | null | undefined): LimitWaitMarker | undefined {
   if (!isLimitWaitMarker(error) || !error) return undefined;
   const parts = error.slice(LIMIT_WAIT_PREFIX.length).split(":");
   if (parts.length < 4) return undefined;
-  const [limitRaw, dueRaw, parkedRaw, carriedRaw] = parts as [string, string, string, string];
+  const [limitRaw, dueRaw, parkedRaw, carriedRaw, capRaw] = parts as [
+    string,
+    string,
+    string,
+    string,
+    string | undefined,
+  ];
   let limitName: string;
   try {
     limitName = decodeURIComponent(limitRaw).trim();
@@ -89,7 +102,15 @@ export function parseLimitWaitMarker(error: string | null | undefined): LimitWai
   const parkedAtMs = Number(parkedRaw);
   if (!limitName || !Number.isFinite(dueAtMs) || !Number.isFinite(parkedAtMs)) return undefined;
   const carriedError = carriedRaw && carriedRaw !== "-" ? fromBase64Url(carriedRaw) : undefined;
-  return { limitName, dueAtMs, parkedAtMs, ...(carriedError ? { carriedError } : {}) };
+  const cap = capRaw === undefined ? undefined : Number(capRaw);
+  const limit = cap !== undefined && Number.isFinite(cap) && cap >= 0 ? cap : undefined;
+  return {
+    limitName,
+    dueAtMs,
+    parkedAtMs,
+    ...(carriedError ? { carriedError } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+  };
 }
 
 export function describeLimitWait(marker: string | null | undefined): string {

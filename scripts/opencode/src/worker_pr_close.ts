@@ -696,7 +696,7 @@ export async function settleReviewsForClosedPull(
   repo: string,
   prNumber: number,
   logger: (message: string) => void,
-  opts?: { api?: unknown }
+  opts?: { api?: unknown; botUsername?: string }
 ): Promise<{ deferred: boolean }> {
   const getPR = (opts?.api as { getPR?: unknown } | undefined)?.getPR;
   let probeConfirmed = false;
@@ -739,6 +739,20 @@ export async function settleReviewsForClosedPull(
     prNumber,
     logger
   );
+  if (opts?.api && opts.botUsername) {
+    try {
+      const { reconcileLimitWaitCommentForClosedTarget } = await import("./limit_wait_comment.ts");
+      await reconcileLimitWaitCommentForClosedTarget({
+        store: review as import("./review_jobs.ts").ReviewJobStore,
+        api: opts.api,
+        botUsername: opts.botUsername,
+        target: { owner, repo, number: prNumber },
+        logger,
+      });
+    } catch (err) {
+      logger(`limit wait comment close reconcile failed: ${errorMessage(err)}`);
+    }
+  }
   const store = review as
     | { markFindingsOpenAtMerge?: (o: string, r: string, n: number) => Promise<number> }
     | undefined;

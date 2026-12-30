@@ -1245,6 +1245,25 @@ export async function reclaimExpiredJobs(
   } catch (err) {
     logger(`pi-abort-retry recovery failed: ${errorMessage(err)}`);
   }
+  try {
+    const { reconcileLimitWaitCommentsOnTick } = await import("./limit_wait_comment.ts");
+    const limitWaitOpts = opts && typeof opts === "object" ? opts : undefined;
+    const limitWaitNow =
+      typeof opts === "number"
+        ? opts
+        : limitWaitOpts && typeof limitWaitOpts.now === "function"
+          ? () => limitWaitOpts.now!()
+          : limitWaitOpts?.nowMs;
+    await reconcileLimitWaitCommentsOnTick({
+      store,
+      api,
+      botUsername: config.botUsername,
+      logger,
+      ...(limitWaitNow !== undefined ? { nowMs: limitWaitNow } : {}),
+    });
+  } catch (err) {
+    logger(`limit wait comment tick failed: ${errorMessage(err)}`);
+  }
   return {
     requeued: requeued.length + worker.requeued.length,
     published: publish.length + worker.publish.length,

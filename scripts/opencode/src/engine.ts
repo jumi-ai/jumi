@@ -61,6 +61,12 @@ export interface EngineRunOptions {
     childReported(reported: Pick<EngineResult, "costUsd" | "sessionId">): void;
   };
   logger?: (message: string) => void;
+  /**
+   * Parent-only callback fired after model-run admission succeeds and before
+   * the spawn. Worker progress comments wait for this so an early check
+   * refused by a limit never posts progress.
+   */
+  onModelAdmitted?: () => void | Promise<void>;
   trace?: TraceContext;
   prompt?: string;
   continueSession?: boolean;

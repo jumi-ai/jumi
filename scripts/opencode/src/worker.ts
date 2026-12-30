@@ -38,10 +38,17 @@ import {
   syncIssueWorkDeploymentForTick,
 } from "./issue_work_admission.ts";
 import {
+  finishLimitWaitCommentsForRepo,
+  reconcileLimitWaitCommentForRow,
+  reconcileLimitWaitCommentsOnTick,
+  reconcileResumedLimitWaitCommentForRow,
+} from "./limit_wait_comment.ts";
+import {
   bindActiveModelRunLease,
   isModelRunLimitWaitError,
   resolveModelRunLimit,
   runWithModelRunRecorder,
+  setActiveModelAdmittedCallback,
 } from "./model_run_limit.ts";
 import { settleModelRunLimitWait } from "./model_run_wait.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
@@ -680,11 +687,12 @@ export function processWorkerTick(
   aborts?: Map<string, AbortController>,
   pids?: Map<string, number>
 ): Promise<"idle" | "processed"> {
+  const tickNow = () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now();
   return runWithModelRunRecorder(
     {
       limit: resolveModelRunLimit(config),
       usdCap: resolveApiKeyUsdCap(config),
-      now: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+      now: tickNow,
       log: logger,
     },
     async () => {
@@ -695,9 +703,17 @@ export function processWorkerTick(
         now: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
         log: logger,
       });
-      return runWithQuotaRuntime(quotaRuntime, () =>
+      const result = await runWithQuotaRuntime(quotaRuntime, () =>
         processWorkerTickLeased(store, config, api, leasedBy, { ...extras, quotaRuntime }, logger, aborts, pids)
       );
+      await reconcileLimitWaitCommentsOnTick({
+        store,
+        api,
+        botUsername: config.botUsername,
+        logger,
+        nowMs: tickNow,
+      });
+      return result;
     }
   );
 }
@@ -767,6 +783,16 @@ async function processWorkerTickLeased(
   const row = await store.lease(leasedBy, config.leaseMs, new Date(nowMs), WORKER_JOB_KINDS);
   if (!row) return "idle";
   bindActiveModelRunLease({ jobId: row.id, jobKey: row.jobKey, kind: row.kind, store });
+  setActiveModelAdmittedCallback(async () => {
+    await reconcileResumedLimitWaitCommentForRow({
+      store,
+      api,
+      botUsername: config.botUsername,
+      row,
+      logger,
+      nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+    });
+  });
   // Fenced attempt: a session recorded under one harness mode is never
   // resumed under the other. Old rows (no stamp) read as legacy for
   // compatibility and run fresh in either mode. On a mismatch the row runs a
@@ -812,6 +838,15 @@ async function processWorkerTickLeased(
     recordJobCompleted(row.kind, "skipped");
     logger(`${row.jobKey} skipped: ${reason}`);
     await clearSitBestEffort(store.sits, row.owner, row.repo, row.issueNumber ?? 0, logger);
+    await finishLimitWaitCommentsForRepo({
+      store,
+      api,
+      botUsername: config.botUsername,
+      owner: row.owner,
+      repo: row.repo,
+      logger,
+      nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+    });
     if (extras.breaker) extras.breaker.recordModelReached();
     else await store.recordRoleSuccess("worker");
     return "processed";
@@ -1771,6 +1806,14 @@ async function processWorkerTickLeased(
         previousError: row.error,
         nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
         logger,
+      });
+      await reconcileLimitWaitCommentForRow({
+        store,
+        api,
+        botUsername: config.botUsername,
+        row,
+        logger,
+        nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
       });
       await rependWorkerProvenance(store, row.id);
       return "processed";

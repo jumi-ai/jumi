@@ -17,6 +17,7 @@ import {
   resolveModelRunLimit,
   resumeLimitWaitError,
   runWithModelRunRecorder,
+  setActiveModelAdmittedCallback,
   shiftElapsedTimestamps,
   withModelRunAdmission,
 } from "../src/model_run_limit.ts";
@@ -328,9 +329,84 @@ describe("model run ledger admission", () => {
     });
     expect(ran).toBe(1);
   });
+
+  test("a throwing onModelAdmitted progress post logs and still spawns", async () => {
+    let ran = 0;
+    const logs: string[] = [];
+    const store = new MemoryReviewJobStore();
+    await store.enqueue(makeJob());
+    const row = (await store.lease("engine-1", 60_000))!;
+    const engine = withModelRunAdmission(async () => {
+      ran++;
+      return { status: "ok" as const };
+    });
+    await runWithModelRunRecorder({ limit: 1, now: () => 5_000 }, async () => {
+      bindActiveModelRunLease({ jobId: row.id, jobKey: row.jobKey, kind: row.kind, store });
+      const result = await engine({
+        model: "openai/gpt-5.5",
+        workdir: "/work/x",
+        logger: (message) => logs.push(message),
+        onModelAdmitted: async () => {
+          throw new Error("forge unavailable");
+        },
+      });
+      expect(result.status).toBe("ok");
+    });
+    expect(ran).toBe(1);
+    expect(logs.some((line) => line.includes("forge unavailable"))).toBe(true);
+  });
+
+  test("a refused model run never fires onModelAdmitted and never spawns", async () => {
+    let ran = 0;
+    let progressPosts = 0;
+    let resumedWait = 0;
+    const store = new MemoryReviewJobStore();
+    await store.enqueue(makeJob());
+    const row = (await store.lease("engine-1", 60_000))!;
+    const now = 6_000_000_000;
+    await store.admitModelRun({
+      jobId: 99,
+      jobKey: "review:o/r#99:sha",
+      kind: "review",
+      limit: 1,
+      now: new Date(now),
+    });
+    const engine = withModelRunAdmission(async () => {
+      ran++;
+      return { status: "ok" as const };
+    });
+    await runWithModelRunRecorder({ limit: 1, now: () => now + 1_000 }, async () => {
+      bindActiveModelRunLease({ jobId: row.id, jobKey: row.jobKey, kind: row.kind, store });
+      setActiveModelAdmittedCallback(() => {
+        resumedWait++;
+      });
+      await expect(
+        engine({
+          model: "openai/gpt-5.5",
+          workdir: "/work/x",
+          onModelAdmitted: () => {
+            progressPosts++;
+          },
+        })
+      ).rejects.toMatchObject({ name: "ModelRunLimitWaitError" });
+    });
+    expect(ran).toBe(0);
+    expect(progressPosts).toBe(0);
+    expect(resumedWait).toBe(0);
+  });
 });
 
 describe("limit wait marker and parked row", () => {
+  test("a fractional cap round-trips without truncating to zero", () => {
+    const marker = encodeLimitWaitMarker({
+      limitName: "MAX_API_KEY_USD_PER_MONTH",
+      dueAtMs: 50_000,
+      parkedAtMs: 10_000,
+      limit: 0.5,
+    });
+    expect(parseLimitWaitMarker(marker)?.limit).toBe(0.5);
+  });
+
   test("a held row returns to queued with fields and retry budgets intact, and pause shifts elapsed budgets", async () => {
     const store = new MemoryReviewJobStore();
     await store.enqueue(makeJob());

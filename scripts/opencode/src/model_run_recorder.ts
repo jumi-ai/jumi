@@ -41,6 +41,14 @@ interface ModelRunRecorderState {
   log?: (message: string) => void;
   lease?: ModelRunLeaseBinding & { admitted: boolean };
   issueWork?: ActiveIssueWorkState;
+  onModelAdmitted?: () => void | Promise<void>;
+  admittedNotified?: boolean;
+}
+
+/** Register a once-per-recorder callback run after the first model admission succeeds (wait resume). */
+export function setActiveModelAdmittedCallback(callback: () => void | Promise<void>): void {
+  const state = recorderStorage.getStore();
+  if (state) state.onModelAdmitted = callback;
 }
 
 export function bindActiveIssueWork(
@@ -193,6 +201,16 @@ async function beginModelRun(input?: {
       if (state.limit != null || issueWorkLimited) throw new ModelRunLimitRecordError(errorMessage(err));
     }
   }
+  if (!state.admittedNotified) {
+    state.admittedNotified = true;
+    if (state.onModelAdmitted) {
+      try {
+        await state.onModelAdmitted();
+      } catch (err) {
+        state.log?.(`model admitted callback failed: ${errorMessage(err)}`);
+      }
+    }
+  }
   const settle = async (
     call: (now: Date, id: number) => Promise<ModelRunCostResult>,
     failureLabel: string
@@ -265,6 +283,13 @@ export function withModelRunAdmission(engine: Engine): Engine {
         await assertQuotaAllowsSpawn(runtime, opts);
       }
       attempt = await beginModelRun({ apiKey, runtime });
+    }
+    if (opts.onModelAdmitted && !opts.abortSignal?.aborted) {
+      try {
+        await opts.onModelAdmitted();
+      } catch (err) {
+        opts.logger?.(`model admitted callback failed: ${errorMessage(err)}`);
+      }
     }
     if (!attempt) return engine(opts);
     let childStarted = false;
