@@ -84,6 +84,9 @@ describe("pi claude route", () => {
     expect(argv).toContain("--no-session-persistence");
     expect(argv).toContain("--strict-mcp-config");
     expect(argv).toContain("--disable-slash-commands");
+    const settingSourcesAt = argv.indexOf("--setting-sources");
+    expect(settingSourcesAt).toBeGreaterThan(-1);
+    expect(argv[settingSourcesAt + 1]).toBe("user");
     expect(argv).not.toContain("--bare");
     expect(argv).not.toContain("--mcp-config");
     const toolsAt = argv.indexOf("--tools");
