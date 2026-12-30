@@ -7,6 +7,7 @@ import { loadConfig } from "../src/config.ts";
 import { withEngineChain } from "../src/fallback.ts";
 import { encodeLimitWaitMarker, ModelRunLimitWaitError, parseLimitWaitMarker } from "../src/model_run_limit.ts";
 import { prepareQuotaRuntime } from "../src/quota_ledger.ts";
+import { isQuotaRestWaitError } from "../src/quota_rest.ts";
 import {
   findCodexSessionFile,
   parseClaudeRateLimitEvent,
@@ -23,6 +24,7 @@ import {
   type QuotaReading,
   type QuotaRuntime,
   quotaAccountStatus,
+  quotaRecoveryLimitNames,
   resolveQuotaLimits,
   SubscriptionQuotaStore,
 } from "../src/subscription_quota.ts";
@@ -369,6 +371,27 @@ describe("subscription quota readings and rest", () => {
     const expired = { ...reading({ observedAtMs: T0 + 5 }), resetAtMs: T0 + 10 };
     expect(store.ingest(expired, T0 + 20)).toBeUndefined();
     expect(store.get("claude", "weekly")?.resetAtMs).toBe(T0 + DAY);
+  });
+
+  test("memory store bumps the quota recovery revision only for an accepted reading", async () => {
+    const store = new MemoryReviewJobStore();
+    expect(await store.getQuotaRecoveryRevision?.()).toBe("0");
+    await store.recordRunnerQuotaReading?.(reading({ percent: 80, observedAtMs: T0 }));
+    expect(await store.getQuotaRecoveryRevision?.()).toBe("1");
+    // An older reading and an invalid one are rejected by restore/normalize.
+    await store.recordRunnerQuotaReading?.(reading({ percent: 10, observedAtMs: T0 - 1 }));
+    await store.recordRunnerQuotaReading?.(reading({ percent: 101, observedAtMs: T0 + 1 }));
+    expect(await store.getQuotaRecoveryRevision?.()).toBe("1");
+    await store.recordRunnerQuotaReading?.(reading({ percent: 10, observedAtMs: T0 + 1 }));
+    expect(await store.getQuotaRecoveryRevision?.()).toBe("2");
+  });
+
+  test("every quota-recovery limit is a quota rest wait; the 24-hour run limit is not", () => {
+    for (const limitName of quotaRecoveryLimitNames()) {
+      expect(isQuotaRestWaitError(new ModelRunLimitWaitError({ limitName, limit: 1, dueAtMs: T0 }))).toBe(true);
+    }
+    expect(isQuotaRestWaitError(new ModelRunLimitWaitError({ limit: 1, dueAtMs: T0 }))).toBe(false);
+    expect(isQuotaRestWaitError(new Error("nope"))).toBe(false);
   });
 
   test("a newer reading below the limit wakes parked limit waiters", async () => {

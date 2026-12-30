@@ -166,14 +166,15 @@ export class SubscriptionQuotaStore {
     return { ...reading };
   }
 
-  /** Hydrate a persisted row: newest observed reading wins, expired rows stay readable for status. */
-  restore(raw: QuotaReading): void {
+  /** Hydrate a persisted row: newest observed reading wins, expired rows stay readable for status. Returns true when stored. */
+  restore(raw: QuotaReading): boolean {
     const reading = normalizeQuotaReading(raw);
-    if (!reading) return;
+    if (!reading) return false;
     const key = readingKey(reading.account, reading.window);
     const previous = this.readings.get(key);
-    if (previous && reading.observedAtMs < previous.observedAtMs) return;
+    if (previous && reading.observedAtMs < previous.observedAtMs) return false;
     this.readings.set(key, { ...reading });
+    return true;
   }
 
   get(account: QuotaAccount, window: QuotaWindow): QuotaReading | undefined {

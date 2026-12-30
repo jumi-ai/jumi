@@ -2899,20 +2899,9 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     now?: issueWorkStore.IssueWorkNow
   ) => issueWorkStore.memorySyncIssueWorkDeploymentLimits(this, limits, now, (fn) => this.locked(fn));
   recordRunnerQuotaReading = (reading: QuotaReading) => {
-    const before = this.quotaReadings.get(reading.account, reading.window);
-    this.quotaReadings.restore(reading);
-    const after = this.quotaReadings.get(reading.account, reading.window);
     // An accepted newer reading may end a rest; advance the recovery revision
     // so a job between refusal and park rechecks instead of sleeping (#1602).
-    if (
-      after &&
-      after.observedAtMs === reading.observedAtMs &&
-      after.percent === reading.percent &&
-      after.resetAtMs === reading.resetAtMs &&
-      (!before || after.observedAtMs >= before.observedAtMs)
-    ) {
-      this.quotaRecoveryRevision++;
-    }
+    if (this.quotaReadings.restore(reading)) this.quotaRecoveryRevision++;
     return Promise.resolve();
   };
   listRunnerQuotaReadings = () => Promise.resolve(this.quotaReadings.list());

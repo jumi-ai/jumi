@@ -22,6 +22,7 @@ import {
   type QuotaRuntime,
   quotaAccountStatus,
   quotaLimitNames,
+  quotaRecoveryLimitNames,
   refreshQuotaRuntime,
   resolveQuotaRuntime,
   restingLimitForStatus,
@@ -233,10 +234,7 @@ export async function pruneRestingWithWait<T extends QuotaRunnerLike>(input: {
 
 /** True for the wait error a subscription quota rest or API-key spend cap refused a spawn with. */
 export function isQuotaRestWaitError(err: unknown): err is ModelRunLimitWaitError {
-  return (
-    isModelRunLimitWaitError(err) &&
-    (quotaLimitNames().includes(err.limitName) || err.limitName === MAX_API_KEY_USD_PER_MONTH_ENV)
-  );
+  return isModelRunLimitWaitError(err) && quotaRecoveryLimitNames().includes(err.limitName);
 }
 
 /** Translate a local filtered position back to the cached effective chain array. */
