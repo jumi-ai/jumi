@@ -29,6 +29,8 @@ const LIMIT_WAIT_COMMENT_MARKER_PREFIX = "<!-- jumi-limit-wait:";
 const STATE_MARKER_PREFIX = "<!-- jumi-limit-wait-state:";
 const WAIT_ENDED_TEXT = "This wait has ended.";
 const UNKNOWN_LIMIT_CAUSE = "a limit";
+const LIMIT_WAIT_RETRY_MS = 5 * 60_000;
+const LIMIT_WAIT_CLAIM_TTL_MS = 2 * 60_000;
 
 const TASK_LABELS: Record<string, string> = {
   implement: "implementation",
@@ -346,7 +348,30 @@ function limitWaitNoticeRecord(
     waitKey: fields.waitKey,
     waitRowId: fields.waitRowId,
     updatedAt: Date.now(),
+    claimToken: null,
+    claimExpiresAt: null,
+    retryAfter: null,
   };
+}
+
+function recordShowsDesired(record: LimitWaitNoticeRecord, desired: DesiredWait): boolean {
+  return record.waitKey === desired.key && record.body === desired.body && record.waitRowId === desired.rowId;
+}
+
+async function releaseNoticeClaim(
+  store: ReviewJobStore,
+  target: LimitWaitCommentTarget,
+  token: string,
+  retryAfter: number | null,
+  logger: (message: string) => void
+): Promise<void> {
+  const notices = limitWaitNoticesOf(store);
+  if (!notices) return;
+  try {
+    await notices.release(target.owner, target.repo, target.number, token, retryAfter);
+  } catch (err) {
+    logger(`limit wait claim release failed ${target.owner}/${target.repo}#${target.number}: ${errorMessage(err)}`);
+  }
 }
 
 async function saveConfirmedNotice(
@@ -441,6 +466,8 @@ export interface ReconcileLimitWaitCommentOpts {
   botUsername: string;
   target: LimitWaitCommentTarget;
   logger?: (message: string) => void;
+  /** Clock used for claim expiry and the five-minute failed-attempt retry floor. */
+  nowMs?: number;
   /** Row whose model run just started: its wait has ended even while the lease is held. */
   resumedRowId?: number;
   /** Jumi is off for this repository: never start a notice, only finish an existing one. */
@@ -451,7 +478,16 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
   const logger = opts.logger ?? (() => undefined);
   const { store, target } = opts;
   if (!store) return;
+  const nowMs = opts.nowMs ?? Date.now();
+  const failedRetryAfter = nowMs + LIMIT_WAIT_RETRY_MS;
   const label = `${target.owner}/${target.repo}#${target.number}`;
+  let claimToken: string | null = null;
+  const releaseClaim = async (retryAfter: number | null): Promise<void> => {
+    if (claimToken === null) return;
+    const token = claimToken;
+    claimToken = null;
+    await releaseNoticeClaim(store, target, token, retryAfter, logger);
+  };
   try {
     const notices = limitWaitNoticesOf(store);
     let record: LimitWaitNoticeRecord | undefined;
@@ -472,42 +508,76 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
       return;
     }
     let desiredWait = opts.forceEnded === true ? undefined : desiredFromRows(rows, target);
-    const marker = limitWaitCommentMarker(target.owner, target.repo, target.number);
-    if (desiredWait) {
-      if (
-        record &&
-        record.waitKey === desiredWait.key &&
-        record.body === desiredWait.body &&
-        record.waitRowId === desiredWait.rowId
-      ) {
+    if (desiredWait && record && recordShowsDesired(record, desiredWait)) return;
+    if (!desiredWait && !record) return;
+    if (notices) {
+      const token = crypto.randomUUID();
+      let claimed: LimitWaitNoticeRecord | undefined;
+      try {
+        claimed = await notices.claim(target.owner, target.repo, target.number, {
+          token,
+          nowMs,
+          expiresAtMs: nowMs + LIMIT_WAIT_CLAIM_TTL_MS,
+          ...(desiredWait
+            ? {
+                initial: {
+                  commentId: null,
+                  body: null,
+                  waitKey: null,
+                  waitRowId: null,
+                  updatedAt: nowMs,
+                },
+              }
+            : {}),
+        });
+      } catch (err) {
+        logger(`limit wait claim failed ${label}: ${errorMessage(err)}`);
         return;
       }
+      if (!claimed) return;
+      claimToken = token;
+      record = claimed;
+      // The wait may have changed while another process held the claim.
+      try {
+        rows = await listQueuedLimitWaits(store, target);
+      } catch (err) {
+        logger(`limit wait rows read failed ${label}: ${errorMessage(err)}`);
+        await releaseClaim(null);
+        return;
+      }
+      desiredWait = opts.forceEnded === true ? undefined : desiredFromRows(rows, target);
+      if (desiredWait && record && recordShowsDesired(record, desiredWait)) {
+        await releaseClaim(null);
+        return;
+      }
+    }
+    const marker = limitWaitCommentMarker(target.owner, target.repo, target.number);
+    if (desiredWait) {
       if (!opts.botUsername) {
         // Direct close/reconcile calls without the bot login can still finish
         // the comment Jumi recorded for this target.
         const commentId = record?.commentId ?? null;
         const update = (opts.api as Partial<LimitWaitCommentApi> | undefined)?.updateIssueComment;
-        if (commentId == null || typeof update !== "function") return;
+        if (commentId == null || typeof update !== "function") {
+          await releaseClaim(null);
+          return;
+        }
         try {
           await update.call(opts.api, target.owner, target.repo, commentId, desiredWait.body);
         } catch (err) {
           logger(`limit wait comment edit failed ${label}: ${errorMessage(err)}`);
+          await releaseClaim(failedRetryAfter);
           return;
         }
         await saveConfirmedNotice(store, target, commentId, desiredWait, logger);
+        await releaseClaim(null);
         return;
       }
       if (!hasCommentApi(opts.api)) {
         logger(`limit wait comment api unavailable ${label}`);
+        await releaseClaim(null);
         return;
       }
-      const pendingRecord = limitWaitNoticeRecord(target, {
-        commentId: record?.commentId ?? null,
-        body: record?.body ?? null,
-        waitKey: record?.waitKey ?? null,
-        waitRowId: record?.waitRowId ?? null,
-      });
-      if (!record) await saveNotice(store, pendingRecord, logger);
       const lookup = await findOwnedLimitWaitComment({
         api: opts.api,
         target,
@@ -516,7 +586,10 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
         label,
         logger,
       });
-      if (lookup.kind === "stop") return;
+      if (lookup.kind === "stop") {
+        await releaseClaim(failedRetryAfter);
+        return;
+      }
       if (lookup.kind === "found") {
         const { existing, parsed } = lookup;
         if (
@@ -533,6 +606,7 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
               if (newer.fresh && newer.fresh.rowId === parsed.state.rowId && existing.body === newer.fresh.body) {
                 await saveConfirmedNotice(store, target, existing.id, newer.fresh, logger);
               }
+              await releaseClaim(null);
               return;
             }
             desiredWait = newer.fresh;
@@ -540,15 +614,18 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
         }
         if (existing.body === desiredWait.body) {
           await saveConfirmedNotice(store, target, existing.id, desiredWait, logger);
+          await releaseClaim(null);
           return;
         }
         try {
           await opts.api.updateIssueComment(target.owner, target.repo, existing.id, desiredWait.body);
         } catch (err) {
           logger(`limit wait comment edit failed ${label}: ${errorMessage(err)}`);
+          await releaseClaim(failedRetryAfter);
           return;
         }
         await saveConfirmedNotice(store, target, existing.id, desiredWait, logger);
+        await releaseClaim(null);
         return;
       }
       let created: unknown;
@@ -556,48 +633,61 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
         created = await opts.api.createIssueComment(target.owner, target.repo, target.number, desiredWait.body);
       } catch (err) {
         logger(`limit wait comment post failed ${label}: ${errorMessage(err)}`);
+        await releaseClaim(failedRetryAfter);
         return;
       }
       await saveConfirmedNotice(store, target, commentIdOf(created), desiredWait, logger);
+      await releaseClaim(null);
       return;
     }
 
     // No queued limit wait remains for this target.
-    if (!record) return;
+    if (!record) {
+      await releaseClaim(null);
+      return;
+    }
     if (opts.forceEnded !== true && record.waitRowId != null && opts.resumedRowId !== record.waitRowId) {
       let heldRow: ReviewJobRecord | undefined;
       try {
         heldRow = await store.get(record.waitRowId);
       } catch (err) {
         logger(`limit wait resume read failed ${label}: ${errorMessage(err)}`);
+        await releaseClaim(null);
         return;
       }
       if (heldRow && heldRow.state === "leased") {
         // An early check leased the job but has not run a model yet: keep the
         // comment through the check instead of ending and reposting it.
+        await releaseClaim(null);
         return;
       }
     }
     if (notices && record.waitRowId != null) {
-      record = { ...record, waitRowId: null, updatedAt: Date.now() };
+      record = { ...record, waitRowId: null, updatedAt: nowMs };
       await saveNotice(store, record, logger);
     }
     const ended = endedWait(target);
     if (!opts.botUsername) {
       const commentId = record.commentId ?? null;
       const update = (opts.api as Partial<LimitWaitCommentApi> | undefined)?.updateIssueComment;
-      if (commentId == null || typeof update !== "function") return;
+      if (commentId == null || typeof update !== "function") {
+        await releaseClaim(null);
+        return;
+      }
       try {
         await update.call(opts.api, target.owner, target.repo, commentId, ended.body);
       } catch (err) {
         logger(`limit wait comment end failed ${label}: ${errorMessage(err)}`);
+        await releaseClaim(failedRetryAfter);
         return;
       }
       await deleteNotice(store, target, logger);
+      await releaseClaim(null);
       return;
     }
     if (!hasCommentApi(opts.api)) {
       logger(`limit wait comment api unavailable ${label}`);
+      await releaseClaim(null);
       return;
     }
     const lookup = await findOwnedLimitWaitComment({
@@ -608,9 +698,13 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
       label,
       logger,
     });
-    if (lookup.kind === "stop") return;
+    if (lookup.kind === "stop") {
+      await releaseClaim(failedRetryAfter);
+      return;
+    }
     if (lookup.kind === "missing") {
       await deleteNotice(store, target, logger);
+      await releaseClaim(null);
       return;
     }
     const { existing, parsed } = lookup;
@@ -618,32 +712,65 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
       const newer = await newerWaitState(store, target, parsed.state.rowId);
       if (newer.active) {
         // A newer wait landed after this pass read the ledger: never end it.
-        if (!newer.fresh) return;
+        if (!newer.fresh) {
+          await releaseClaim(null);
+          return;
+        }
         if (existing.body !== newer.fresh.body) {
           try {
             await opts.api.updateIssueComment(target.owner, target.repo, existing.id, newer.fresh.body);
           } catch (err) {
             logger(`limit wait comment edit failed ${label}: ${errorMessage(err)}`);
+            await releaseClaim(failedRetryAfter);
             return;
           }
         }
         await saveConfirmedNotice(store, target, existing.id, newer.fresh, logger);
+        await releaseClaim(null);
         return;
       }
     }
     if (existing.body === ended.body) {
       await deleteNotice(store, target, logger);
+      await releaseClaim(null);
       return;
     }
     try {
       await opts.api.updateIssueComment(target.owner, target.repo, existing.id, ended.body);
     } catch (err) {
       logger(`limit wait comment end failed ${label}: ${errorMessage(err)}`);
+      await releaseClaim(failedRetryAfter);
+      return;
+    }
+    // A wait may have been parked while the ended edit was in flight: keep its
+    // notice so the next pass shows the newest state instead of dropping it.
+    let freshWait: DesiredWait | undefined;
+    if (opts.forceEnded !== true) {
+      try {
+        freshWait = desiredFromRows(await listQueuedLimitWaits(store, target), target);
+      } catch {
+        freshWait = undefined;
+      }
+    }
+    if (freshWait) {
+      await saveNotice(
+        store,
+        limitWaitNoticeRecord(target, {
+          commentId: existing.id,
+          body: ended.body,
+          waitKey: ended.key,
+          waitRowId: null,
+        }),
+        logger
+      );
+      await releaseClaim(null);
       return;
     }
     await deleteNotice(store, target, logger);
+    await releaseClaim(null);
   } catch (err) {
     logger(`limit wait comment reconcile failed ${label}: ${errorMessage(err)}`);
+    await releaseClaim(null);
   }
 }
 
@@ -653,6 +780,7 @@ export async function reconcileLimitWaitCommentForRow(opts: {
   botUsername: string;
   row: Pick<ReviewJobRecord, "kind" | "owner" | "repo" | "issueNumber" | "prNumber">;
   logger?: (message: string) => void;
+  nowMs?: number;
   resumedRowId?: number;
 }): Promise<void> {
   const target = limitWaitCommentTarget(opts.row);
@@ -663,6 +791,7 @@ export async function reconcileLimitWaitCommentForRow(opts: {
     botUsername: opts.botUsername,
     target,
     ...(opts.logger ? { logger: opts.logger } : {}),
+    ...(opts.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
     ...(opts.resumedRowId !== undefined ? { resumedRowId: opts.resumedRowId } : {}),
   });
 }
@@ -674,6 +803,7 @@ export async function reconcileResumedLimitWaitCommentForRow(opts: {
   botUsername: string;
   row: Pick<ReviewJobRecord, "id" | "kind" | "owner" | "repo" | "issueNumber" | "prNumber">;
   logger?: (message: string) => void;
+  nowMs?: number;
 }): Promise<void> {
   const target = limitWaitCommentTarget(opts.row);
   if (!target) return;
@@ -693,6 +823,7 @@ export async function reconcileResumedLimitWaitCommentForRow(opts: {
     target,
     resumedRowId: opts.row.id,
     ...(opts.logger ? { logger: opts.logger } : {}),
+    ...(opts.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
   });
 }
 
@@ -704,6 +835,7 @@ export async function reconcileLimitWaitCommentsForRepo(opts: {
   owner: string;
   repo: string;
   logger?: (message: string) => void;
+  nowMs?: number;
   forceEnded?: boolean;
 }): Promise<void> {
   const notices = limitWaitNoticesOf(opts.store);
@@ -722,6 +854,7 @@ export async function reconcileLimitWaitCommentsForRepo(opts: {
       botUsername: opts.botUsername,
       target: { owner: record.owner, repo: record.repo, number: record.number },
       ...(opts.logger ? { logger: opts.logger } : {}),
+      ...(opts.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
       ...(opts.forceEnded ? { forceEnded: true } : {}),
     });
   }
@@ -735,6 +868,7 @@ export async function finishLimitWaitCommentsForRepo(opts: {
   owner: string;
   repo: string;
   logger?: (message: string) => void;
+  nowMs?: number;
 }): Promise<void> {
   await reconcileLimitWaitCommentsForRepo({ ...opts, forceEnded: true });
 }
@@ -745,6 +879,7 @@ export async function reconcileLimitWaitCommentsOnTick(opts: {
   api: unknown;
   botUsername: string;
   logger?: (message: string) => void;
+  nowMs?: number;
 }): Promise<number> {
   const targets = new Map<string, LimitWaitCommentTarget>();
   const addTarget = (target: LimitWaitCommentTarget | undefined) => {
@@ -771,6 +906,7 @@ export async function reconcileLimitWaitCommentsOnTick(opts: {
       botUsername: opts.botUsername,
       target,
       ...(opts.logger ? { logger: opts.logger } : {}),
+      ...(opts.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
     });
   }
   return targets.size;

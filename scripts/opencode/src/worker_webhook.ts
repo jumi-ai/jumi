@@ -458,6 +458,8 @@ export async function cancelLedgerWorkerJobs(opts: {
   /** Legacy deployment allowlist field; ignored for the required-owner decision. */
   ownerPolicy?: import("./owner_settings.ts").OwnerPolicy;
   reviewTrust?: HandleWorkerWebhookDeps["reviewTrust"];
+  /** Clock for the limit-wait notice reconcile (tests pass a fixed tick time). */
+  nowMs?: number;
 }): Promise<{ key: string; cancelled: true }> {
   const key = cancelKey(opts.owner, opts.repo, opts.issueNumber);
   // A held suggestion `pending` must resolve before the latch wipe below destroys the only record of it.
@@ -513,6 +515,7 @@ export async function cancelLedgerWorkerJobs(opts: {
       owner: opts.owner,
       repo: opts.repo,
       ...(opts.logger ? { logger: opts.logger } : {}),
+      ...(opts.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
     });
   } catch (err) {
     opts.logger?.(`limit wait comment cancel reconcile failed ${key}: ${errorMessage(err)}`);

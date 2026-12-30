@@ -22,6 +22,20 @@ export interface LimitWaitNoticeRecord {
   /** Queued wait row displayed by the comment; null once the wait ended. */
   waitRowId: number | null;
   updatedAt: number;
+  /** Process holding the ledger claim while it makes a forge call, if any. */
+  claimToken: string | null;
+  /** Wall-clock time the claim expires on its own. */
+  claimExpiresAt: number | null;
+  /** Failed attempt retry floor: no process may claim the notice before this time. */
+  retryAfter: number | null;
+}
+
+export interface LimitWaitNoticeClaimInput {
+  token: string;
+  nowMs: number;
+  expiresAtMs: number;
+  /** Pending record fields used only when no notice exists yet. */
+  initial?: Pick<LimitWaitNoticeRecord, "commentId" | "body" | "waitKey" | "waitRowId" | "updatedAt">;
 }
 
 export interface LimitWaitNoticeStore {
@@ -29,6 +43,15 @@ export interface LimitWaitNoticeStore {
   put(record: LimitWaitNoticeRecord): Promise<void>;
   delete(owner: string, repo: string, number: number): Promise<void>;
   list(owner?: string, repo?: string): Promise<LimitWaitNoticeRecord[]>;
+  /** Atomically claim a record when unclaimed and past its retry floor. */
+  claim(
+    owner: string,
+    repo: string,
+    number: number,
+    input: LimitWaitNoticeClaimInput
+  ): Promise<LimitWaitNoticeRecord | undefined>;
+  /** Release a held claim (fenced by token) and set the next retry floor (or null on success). */
+  release(owner: string, repo: string, number: number, token: string, retryAfterMs: number | null): Promise<void>;
 }
 
 export interface QueuedLimitWaitRow {
@@ -53,9 +76,18 @@ CREATE TABLE IF NOT EXISTS jumi_limit_wait_notices (
   wait_key TEXT,
   wait_row_id BIGINT,
   updated_at_ms BIGINT NOT NULL,
+  claim_token TEXT,
+  claim_expires_at_ms BIGINT,
+  retry_after_ms BIGINT,
   PRIMARY KEY (owner, repo, number)
 );
+ALTER TABLE jumi_limit_wait_notices ADD COLUMN IF NOT EXISTS claim_token TEXT;
+ALTER TABLE jumi_limit_wait_notices ADD COLUMN IF NOT EXISTS claim_expires_at_ms BIGINT;
+ALTER TABLE jumi_limit_wait_notices ADD COLUMN IF NOT EXISTS retry_after_ms BIGINT;
 `;
+
+const NOTICE_COLUMNS =
+  "owner, repo, number, comment_id, body, wait_key, wait_row_id, updated_at_ms, claim_token, claim_expires_at_ms, retry_after_ms";
 
 function noticeKey(owner: string, repo: string, number: number): string {
   return `${owner}\0${repo}\0${number}`;
@@ -82,12 +114,69 @@ export class MemoryLimitWaitNoticeStore implements LimitWaitNoticeStore {
   }
 
   put(record: LimitWaitNoticeRecord): Promise<void> {
-    this.records.set(noticeKey(record.owner, record.repo, record.number), cloneNotice(record));
+    const key = noticeKey(record.owner, record.repo, record.number);
+    const existing = this.records.get(key);
+    const next = cloneNotice(record);
+    next.claimToken = existing?.claimToken ?? null;
+    next.claimExpiresAt = existing?.claimExpiresAt ?? null;
+    next.retryAfter = existing?.retryAfter ?? null;
+    this.records.set(key, next);
     return Promise.resolve();
   }
 
   delete(owner: string, repo: string, number: number): Promise<void> {
     this.records.delete(noticeKey(owner, repo, number));
+    return Promise.resolve();
+  }
+
+  claim(
+    owner: string,
+    repo: string,
+    number: number,
+    input: LimitWaitNoticeClaimInput
+  ): Promise<LimitWaitNoticeRecord | undefined> {
+    const key = noticeKey(owner, repo, number);
+    const existing = this.records.get(key);
+    if (!existing && !input.initial) return Promise.resolve(undefined);
+    const current: LimitWaitNoticeRecord = existing
+      ? cloneNotice(existing)
+      : {
+          owner,
+          repo,
+          number,
+          commentId: input.initial?.commentId ?? null,
+          body: input.initial?.body ?? null,
+          waitKey: input.initial?.waitKey ?? null,
+          waitRowId: input.initial?.waitRowId ?? null,
+          updatedAt: input.initial?.updatedAt ?? input.nowMs,
+          claimToken: null,
+          claimExpiresAt: null,
+          retryAfter: null,
+        };
+    if (current.claimToken != null && current.claimExpiresAt != null && current.claimExpiresAt > input.nowMs) {
+      return Promise.resolve(undefined);
+    }
+    if (current.retryAfter != null && current.retryAfter > input.nowMs) return Promise.resolve(undefined);
+    const claimed: LimitWaitNoticeRecord = {
+      ...current,
+      claimToken: input.token,
+      claimExpiresAt: input.expiresAtMs,
+      retryAfter: null,
+    };
+    this.records.set(key, cloneNotice(claimed));
+    return Promise.resolve(cloneNotice(claimed));
+  }
+
+  release(owner: string, repo: string, number: number, token: string, retryAfterMs: number | null): Promise<void> {
+    const key = noticeKey(owner, repo, number);
+    const existing = this.records.get(key);
+    if (!existing || existing.claimToken !== token) return Promise.resolve();
+    this.records.set(key, {
+      ...existing,
+      claimToken: null,
+      claimExpiresAt: null,
+      retryAfter: retryAfterMs,
+    });
     return Promise.resolve();
   }
 
@@ -109,7 +198,7 @@ export class PgLimitWaitNoticeStore implements LimitWaitNoticeStore {
 
   async get(owner: string, repo: string, number: number): Promise<LimitWaitNoticeRecord | undefined> {
     const rows = await this.sql.unsafe(
-      `SELECT owner, repo, number, comment_id, body, wait_key, wait_row_id, updated_at_ms
+      `SELECT ${NOTICE_COLUMNS}
        FROM jumi_limit_wait_notices
        WHERE owner = $1 AND repo = $2 AND number = $3`,
       [owner, repo, number]
@@ -119,6 +208,7 @@ export class PgLimitWaitNoticeStore implements LimitWaitNoticeStore {
   }
 
   async put(record: LimitWaitNoticeRecord): Promise<void> {
+    // Claim columns belong to claim()/release() and stay untouched on update.
     await this.sql.unsafe(
       `INSERT INTO jumi_limit_wait_notices
          (owner, repo, number, comment_id, body, wait_key, wait_row_id, updated_at_ms)
@@ -154,18 +244,82 @@ export class PgLimitWaitNoticeStore implements LimitWaitNoticeStore {
     const rows =
       owner !== undefined && repo !== undefined
         ? await this.sql.unsafe(
-            `SELECT owner, repo, number, comment_id, body, wait_key, wait_row_id, updated_at_ms
+            `SELECT ${NOTICE_COLUMNS}
              FROM jumi_limit_wait_notices
              WHERE lower(owner) = lower($1) AND lower(repo) = lower($2)
              ORDER BY owner, repo, number`,
             [owner, repo]
           )
         : await this.sql.unsafe(
-            `SELECT owner, repo, number, comment_id, body, wait_key, wait_row_id, updated_at_ms
+            `SELECT ${NOTICE_COLUMNS}
              FROM jumi_limit_wait_notices
              ORDER BY owner, repo, number`
           );
     return asRows<Record<string, unknown>>(rows).map((row) => mapNotice(row));
+  }
+
+  async claim(
+    owner: string,
+    repo: string,
+    number: number,
+    input: LimitWaitNoticeClaimInput
+  ): Promise<LimitWaitNoticeRecord | undefined> {
+    const rows = input.initial
+      ? await this.sql.unsafe(
+          `INSERT INTO jumi_limit_wait_notices
+             (owner, repo, number, comment_id, body, wait_key, wait_row_id, updated_at_ms,
+              claim_token, claim_expires_at_ms, retry_after_ms)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL)
+           ON CONFLICT (owner, repo, number) DO UPDATE SET
+             claim_token = EXCLUDED.claim_token,
+             claim_expires_at_ms = EXCLUDED.claim_expires_at_ms,
+             retry_after_ms = NULL
+           WHERE (jumi_limit_wait_notices.claim_token IS NULL
+                  OR jumi_limit_wait_notices.claim_expires_at_ms IS NULL
+                  OR jumi_limit_wait_notices.claim_expires_at_ms <= $11)
+             AND (jumi_limit_wait_notices.retry_after_ms IS NULL
+                  OR jumi_limit_wait_notices.retry_after_ms <= $11)
+           RETURNING ${NOTICE_COLUMNS}`,
+          [
+            owner,
+            repo,
+            number,
+            input.initial.commentId,
+            input.initial.body,
+            input.initial.waitKey,
+            input.initial.waitRowId,
+            input.initial.updatedAt,
+            input.token,
+            input.expiresAtMs,
+            input.nowMs,
+          ]
+        )
+      : await this.sql.unsafe(
+          `UPDATE jumi_limit_wait_notices
+           SET claim_token = $4, claim_expires_at_ms = $5, retry_after_ms = NULL
+           WHERE owner = $1 AND repo = $2 AND number = $3
+             AND (claim_token IS NULL OR claim_expires_at_ms IS NULL OR claim_expires_at_ms <= $6)
+             AND (retry_after_ms IS NULL OR retry_after_ms <= $6)
+           RETURNING ${NOTICE_COLUMNS}`,
+          [owner, repo, number, input.token, input.expiresAtMs, input.nowMs]
+        );
+    const row = asRows<Record<string, unknown>>(rows)[0];
+    return row ? mapNotice(row) : undefined;
+  }
+
+  async release(
+    owner: string,
+    repo: string,
+    number: number,
+    token: string,
+    retryAfterMs: number | null
+  ): Promise<void> {
+    await this.sql.unsafe(
+      `UPDATE jumi_limit_wait_notices
+       SET claim_token = NULL, claim_expires_at_ms = NULL, retry_after_ms = $5
+       WHERE owner = $1 AND repo = $2 AND number = $3 AND claim_token = $4`,
+      [owner, repo, number, token, retryAfterMs]
+    );
   }
 }
 
@@ -190,6 +344,9 @@ function mapNotice(row: Record<string, unknown>): LimitWaitNoticeRecord {
     waitKey: stringOrNull(row.wait_key),
     waitRowId: numberOrNull(row.wait_row_id),
     updatedAt: Number.isFinite(updated) ? updated : 0,
+    claimToken: stringOrNull(row.claim_token),
+    claimExpiresAt: numberOrNull(row.claim_expires_at_ms),
+    retryAfter: numberOrNull(row.retry_after_ms),
   };
 }
 
@@ -201,7 +358,9 @@ export function limitWaitNoticesOf(store: unknown): LimitWaitNoticeStore | undef
     typeof methods.get !== "function" ||
     typeof methods.put !== "function" ||
     typeof methods.delete !== "function" ||
-    typeof methods.list !== "function"
+    typeof methods.list !== "function" ||
+    typeof methods.claim !== "function" ||
+    typeof methods.release !== "function"
   ) {
     return undefined;
   }

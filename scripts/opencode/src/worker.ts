@@ -687,11 +687,12 @@ export function processWorkerTick(
   aborts?: Map<string, AbortController>,
   pids?: Map<string, number>
 ): Promise<"idle" | "processed"> {
+  const tickNow = () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now();
   return runWithModelRunRecorder(
     {
       limit: resolveModelRunLimit(config),
       usdCap: resolveApiKeyUsdCap(config),
-      now: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+      now: tickNow,
       log: logger,
     },
     async () => {
@@ -705,7 +706,13 @@ export function processWorkerTick(
       const result = await runWithQuotaRuntime(quotaRuntime, () =>
         processWorkerTickLeased(store, config, api, leasedBy, { ...extras, quotaRuntime }, logger, aborts, pids)
       );
-      await reconcileLimitWaitCommentsOnTick({ store, api, botUsername: config.botUsername, logger });
+      await reconcileLimitWaitCommentsOnTick({
+        store,
+        api,
+        botUsername: config.botUsername,
+        logger,
+        nowMs: tickNow(),
+      });
       return result;
     }
   );
@@ -783,6 +790,7 @@ async function processWorkerTickLeased(
       botUsername: config.botUsername,
       row,
       logger,
+      nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
     });
   });
   // Fenced attempt: a session recorded under one harness mode is never
@@ -837,6 +845,7 @@ async function processWorkerTickLeased(
       owner: row.owner,
       repo: row.repo,
       logger,
+      nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
     });
     if (extras.breaker) extras.breaker.recordModelReached();
     else await store.recordRoleSuccess("worker");
@@ -1798,7 +1807,14 @@ async function processWorkerTickLeased(
         nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
         logger,
       });
-      await reconcileLimitWaitCommentForRow({ store, api, botUsername: config.botUsername, row, logger });
+      await reconcileLimitWaitCommentForRow({
+        store,
+        api,
+        botUsername: config.botUsername,
+        row,
+        logger,
+        nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+      });
       await rependWorkerProvenance(store, row.id);
       return "processed";
     }

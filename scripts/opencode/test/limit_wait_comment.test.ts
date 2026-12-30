@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { MAX_API_KEY_USD_PER_MONTH_ENV } from "../src/api_key_spend.ts";
 import { shouldEnqueueIssueCommentFollowUp } from "../src/followup_webhook.ts";
+import { reconcileLimitWaitCommentForRow, reconcileLimitWaitCommentsOnTick } from "../src/limit_wait_comment.ts";
 import {
   beforeModelRun,
   bindActiveModelRunLease,
+  encodeLimitWaitMarker,
   ModelRunLimitWaitError,
   runWithModelRunRecorder,
   setActiveModelAdmittedCallback,
@@ -17,62 +19,11 @@ import { settleReviewsForClosedPull } from "../src/worker_pr_close.ts";
 import { cancelLedgerWorkerJobs } from "../src/worker_webhook.ts";
 import { makeIssueApi } from "./fakes/forge.ts";
 import { makeComment, makeIssue, makeIssueJob, makePR, makeRepo, makeUser, makeWorkerConfig } from "./fixtures.ts";
+import { deferredGate, statefulLimitWaitComments as statefulComments, waitFor } from "./harness/limit_wait_comments.ts";
 import { withDirs } from "./harness/temp.ts";
 
 const T0 = Date.UTC(2026, 0, 2, 9, 0, 0);
 const DAY = 24 * 60 * 60 * 1000;
-
-interface FakeComment {
-  index: number;
-  id: number;
-  body: string;
-  user: { login: string };
-}
-
-function statefulComments(
-  opts: { pulls?: () => Promise<unknown[]>; settings?: string | (() => string | undefined) } = {}
-) {
-  const comments: FakeComment[] = [];
-  const state = { failFind: false, failCreate: false, failUpdate: false };
-  let nextId = 1;
-  let creates = 0;
-  let edits = 0;
-  const api = makeIssueApi({
-    getRepo: async () => makeRepo(),
-    getRepoFile: async () => {
-      const content = typeof opts.settings === "function" ? opts.settings() : opts.settings;
-      return content !== undefined ? { found: true as const, content } : { found: false as const };
-    },
-    listOpenPulls: async () => (opts.pulls ? await opts.pulls() : []) as never,
-    findStickyIssueComment: async (_owner, _repo, index, botUsername, marker) => {
-      if (state.failFind) throw new Error("forge unavailable");
-      const found = comments.find(
-        (c) => c.index === index && c.user.login.toLowerCase() === botUsername.toLowerCase() && c.body.includes(marker)
-      );
-      return found ? { id: found.id, body: found.body } : undefined;
-    },
-    createIssueComment: async (_owner, _repo, index, body) => {
-      if (state.failCreate) throw new Error("forge unavailable");
-      creates++;
-      const comment: FakeComment = { index, id: nextId++, body, user: { login: "jumi" } };
-      comments.push(comment);
-      return { id: comment.id, body, user: comment.user, created_at: "", updated_at: "" };
-    },
-    updateIssueComment: async (_owner, _repo, commentId, body) => {
-      if (state.failUpdate) throw new Error("forge unavailable");
-      edits++;
-      const found = comments.find((c) => c.id === commentId);
-      if (found) found.body = body;
-      return { id: commentId, body, user: { login: "jumi" }, created_at: "", updated_at: "" };
-    },
-  });
-  const seed = (index: number, body: string, login = "jumi") => {
-    const comment: FakeComment = { index, id: nextId++, body, user: { login } };
-    comments.push(comment);
-    return comment;
-  };
-  return { api, comments, state, seed, stats: () => ({ creates, edits }) };
-}
 
 async function tick(
   store: MemoryReviewJobStore,
@@ -742,6 +693,7 @@ describe("limit wait resume, reuse and cancellation", () => {
 
       forge.state.failFind = true;
       forge.state.failUpdate = true;
+      const cancelAt = T0 + 1_000;
       await cancelLedgerWorkerJobs({
         store,
         api: forge.api as never,
@@ -749,13 +701,17 @@ describe("limit wait resume, reuse and cancellation", () => {
         repo: "demo",
         issueNumber: 13,
         botUsername: "jumi",
+        nowMs: cancelAt,
       });
       expect((await store.get(2))?.state).toBe("cancelled");
       expect(forge.comments.find((c) => c.id === active.id)?.body).toContain("new issues per day");
 
       forge.state.failFind = false;
       forge.state.failUpdate = false;
-      await tick(store, forge.api, home, workdir, { now: T0 + 2_000 });
+      // The failed attempt sets a five-minute retry floor for this notice.
+      await tick(store, forge.api, home, workdir, { now: cancelAt + 5 * 60_000 - 1 });
+      expect(forge.comments.find((c) => c.id === active.id)?.body).toContain("new issues per day");
+      await tick(store, forge.api, home, workdir, { now: cancelAt + 5 * 60_000 });
       expect(forge.comments.find((c) => c.id === active.id)?.body).toContain("This wait has ended.");
       expect(forge.comments.find((c) => c.id === active.id)?.id).toBe(active.id);
     });
@@ -809,6 +765,226 @@ describe("limit wait resume, reuse and cancellation", () => {
       expect((await store2.get(1))?.state).toBe("queued");
       expect(forge2.comments).toHaveLength(0);
       expect(store2.modelRuns).toHaveLength(0);
+    });
+  });
+});
+
+describe("limit wait comment ledger claims and retries", () => {
+  test("a park and a router tick at the same moment leave exactly one comment", async () => {
+    await withDirs(async (home, workdir) => {
+      const store = new MemoryReviewJobStore();
+      const forge = statefulComments();
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d1" }));
+      const gate = deferredGate();
+      forge.state.findGate = gate.promise;
+      const park = tick(store, forge.api, home, workdir, {
+        now: T0,
+        extras: throwing(
+          "implement",
+          new ModelRunLimitWaitError({
+            limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+            limit: 1,
+            dueAtMs: T0 + DAY,
+          })
+        ),
+      });
+      await waitFor(() => forge.calls().find === 1, "the park to claim and search");
+
+      await reconcileLimitWaitCommentsOnTick({ store, api: forge.api, botUsername: "jumi", nowMs: T0 });
+      expect(forge.calls()).toEqual({ find: 1, create: 0, update: 0 });
+
+      gate.release();
+      forge.state.findGate = null;
+      await park;
+      expect(forge.comments.filter((c) => c.index === 12)).toHaveLength(1);
+      expect(forge.stats()).toEqual({ creates: 1, edits: 0 });
+      expect(forge.calls()).toEqual({ find: 1, create: 1, update: 0 });
+      const notice = await store.limitWaitNotices.get("kirmanak", "demo", 12);
+      expect(notice?.claimToken).toBeNull();
+      expect(notice?.commentId).toBe(forge.comments[0]!.id);
+    });
+  });
+
+  test("20 ticks within a minute after a refused post make no forge requests; the comment appears after five minutes", async () => {
+    await withDirs(async (home, workdir) => {
+      const store = new MemoryReviewJobStore();
+      const forge = statefulComments();
+      forge.state.failCreate = true;
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d1" }));
+      await tick(store, forge.api, home, workdir, {
+        now: T0,
+        extras: throwing(
+          "implement",
+          new ModelRunLimitWaitError({
+            limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+            limit: 1,
+            dueAtMs: T0 + DAY,
+          })
+        ),
+      });
+      expect(forge.comments).toHaveLength(0);
+      const refused = forge.calls();
+      expect(refused).toEqual({ find: 1, create: 1, update: 0 });
+
+      for (let i = 0; i < 20; i++) {
+        await reconcileLimitWaitCommentsOnTick({
+          store,
+          api: forge.api,
+          botUsername: "jumi",
+          nowMs: T0 + 1_000 + i * 2_000,
+        });
+      }
+      expect(forge.calls()).toEqual(refused);
+
+      forge.state.failCreate = false;
+      await reconcileLimitWaitCommentsOnTick({
+        store,
+        api: forge.api,
+        botUsername: "jumi",
+        nowMs: T0 + 5 * 60_000 - 1,
+      });
+      expect(forge.comments).toHaveLength(0);
+      await reconcileLimitWaitCommentsOnTick({
+        store,
+        api: forge.api,
+        botUsername: "jumi",
+        nowMs: T0 + 5 * 60_000,
+      });
+      expect(forge.comments.filter((c) => c.index === 12)).toHaveLength(1);
+      expect(forge.comments[0]!.body).toContain("model starts per 24 hours");
+      expect(forge.stats()).toEqual({ creates: 1, edits: 0 });
+      expect(forge.calls()).toEqual({ find: 2, create: 2, update: 0 });
+    });
+  });
+
+  test("an ownership-unclear comment is searched at most once per five minutes", async () => {
+    await withDirs(async (home, workdir) => {
+      const store = new MemoryReviewJobStore();
+      const forge = statefulComments();
+      await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d1" }));
+      await tick(store, forge.api, home, workdir, {
+        now: T0,
+        extras: throwing(
+          "implement",
+          new ModelRunLimitWaitError({
+            limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+            limit: 1,
+            dueAtMs: T0 + DAY,
+          })
+        ),
+      });
+      forge.comments[0]!.body += "\nchanged by hand";
+      const row = store.rows[0]!;
+      row.error = encodeLimitWaitMarker({
+        limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+        limit: 1,
+        dueAtMs: T0 + 2 * DAY,
+        parkedAtMs: T0,
+        carriedError: null,
+      });
+      await reconcileLimitWaitCommentForRow({
+        store,
+        api: forge.api,
+        botUsername: "jumi",
+        row,
+        nowMs: T0 + 1_000,
+      });
+      expect(forge.calls()).toEqual({ find: 2, create: 1, update: 0 });
+      for (let i = 0; i < 20; i++) {
+        await reconcileLimitWaitCommentsOnTick({
+          store,
+          api: forge.api,
+          botUsername: "jumi",
+          nowMs: T0 + 2_000 + i * 2_000,
+        });
+      }
+      expect(forge.calls()).toEqual({ find: 2, create: 1, update: 0 });
+      expect(forge.comments[0]!.body).toContain("changed by hand");
+    });
+  });
+
+  test("an older edit that finishes late does not stay visible after a newer wait appears", async () => {
+    await withDirs(async (home, workdir) => {
+      const store = new MemoryReviewJobStore();
+      const forge = statefulComments();
+      await store.enqueueIssue(
+        makeIssueJob({ issueNumber: 12, prNumber: 50, mode: "follow-up", headSha: "headsha", delivery: "f1" })
+      );
+      await tick(store, forge.api, home, workdir, {
+        now: T0,
+        extras: throwing(
+          "followUp",
+          new ModelRunLimitWaitError({
+            limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+            limit: 1,
+            dueAtMs: T0 + DAY,
+          })
+        ),
+      });
+      const olderRow = store.rows[0]!;
+      olderRow.error = encodeLimitWaitMarker({
+        limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+        limit: 1,
+        dueAtMs: T0 + 2 * DAY,
+        parkedAtMs: T0,
+        carriedError: null,
+      });
+      const gate = deferredGate();
+      forge.state.updateGate = gate.promise;
+      const older = reconcileLimitWaitCommentForRow({
+        store,
+        api: forge.api,
+        botUsername: "jumi",
+        row: olderRow,
+        nowMs: T0 + 1_000,
+      });
+      await waitFor(() => forge.calls().update === 1, "the older edit to start");
+
+      await store.enqueueIssue(
+        makeIssueJob({ issueNumber: 13, prNumber: 50, mode: "conflict", headSha: "headsha2", delivery: "c1" })
+      );
+      const newerRow = store.rows.find((r) => r.delivery === "c1")!;
+      newerRow.error = encodeLimitWaitMarker({
+        limitName: MAX_QUOTA_PERCENT_WEEKLY_ENV,
+        limit: 80,
+        dueAtMs: T0 + 4 * DAY,
+        parkedAtMs: T0 + 2_000,
+        carriedError: null,
+      });
+      await reconcileLimitWaitCommentForRow({
+        store,
+        api: forge.api,
+        botUsername: "jumi",
+        row: newerRow,
+        nowMs: T0 + 2_000,
+      });
+      expect(forge.calls()).toEqual({ find: 2, create: 1, update: 1 });
+
+      gate.release();
+      forge.state.updateGate = null;
+      await older;
+      expect(forge.comments[0]!.body).toContain("follow-up task");
+      expect(forge.comments[0]!.body).toContain("model starts per 24 hours");
+      const afterOlder = await store.limitWaitNotices.get("kirmanak", "demo", 50);
+      expect(afterOlder?.body).toBe(forge.comments[0]!.body);
+      expect(afterOlder?.waitRowId).toBe(olderRow.id);
+
+      await reconcileLimitWaitCommentForRow({
+        store,
+        api: forge.api,
+        botUsername: "jumi",
+        row: newerRow,
+        nowMs: T0 + 3_000,
+      });
+      expect(forge.comments.filter((c) => c.index === 50)).toHaveLength(1);
+      expect(forge.comments[0]!.body).toContain("conflict resolution task");
+      expect(forge.comments[0]!.body).toContain("weekly subscription use");
+      expect(forge.comments[0]!.body).not.toContain("model starts per 24 hours");
+      expect(forge.stats()).toEqual({ creates: 1, edits: 2 });
+      const notice = await store.limitWaitNotices.get("kirmanak", "demo", 50);
+      expect(notice?.body).toBe(forge.comments[0]!.body);
+      expect(notice?.waitRowId).toBe(newerRow.id);
+      expect(forge.calls()).toEqual({ find: 3, create: 1, update: 2 });
     });
   });
 });
