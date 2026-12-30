@@ -15,6 +15,7 @@ import {
   postReviewRunningAfterLimitWait,
   REVIEW_PLAIN_PENDING_DESCRIPTION,
   REVIEW_RUNNING_DESCRIPTION,
+  reconcileReviewLimitWaitAfterPark,
   reconcileReviewLimitWaitForRow,
   reconcileReviewLimitWaitOnTick,
   reviewLimitWaitDescription,
@@ -106,6 +107,22 @@ function seedStatus(
   status: Omit<RecordedStatus, "id" | "sha"> & { sha?: string }
 ) {
   forge.seed({ sha: "headsha", ...status });
+}
+
+function countNoticeClaims(store: MemoryReviewJobStore) {
+  const notices = store.reviewLimitWaitNotices!;
+  const counts = { claim: 0, release: 0 };
+  const claim = notices.claim.bind(notices);
+  notices.claim = async (...args: Parameters<typeof claim>) => {
+    counts.claim++;
+    return claim(...args);
+  };
+  const release = notices.release.bind(notices);
+  notices.release = async (...args: Parameters<typeof release>) => {
+    counts.release++;
+    return release(...args);
+  };
+  return counts;
 }
 
 async function parkedRow(
@@ -234,6 +251,14 @@ describe("review limit wait status (direct reconciliation)", () => {
     await reconcileReviewLimitWaitForRow({ store, api: forge.api, row, logger: () => undefined, nowMs: T0 + 180_000 });
     expect(forge.statuses.at(-1)).toMatchObject({ state: "pending", description: REVIEW_PLAIN_PENDING_DESCRIPTION });
     expect(forge.statuses.at(-1)?.description).not.toContain("limit");
+
+    // Plain pending is settled too: later ticks neither claim nor re-read.
+    const counts = countNoticeClaims(store);
+    const listCalls = forge.control.listCalls;
+    await reconcileReviewLimitWaitOnTick({ store, api: forge.api, logger: () => undefined, nowMs: T0 + 240_000 });
+    expect(forge.control.listCalls).toBe(listCalls);
+    expect(counts.claim).toBe(0);
+    expect(forge.statuses.at(-1)?.description).toBe(REVIEW_PLAIN_PENDING_DESCRIPTION);
   });
 
   test("closing a waiting PR finishes it skipped with PR closed (warning payload both forges)", async () => {
@@ -465,6 +490,104 @@ describe("review limit wait status (direct reconciliation)", () => {
       state: "warning",
       description: `Jumi review skipped: ${REPO_MODE_OFF_REASON}`,
     });
+  });
+});
+
+describe("review limit wait status (router tick settled records)", () => {
+  test("ticks for a settled parked wait neither claim nor re-read the forge; a moved check still posts once", async () => {
+    const store = new MemoryReviewJobStore();
+    const forge = statusForge();
+    const row = await parkedRow(store, forge, { limitName: MAX_QUOTA_PERCENT_5H_ENV, dueAtMs: NINE });
+    expect(forge.statuses).toHaveLength(1);
+    const notices = store.reviewLimitWaitNotices!;
+    const counts = countNoticeClaims(store);
+    const before = (await notices.list())[0]!;
+    const listCalls = forge.control.listCalls;
+    const createCalls = forge.control.createCalls;
+
+    for (const offset of [1_000, 2_000, 3_000]) {
+      await reconcileReviewLimitWaitOnTick({ store, api: forge.api, logger: () => undefined, nowMs: T0 + offset });
+    }
+    expect(forge.control.listCalls).toBe(listCalls);
+    expect(forge.control.createCalls).toBe(createCalls);
+    expect(forge.statuses).toHaveLength(1);
+    expect(counts.claim).toBe(0);
+    expect(counts.release).toBe(0);
+    const settled = (await notices.list())[0]!;
+    expect(settled.description).toBe(before.description);
+    expect(settled.updatedAtMs).toBe(before.updatedAtMs);
+    expect(settled.claimToken).toBeNull();
+    expect(settled.retryAfterMs).toBeNull();
+
+    // A moved check minute is not settled: the claim/read/post path runs once.
+    row.error = encodeLimitWaitMarker({
+      limitName: MAX_QUOTA_PERCENT_5H_ENV,
+      dueAtMs: NINE + 60_000,
+      parkedAtMs: T0 + 3_000,
+      limit: 10,
+    });
+    await reconcileReviewLimitWaitOnTick({ store, api: forge.api, logger: () => undefined, nowMs: T0 + 4_000 });
+    expect(forge.statuses).toHaveLength(2);
+    expect(forge.statuses[1]!.description).toContain("2026-12-31 09:01 UTC or sooner");
+    expect(counts.claim).toBeGreaterThan(0);
+  });
+
+  test("ticks for a leased early check neither claim nor read the forge, so admission can confirm running and cancel can finish it", async () => {
+    const store = new MemoryReviewJobStore();
+    const forge = statusForge();
+    const row = await parkedRow(store, forge, { limitName: MAX_QUOTA_PERCENT_5H_ENV, dueAtMs: NINE });
+    const counts = countNoticeClaims(store);
+    const listCalls = forge.control.listCalls;
+
+    row.state = "leased";
+    for (const offset of [1_000, 2_000, 3_000]) {
+      await reconcileReviewLimitWaitOnTick({ store, api: forge.api, logger: () => undefined, nowMs: T0 + offset });
+    }
+    expect(forge.control.listCalls).toBe(listCalls);
+    expect(forge.statuses).toHaveLength(1);
+    expect(counts.claim).toBe(0);
+    expect(counts.release).toBe(0);
+
+    // Admission lands while no tick holds the claim: running is confirmed
+    // in the record, so a later cancel owns (and finishes) that pending.
+    await reconcileReviewLimitWaitForRow({
+      store,
+      api: forge.api,
+      row,
+      logger: () => undefined,
+      nowMs: T0 + 60_000,
+      resumed: true,
+    });
+    expect(forge.statuses.at(-1)).toMatchObject({ state: "pending", description: REVIEW_RUNNING_DESCRIPTION });
+    expect((await store.reviewLimitWaitNotices!.list())[0]?.description).toBe(REVIEW_RUNNING_DESCRIPTION);
+
+    row.state = "cancelled";
+    await reconcileReviewLimitWaitForRow({ store, api: forge.api, row, logger: () => undefined, nowMs: T0 + 120_000 });
+    expect(forge.statuses.at(-1)).toMatchObject({
+      state: "warning",
+      description: "Jumi review skipped: cancelled",
+    });
+  });
+
+  test("a park pass posts the limit text over a diverged running status even when the record already matches", async () => {
+    const store = new MemoryReviewJobStore();
+    const forge = statusForge();
+    const row = await parkedRow(store, forge, { limitName: MAX_QUOTA_PERCENT_5H_ENV, dueAtMs: NINE });
+    seedStatus(forge, {
+      context: "jumi/opencode-review",
+      state: "pending",
+      description: REVIEW_RUNNING_DESCRIPTION,
+      target_url: "https://gitea.kirmanak.stream/kirmanak/demo/pulls/7",
+    });
+    await reconcileReviewLimitWaitAfterPark({
+      store,
+      api: forge.api,
+      row,
+      logger: () => undefined,
+      nowMs: T0 + 60_000,
+    });
+    expect(forge.statuses.at(-1)?.description).toBe(forge.statuses[0]!.description);
+    expect(forge.statuses.at(-1)?.description).not.toBe(REVIEW_RUNNING_DESCRIPTION);
   });
 });
 

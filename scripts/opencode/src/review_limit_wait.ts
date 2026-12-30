@@ -22,8 +22,14 @@
  * A durable record (`review_limit_wait_store.ts`) names the owning row and
  * the last confirmed description, claims each head before any forge call,
  * and enforces a five-minute retry floor after failed reads/posts or
- * unclear ownership, so a router tick finishes a stale status once forge
- * access returns without rerunning the job. Every forge failure is caught:
+ * unclear ownership. A tick whose record already shows the desired
+ * outcome for a parked or early-check leased row returns without
+ * claiming or reading the forge, so the per-second router poll never
+ * spends a status read (or holds the claim admission needs) on a settled
+ * head; only a changed description, an end state, or an elapsed retry
+ * floor takes the claim path. The retry floor lets a router tick finish
+ * a stale status once forge access returns without rerunning the job.
+ * Every forge failure is caught:
  * posting a notice never changes attempts, due time or model calls and
  * never fails the job.
  */
@@ -351,6 +357,33 @@ async function computeDesired(opts: {
   return { kind: "none" };
 }
 
+/**
+ * True when the durable record already shows the desired outcome for
+ * this row, so a pass needs no claim and no forge read. Mirrors
+ * `recordShowsDesired` in `limit_wait_comment.ts`: a parked limit wait
+ * whose confirmed description matches, ordinary pending already
+ * confirmed for a resumed row, and the no-write outcomes for a leased
+ * early check (or another wait that already took over) are settled as
+ * long as no end reason is recorded and no failure retry floor is
+ * still pending. A skipped finish is never settled here: its record
+ * only disappears after the finish lands.
+ */
+function recordShowsDesired(
+  record: ReviewLimitWaitRecord,
+  row: ReviewJobRecord,
+  desired: Desired,
+  nowMs: number
+): boolean {
+  if (record.endReason !== null) return false;
+  if (record.retryAfterMs != null && record.retryAfterMs > nowMs) return false;
+  if (desired.kind === "limit") return record.rowId === row.id && record.description === desired.description;
+  if (desired.kind === "running") return record.rowId === row.id && record.description === REVIEW_RUNNING_DESCRIPTION;
+  if (desired.kind === "plain")
+    return record.rowId === row.id && record.description === REVIEW_PLAIN_PENDING_DESCRIPTION;
+  if (desired.kind === "none") return !desired.dropRecord;
+  return false;
+}
+
 async function hasOtherActiveRowForHead(opts: {
   store: ReviewLimitWaitStoreLike;
   row: ReviewJobRecord;
@@ -453,6 +486,27 @@ async function reconcileInner(
     // never creates a status, except the tick that just parked this row
     // (ownPending) which may finish the running status it posted itself.
     if (!(opts.ownPending && (row.state === "cancelled" || row.state === "skipped"))) return;
+  }
+
+  // Settled-record short-circuit: the router tick runs every second, so
+  // a parked (or early-check leased) head whose record already shows the
+  // desired outcome must return before claiming or reading the forge —
+  // otherwise each tick holds the claim (starving a model admission that
+  // lands in between, whose confirm is how the record learns "running")
+  // and spends a forge status read. A changed description, an end state,
+  // or an unelapsed retry floor still takes the claim path below. Park,
+  // resume and explicit-end passes are excluded: a park pass must post
+  // the limit text over a "running" its own admission posted even when
+  // the record already matches, and an end pass must finish the status.
+  if (
+    record &&
+    !opts.ownPending &&
+    !opts.resumed &&
+    !opts.reason &&
+    (row.state === "queued" || row.state === "leased")
+  ) {
+    const preDesired = await computeDesired({ store, row, record });
+    if (recordShowsDesired(record, row, preDesired, opts.now())) return;
   }
 
   const token = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
