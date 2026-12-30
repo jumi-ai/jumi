@@ -47,7 +47,11 @@
  * off end reason), so the next successful check that finds the mode back
  * on can restore the limit text while that skipped status is still the
  * latest; ticks that have not rechecked the mode leave the retained
- * record untouched instead of reviving it on guesswork. A park pass,
+ * record untouched instead of reviving it on guesswork, and a conclusive
+ * `off` recheck likewise leaves a settled retained record (unclaimed, no
+ * retry floor, limit text kept) untouched — its skipped finish already
+ * landed — while a record still waiting on a retry, or held by a claim,
+ * takes the claim path again so a failed finish still lands. A park pass,
  * whose tick posted `running` before the limit refused the first spawn,
  * confirms that running text into the record before posting the limit
  * text, so a later cancellation can finish the running status itself
@@ -782,14 +786,29 @@ async function reconcileInner(
   // `unknown`/absent check must neither revive it (that would flash the
   // limit text inside the throttle window while the repository may
   // still be off) nor drop the record the revival depends on, so return
-  // before any claim or forge read. Park/resume/explicit-end passes and
-  // `not-off` checks fall through: park and resume confirm their own
-  // text, an explicit end finishes or drops, and `not-off` recomputes
-  // the limit desired below.
+  // before any claim or forge read. A conclusive `off` check repeats
+  // the same explicit off reason every window; that pass also returns
+  // here when the retained record is settled — unclaimed, with no retry
+  // floor pending and the limit text kept — because only a landed
+  // finish (confirm + clean release in `finishSkipped`) leaves that
+  // shape. A record still waiting on a retry (`retryAfterMs` set, due
+  // or not) or held by a live/dangling claim (`claimToken` set, e.g. a
+  // crash between persisting the end reason and posting) falls through
+  // to the claim path, so a failed off finish still retries after an
+  // outage instead of being mistaken for landed. Park/resume/other
+  // explicit-end passes and `not-off` checks fall through: park and
+  // resume confirm their own text, an explicit end finishes or drops,
+  // and `not-off` recomputes the limit desired below.
+  const retainedOffFinishLanded =
+    record != null &&
+    record.rowId === row.id &&
+    record.claimToken == null &&
+    record.retryAfterMs == null &&
+    isReviewLimitWaitDescription(record.description ?? undefined);
   if (
     record?.endReason === REPO_MODE_OFF_REASON &&
     row.state === "queued" &&
-    !opts.reason &&
+    (!opts.reason || (opts.reason === REPO_MODE_OFF_REASON && retainedOffFinishLanded)) &&
     !opts.resumed &&
     !opts.ownPending &&
     opts.modeOffCheck !== "not-off"
@@ -1334,7 +1353,10 @@ export async function reconcileReviewLimitWaitAfterPark(opts: ReconcileReviewLim
  * pending until the limit reset. A conclusive `off` instead gets the
  * explicit-reason finish for every recorded row, exactly as
  * `finishReviewLimitWaitsForRepo` does when a leased row observes off
- * mode; a conclusive `not-off` revives a retained off finish on a
+ * mode — except a settled retained off record whose finish already
+ * landed, which short-circuits before any claim or forge read (see
+ * the retained-record pass in `reconcileInner`); a conclusive
+ * `not-off` revives a retained off finish on a
  * still-parked row; `unknown` (throttled, unreadable, or no resolver)
  * leaves retained off records untouched and otherwise keeps the
  * ledger-only settled behaviour. Rows without a record stay untouched.
@@ -1501,8 +1523,8 @@ export async function finishReviewLimitWaitForClosedPull(opts: {
  * finish only when a fresh settings read conclusively resolves to `off`
  * (inherited mode included); a failed read leaves every status and
  * record alone for the tick's next window, even though the calling
- * branch still refuses its own job on such an error. Never throws into
- * the tick that observed off mode.
+ * branch still refuses its own job on an owner-file lookup error.
+ * Never throws into the tick that observed off mode.
  */
 export async function finishReviewLimitWaitsForRepo(opts: {
   store: ReviewLimitWaitStoreLike & object;

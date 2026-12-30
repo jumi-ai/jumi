@@ -1266,9 +1266,10 @@ describe("review limit wait status (direct reconciliation)", () => {
     expect(forge2.statuses.some((status) => status.description?.startsWith("Jumi review skipped"))).toBe(false);
     expect(await store2.reviewLimitWaitNotices!.list()).toEqual([]);
 
-    // A failed settings read never finishes the waits this way (the
-    // engine/worker branches still refuse their own job on it): the
-    // limit pending and its record stay exactly as they were.
+    // An owner-file lookup failure never finishes the waits this way
+    // (the engine/worker branches still refuse their own job on such
+    // an error): the limit pending and its record stay exactly as
+    // they were.
     const store3 = new MemoryReviewJobStore();
     const forge3 = statusForge();
     const row3 = await parkedRowFor(store3, forge3, {
@@ -2327,6 +2328,86 @@ describe("review limit wait status (engine tick)", () => {
       { headSha: "parked-only-sha", endReason: null },
     ]);
     expect(store.rows[0]?.state).toBe("queued");
+  });
+
+  test("a retained off finish that already landed is not re-claimed or re-read on later off ticks, but a failed one still retries", async () => {
+    const store = new MemoryReviewJobStore();
+    const forge = statusForge();
+    await parkedRowFor(store, forge, {
+      prNumber: 7,
+      headSha: "parked-only-sha",
+      delivery: "delivery-parked-only",
+      leasedUntil: NINE,
+    });
+    expect(forge.statuses).toHaveLength(1);
+    const limitDescription = forge.statuses[0]?.description;
+    const counts = countNoticeClaims(store);
+    let mode = "off";
+    const resolveRepoMode = async (): Promise<string> => mode;
+    const tick = (nowMs: number) =>
+      reconcileReviewLimitWaitOnTick({ store, api: forge.api, logger: () => undefined, nowMs, resolveRepoMode });
+
+    // The first conclusive off check cannot land its finish during the
+    // outage: the record keeps the off end reason behind the retry
+    // floor and the pending limit text stays exactly as it was.
+    forge.control.outage = true;
+    await tick(T0 + 60_000);
+    forge.control.outage = false;
+    expect(forge.statuses).toHaveLength(1);
+    expect(forge.statuses.at(-1)).toMatchObject({
+      sha: "parked-only-sha",
+      state: "pending",
+      description: limitDescription,
+    });
+    expect(await store.reviewLimitWaitNotices!.listForRepo("kirmanak", "demo")).toMatchObject([
+      { headSha: "parked-only-sha", description: limitDescription, endReason: REPO_MODE_OFF_REASON },
+    ]);
+    // Inside the retry floor the next off window makes no forge read.
+    const listCallsDuringRetry = forge.control.listCalls;
+    await tick(T0 + 121_000);
+    expect(forge.control.listCalls).toBe(listCallsDuringRetry);
+    expect(forge.statuses).toHaveLength(1);
+    // Once the floor elapses the failed finish retries and lands.
+    await tick(T0 + 500_000);
+    expect(forge.statuses.at(-1)).toMatchObject({
+      sha: "parked-only-sha",
+      state: "warning",
+      description: `Jumi review skipped: ${REPO_MODE_OFF_REASON}`,
+    });
+    const retained = (await store.reviewLimitWaitNotices!.listForRepo("kirmanak", "demo"))[0]!;
+    expect(retained).toMatchObject({
+      headSha: "parked-only-sha",
+      description: limitDescription,
+      endReason: REPO_MODE_OFF_REASON,
+      claimToken: null,
+      retryAfterMs: null,
+    });
+    // A second conclusive off check more than the mode window later
+    // makes no claim and no status read: the retained record is
+    // settled and its skipped finish already landed.
+    const claimsAfterLanding = counts.claim;
+    const releasesAfterLanding = counts.release;
+    const listCallsAfterLanding = forge.control.listCalls;
+    const createCallsAfterLanding = forge.control.createCalls;
+    await tick(T0 + 561_000);
+    expect(counts.claim).toBe(claimsAfterLanding);
+    expect(counts.release).toBe(releasesAfterLanding);
+    expect(forge.control.listCalls).toBe(listCallsAfterLanding);
+    expect(forge.control.createCalls).toBe(createCallsAfterLanding);
+    expect(forge.statuses).toHaveLength(2);
+    expect(await store.reviewLimitWaitNotices!.listForRepo("kirmanak", "demo")).toMatchObject([
+      { headSha: "parked-only-sha", description: limitDescription, endReason: REPO_MODE_OFF_REASON },
+    ]);
+    // Turning the mode back on still revives the retained wait.
+    mode = "full";
+    await tick(T0 + 622_000);
+    expect(forge.statuses.at(-1)).toMatchObject({
+      sha: "parked-only-sha",
+      state: "pending",
+      description: limitDescription,
+    });
+    expect(store.rows[0]?.state).toBe("queued");
+    expect(store.modelRuns).toHaveLength(0);
   });
 
   test("tick mode lookup defers on any read error, generic or owner-file", async () => {
