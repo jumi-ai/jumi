@@ -33,6 +33,7 @@ import {
   parseIssueDependenciesPayload,
   parseIssuesPayload,
 } from "./issue_webhook.ts";
+import { wakeIssueWorkForPush } from "./issue_work_wake.ts";
 import { isReleaseCandidateSkipReason, tryReleaseMaintainerHold } from "./maintainer_hold_release.ts";
 import { normalizeBlankTrustedSenders, withIssueAuthorPermission } from "./permissions.ts";
 import { settlePushObligationForAdmittedJob } from "./push_confirm.ts";
@@ -1238,6 +1239,14 @@ export async function handleGithubWebhookEvent(
         policy,
         {
           ...deps.worker,
+          ...((deps.worker.issueWorkStore ?? deps.worker.review ?? deps.review ?? deps.worker.queue)
+            ? {
+                issueWorkStore: (deps.worker.issueWorkStore ??
+                  deps.worker.review ??
+                  deps.review ??
+                  deps.worker.queue) as import("./issue_work_wake.ts").IssueWorkWakeStore,
+              }
+            : {}),
           logger: deps.worker.logger ?? logger,
         },
         opts
@@ -1445,13 +1454,35 @@ export async function handleGithubWebhookEvent(
     }
 
     if (event === "push") {
-      if (!deps.worker.api) return skipped("no managed jumi PRs", logger);
       let payload: ReturnType<typeof parsePushPayload>;
       try {
         payload = parsePushPayload(rawBody);
       } catch {
         return skipped("malformed push payload", logger);
       }
+      try {
+        await wakeIssueWorkForPush({
+          store: (deps.worker.issueWorkStore ?? deps.worker.review ?? deps.review ?? deps.worker.queue) as
+            | import("./issue_work_wake.ts").IssueWorkWakeStore
+            | undefined,
+          api: deps.worker.api as
+            | {
+                getRepoFile?: (
+                  o: string,
+                  r: string,
+                  path: string,
+                  ref: string
+                ) => Promise<{ found: boolean; content?: string }>;
+              }
+            | undefined,
+          payload,
+          logger,
+        });
+      } catch (err) {
+        logger(`failed to wake waiting issues: ${errorMessage(err)}`);
+        return json(503, { error: "failed to wake waiting issues" });
+      }
+      if (!deps.worker.api) return skipped("no managed jumi PRs", logger);
       const conflictApi = ((): typeof deps.worker.api => {
         const base = deps.worker.api as typeof deps.worker.api & {
           getPR?: (owner: string, repo: string, index: number) => Promise<never>;

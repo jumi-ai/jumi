@@ -57,6 +57,11 @@ const examples: Record<string, { yaml: string; check: (s: any) => boolean }> = {
   },
   max_conflict_rounds: { yaml: "max_conflict_rounds: 3\n", check: (s) => s.maxConflictRounds === 3 },
   max_followup_rounds: { yaml: "max_followup_rounds: 3\n", check: (s) => s.maxFollowupRounds === 3 },
+  max_new_issues_per_day: {
+    yaml: "max_new_issues_per_day: 3\n",
+    check: (s) => s.maxNewIssuesPerDay === 3,
+  },
+  max_open_prs: { yaml: "max_open_prs: 2\n", check: (s) => s.maxOpenPrs === 2 },
   max_suggestions: { yaml: "max_suggestions: 2\n", check: (s) => s.maxSuggestions === 2 },
   mode: { yaml: "mode: review-only\n", check: (s) => s.mode === "review-only" },
   no_automerge_label: { yaml: "no_automerge_label: hold-it\n", check: (s) => s.noAutomergeLabel === "hold-it" },

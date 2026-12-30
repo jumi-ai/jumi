@@ -40,6 +40,11 @@ type SettleStore = {
   ): Promise<boolean>;
   expireLease?(id: number, leasedBy: string, now?: Date, failedRunner?: string | null): Promise<boolean>;
   isCancelRequested?(id: number): Promise<boolean>;
+  releaseIssueWorkPlaceIfNoModelStart?(input: {
+    jobId: number | null;
+    jobKey: string;
+    now?: Date | (() => Date);
+  }): Promise<{ released: boolean; woken: number }>;
 };
 
 export type PiCreditSettleOutcome = "handled" | "cancelled" | "unhandled";
@@ -63,6 +68,18 @@ export async function settlePiCreditFailure(opts: {
   const { store, row, leasedBy, err, logger, role } = opts;
 
   const currentNowMs = (): number => (typeof opts.nowMs === "function" ? opts.nowMs() : opts.nowMs);
+  const releasePlace = async (atMs: number) => {
+    if (typeof store.releaseIssueWorkPlaceIfNoModelStart !== "function") return;
+    try {
+      await store.releaseIssueWorkPlaceIfNoModelStart({
+        jobId: row.id,
+        jobKey: row.jobKey,
+        now: new Date(atMs),
+      });
+    } catch (releaseErr) {
+      logger(`pi credit ${role} issue work place release failed ${row.jobKey}: ${errorMessage(releaseErr)}`);
+    }
+  };
   const expire = async (reason: string) => {
     if (!store.expireLease) return;
     try {
@@ -144,6 +161,7 @@ export async function settlePiCreditFailure(opts: {
       fence
     );
     if (ok) {
+      await releasePlace(nowMs);
       const next = err.untilMs !== undefined ? new Date(err.untilMs).toISOString() : new Date(nowMs).toISOString();
       logger(
         err.kind === "fresh-checkout"
@@ -178,6 +196,7 @@ export async function settlePiCreditFailure(opts: {
       } else {
         logger(`[diag] pi credit defer stopped ${role} job=${row.jobKey} reason=queued-state-confirmed`);
       }
+      await releasePlace(nowMs);
       return "handled";
     }
     if (after.state !== "leased" || after.leasedBy !== leasedBy) {

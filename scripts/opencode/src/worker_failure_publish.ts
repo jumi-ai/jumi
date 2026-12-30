@@ -5,6 +5,7 @@
 
 import { resolveExhaustedFollowUpHoldOrThrow } from "./exhausted_hold.ts";
 import { upsertWorkerComment } from "./gitea_issues.ts";
+import { settleIssueWorkTerminal } from "./issue_work_admission.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import { PR_CLOSED_OBSOLETE_REASON, settleClosedPullWorkerReclaimRow } from "./worker_pr_close.ts";
 
@@ -28,7 +29,8 @@ export async function publishWorkerFailureRow(
   api: WorkerFailureApi | undefined,
   config: { botUsername: string },
   row: ReviewJobRecord,
-  logger: (message: string) => void
+  logger: (message: string) => void,
+  now: Date = new Date()
 ): Promise<WorkerFailurePublishResult> {
   if (row.leasedBy == null) throw new Error(`cannot mark published for job ${row.id}`);
   const token = row.leasedBy;
@@ -58,7 +60,8 @@ export async function publishWorkerFailureRow(
       });
     }
   }
-  const published = await store.markPublished(row.id, token, { state: "failed", reason });
+  const published = await store.markPublished(row.id, token, { state: "failed", reason }, now);
+  await settleIssueWorkTerminal({ store, row, nowMs: now.getTime(), logger });
   if (published.cancelled && row.issueNumber != null && api) {
     await upsertWorkerComment(api, row.owner, row.repo, row.issueNumber, config.botUsername, "stopped");
   }

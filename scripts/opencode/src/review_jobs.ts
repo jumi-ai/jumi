@@ -18,7 +18,6 @@ import {
   CI_PENDING_WAIT_PREFIX,
   isCiLookupRetryMarker,
   isCiWaitMarker,
-  isCiWaitSkipReason,
 } from "./ci.ts";
 import {
   applyQueuedCiWaitChangeMemory,
@@ -57,6 +56,7 @@ import {
   isGithubPrReadInfraMarker,
   isInfraRetryMarker,
 } from "./infra.ts";
+import * as issueWorkStore from "./issue_work_store.ts";
 import {
   disabledKickWhy,
   isKickableReviewRow,
@@ -126,6 +126,7 @@ import {
   type ReviewFindingRow,
   selectStrictFindingTarget,
 } from "./review_jobs_findings.ts";
+import * as publishRow from "./review_publish_row.ts";
 import { applyMemoryRecoveryOutcome, recoveryOutcomeField, savePgRecoveryOutcome } from "./review_recovery_store.ts";
 import type { ReviewSuggestionCounts, ReviewSuggestionTotalsRow } from "./review_suggestions.ts";
 import type { ReviewRecord } from "./review_verdict_store.ts";
@@ -494,7 +495,7 @@ export interface PeekRunnableExclude {
   attempt: number;
 }
 
-export interface ReviewJobStore extends modelRunLimit.ModelRunCapacityStore {
+export interface ReviewJobStore extends modelRunLimit.ModelRunCapacityStore, issueWorkStore.IssueWorkCapacityStore {
   readonly escalations: EscalationClaimStore;
   recordRunnerQuotaReading?(reading: QuotaReading): Promise<void>;
   listRunnerQuotaReadings?(): Promise<QuotaReading[]>;
@@ -606,7 +607,8 @@ export interface ReviewJobStore extends modelRunLimit.ModelRunCapacityStore {
   markPublished(
     id: number,
     leasedBy: string,
-    outcome: { state: "succeeded" | "skipped" | "failed"; reason?: string; parkWakesReason?: string }
+    outcome: { state: "succeeded" | "skipped" | "failed"; reason?: string; parkWakesReason?: string },
+    now?: Date
   ): Promise<{ cancelled: boolean; promoted: number; parked: number }>;
   /**
    * Atomic settle plus handover obligation: the same fenced `markPublished`
@@ -618,7 +620,8 @@ export interface ReviewJobStore extends modelRunLimit.ModelRunCapacityStore {
     id: number,
     leasedBy: string,
     outcome: { state: "succeeded" | "skipped" | "failed"; reason?: string; parkWakesReason?: string },
-    publishedStatus: "posted" | "updated" | "skipped"
+    publishedStatus: "posted" | "updated" | "skipped",
+    now?: Date
   ): Promise<{ cancelled: boolean; promoted: number; parked: number }>;
   /**
    * Durable per-run usage: one row per (runner spawn, model). Called by the
@@ -710,7 +713,7 @@ export interface ReviewJobStore extends modelRunLimit.ModelRunCapacityStore {
    * provably committed nothing); any other throw is an unknown outcome the
    * caller must reread before treating the cancellation as settled.
    */
-  markCancelled(id: number, leasedBy: string): Promise<void>;
+  markCancelled(id: number, leasedBy: string, now?: Date): Promise<void>;
   countSucceeded(kind: JobKind, owner: string, repo: string, issueNumber: number): Promise<number>;
   countByState(): Promise<Record<ReviewJobState, number>>;
   countByKindState(): Promise<Record<JobKind, Record<ReviewJobState, number>>>;
@@ -1461,62 +1464,6 @@ function isTerminalOutcome(state: ReviewJobState, reason: string | null | undefi
   return state === "succeeded" || (state === "skipped" && isTerminalSkipReason(reason));
 }
 
-// A finished sibling check is the wake after a CI skip, so one that lands while the
-// row is leased (and is deduped against it) must not be lost when the lease ends in a CI wait.
-function isCiRewakeOutcome(outcome: { state: string; reason?: string }): boolean {
-  return outcome.state === "skipped" && isCiWaitSkipReason(outcome.reason);
-}
-
-function isHandoverPendingStatus(status: string): boolean {
-  return status === "posted" || status === "updated";
-}
-
-type MarkPublishedOutcome = {
-  state: "succeeded" | "skipped" | "failed";
-  reason?: string;
-  parkWakesReason?: string;
-};
-
-// Shared memory terminal transition so `markPublished` and
-// `markPublishedWithHandover` cannot drift. Returns whether the row settled to
-// `cancelled` (cancel wins) or requeued (CI-wait rewake).
-function applyMarkPublishedRow(
-  row: ReviewJobRecord,
-  outcome: MarkPublishedOutcome,
-  ts: number
-): { cancelled: boolean; requeued: boolean } {
-  if (row.cancelRequested) {
-    row.rewakeRequested = false;
-    row.cancelRequested = false;
-    row.state = "cancelled";
-    row.leasedBy = null;
-    row.leasedUntil = null;
-    delete row.leasedStartedAt;
-    row.updatedAt = ts;
-    return { cancelled: true, requeued: false };
-  }
-  const rewake = Boolean(row.rewakeRequested) && isCiRewakeOutcome(outcome);
-  row.rewakeRequested = false;
-  row.cancelRequested = false;
-  if (rewake) {
-    row.state = "queued";
-    row.resultReason = null;
-    row.leasedBy = null;
-    row.leasedUntil = null;
-    delete row.leasedStartedAt;
-    row.updatedAt = ts;
-    return { cancelled: false, requeued: true };
-  }
-  row.state = outcome.state;
-  if (outcome.reason) row.resultReason = outcome.reason;
-  row.publishedAt = ts;
-  row.leasedBy = null;
-  row.leasedUntil = null;
-  delete row.leasedStartedAt;
-  row.updatedAt = ts;
-  return { cancelled: false, requeued: false };
-}
-
 function memoryHandoverPendings(
   store: ReviewJobStore
 ): Map<number, { reviewJobId: number; publishedStatus: string; createdAt: number }> {
@@ -1849,6 +1796,14 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   private nextRunUsageId = 1;
   readonly runUsage: Array<NewRunUsageRow & { id: number }> = [];
   readonly modelRuns: modelRunLimit.ModelRunRow[] = [];
+  issueWorkPlaces: issueWorkStore.IssueWorkPlaceRow[] = [];
+  readonly issueWorkRepoRevisions = new Map<string, number>();
+  issueWorkDeployment: issueWorkStore.IssueWorkDeploymentState = {
+    maxOpenPrs: null,
+    maxNewIssuesPerDay: null,
+    revision: 0,
+    recorded: false,
+  };
   private readonly quotaReadings = new SubscriptionQuotaStore();
   private nextReclaimId = 1;
   readonly jobReclaims: Array<NewJobReclaimRow & { id: number; createdAt: number }> = [];
@@ -2360,9 +2315,11 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       const owner = row.owner;
       const repo = row.repo;
       const issueNumber = row.issueNumber;
+      const ts = Date.now();
       row.state = "cancelled";
-      row.updatedAt = Date.now();
+      row.updatedAt = ts;
       this.escalations.releaseActiveForRow(row.id);
+      await issueWorkStore.memoryReleaseTerminalIssueWork(this, row, ts);
       if (!isFollowUpKind(kind)) return true;
       const latchGen = this.latchGenerationFor(owner, repo, issueNumber);
       if (latchGen > 0) {
@@ -2693,7 +2650,8 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   markPublished(
     id: number,
     leasedBy: string,
-    outcome: { state: "succeeded" | "skipped" | "failed"; reason?: string; parkWakesReason?: string }
+    outcome: { state: "succeeded" | "skipped" | "failed"; reason?: string; parkWakesReason?: string },
+    now?: Date
   ): Promise<{ cancelled: boolean; promoted: number; parked: number }> {
     return this.locked(async () => {
       const row = this.rows.find((item) => item.id === id);
@@ -2707,8 +2665,10 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       // A cancel that lands after the tick's final `isCancelRequested` poll
       // must not publish a normal result: settle atomically like the rewake
       // branch so the late mark wins and the caller posts `stopped`.
-      const settled = applyMarkPublishedRow(row, outcome, Date.now());
+      const ts = now?.getTime() ?? Date.now();
+      const settled = publishRow.applyMarkPublishedRow(row, outcome, ts);
       if (!settled.requeued) this.escalations.releaseActiveForRow(row.id);
+      if (!settled.requeued) await issueWorkStore.memoryReleaseTerminalIssueWork(this, row, ts);
       if (!isFollowUpKind(kind) || settled.requeued) {
         return { cancelled: settled.cancelled, promoted: 0, parked: 0 };
       }
@@ -2749,7 +2709,8 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     id: number,
     leasedBy: string,
     outcome: { state: "succeeded" | "skipped" | "failed"; reason?: string; parkWakesReason?: string },
-    publishedStatus: "posted" | "updated" | "skipped"
+    publishedStatus: "posted" | "updated" | "skipped",
+    now?: Date
   ): Promise<{ cancelled: boolean; promoted: number; parked: number }> {
     return this.locked(async () => {
       const row = this.rows.find((item) => item.id === id);
@@ -2760,8 +2721,10 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       const owner = row.owner;
       const repo = row.repo;
       const issueNumber = row.issueNumber;
-      const settled = applyMarkPublishedRow(row, outcome, Date.now());
+      const ts = now?.getTime() ?? Date.now();
+      const settled = publishRow.applyMarkPublishedRow(row, outcome, ts);
       if (!settled.requeued) this.escalations.releaseActiveForRow(row.id);
+      if (!settled.requeued) await issueWorkStore.memoryReleaseTerminalIssueWork(this, row, ts);
       const pendings = memoryHandoverPendings(this);
       if (settled.cancelled) {
         pendings.delete(id);
@@ -2779,7 +2742,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         return { cancelled: true, ...tail };
       }
       if (settled.requeued) return { cancelled: false, promoted: 0, parked: 0 };
-      if (isHandoverPendingStatus(publishedStatus) && !pendings.has(id)) {
+      if (publishRow.isHandoverPendingStatus(publishedStatus) && !pendings.has(id)) {
         pendings.set(id, { reviewJobId: id, publishedStatus, createdAt: Date.now() });
       }
       if (!isFollowUpKind(kind)) return { cancelled: false, promoted: 0, parked: 0 };
@@ -2833,6 +2796,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
           row.cancelRequested = false;
           row.updatedAt = ts;
           this.escalations.releaseActiveForRow(row.id);
+          await issueWorkStore.memoryReleaseTerminalIssueWork(this, row, ts);
           if (isFollowUpKind(kind)) {
             await settleMemoryCancelledFollowUp(
               {
@@ -2914,10 +2878,24 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     apiKeySpendStore.memoryRecordModelRunCost(this, input);
   releaseModelRun = (input: modelRunLimit.ModelRunReleaseInput) => apiKeySpendStore.memoryReleaseModelRun(this, input);
   getApiKeyMonthlySpend = (now?: Date) => apiKeySpendStore.memoryGetApiKeyMonthlySpend(this, now);
-  parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date) =>
-    mrs.memoryParkModelRunWait(this, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}) });
+  // biome-ignore format: compact durable issue-work adapter
+  parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date, opts?: { issueWorkWakeToken?: string }) => mrs.memoryParkModelRunWait(this, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}), ...opts });
   countModelRunsInWindow = (now?: Date) => mrs.memoryCountModelRunsInWindow(this, now);
   countModelRunWaiters = (limitName?: string) => mrs.memoryCountModelRunWaiters(this, limitName);
+  admitIssueWork = (input: issueWorkStore.IssueWorkAdmissionInput) =>
+    issueWorkStore.memoryAdmitIssueWork(this, input, (fn) => this.locked(fn));
+  wakeIssueWorkWaiters = (owner: string, repo: string, now = new Date()) =>
+    issueWorkStore.memoryWakeIssueWorkWaiters(this, owner, repo, now, (fn) => this.locked(fn));
+  markIssueWorkPrOpened = (input: { jobId: number | null; jobKey: string }) =>
+    issueWorkStore.memoryMarkIssueWorkPrOpened(this, input, (fn) => this.locked(fn));
+  releaseIssueWorkPlace = (input: { jobId: number | null; jobKey: string; now?: issueWorkStore.IssueWorkNow }) =>
+    issueWorkStore.memoryReleaseIssueWorkPlace(this, input, (fn) => this.locked(fn));
+  // biome-ignore format: compact durable issue-work adapter
+  releaseIssueWorkPlaceIfNoModelStart = (input: { jobId: number | null; jobKey: string; now?: issueWorkStore.IssueWorkNow }) => issueWorkStore.memoryReleaseIssueWorkPlaceIfNoModelStart(this, input, (fn) => this.locked(fn));
+  syncIssueWorkDeploymentLimits = (
+    limits: { maxOpenPrsPerRepo: number | null; maxNewIssuesPerDay: number | null },
+    now?: issueWorkStore.IssueWorkNow
+  ) => issueWorkStore.memorySyncIssueWorkDeploymentLimits(this, limits, now, (fn) => this.locked(fn));
   recordRunnerQuotaReading = (reading: QuotaReading) => {
     this.quotaReadings.restore(reading);
     return Promise.resolve();
@@ -4074,6 +4052,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
           row.cancelRequested = false;
           if (row.error && isBackoffMarker(row.error)) row.error = null;
           row.updatedAt = now;
+          await issueWorkStore.memoryReleaseTerminalIssueWork(this, row, now);
           n++;
         } else if (row.state === "leased") {
           // A running one-shot job owns this row: leave it leased so its
@@ -4153,7 +4132,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     });
   }
 
-  markCancelled(id: number, leasedBy: string): Promise<void> {
+  markCancelled(id: number, leasedBy: string, now?: Date): Promise<void> {
     return this.locked(async () => {
       const row = this.rows.find((item) => item.id === id);
       if (row?.state !== "leased" || row.leasedBy !== leasedBy) throw new MarkCancelledRefusedError(id);
@@ -4164,14 +4143,16 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       const repo = row.repo;
       const issueNumber = row.issueNumber;
       const prNumber = row.prNumber;
+      const ts = now?.getTime() ?? Date.now();
       row.state = "cancelled";
       row.leasedBy = null;
       row.leasedUntil = null;
       delete row.leasedStartedAt;
       row.cancelRequested = false;
       if (row.error && isBackoffMarker(row.error)) row.error = null;
-      row.updatedAt = Date.now();
+      row.updatedAt = ts;
       this.escalations.releaseActiveForRow(row.id);
+      await issueWorkStore.memoryReleaseTerminalIssueWork(this, row, ts);
       if (!isFollowUpKind(kind)) return;
       await settleMemoryCancelledFollowUp(
         {
@@ -5036,6 +5017,9 @@ export const REQUIRED_LEDGER_TABLES = [
   "pi_pool_holds",
   "jumi_model_runs",
   "runner_quota_readings",
+  "jumi_issue_work_places",
+  "jumi_issue_work_state",
+  "jumi_issue_work_deployment",
 ] as const;
 
 const REQUIRED_REVIEW_JOB_COLUMNS = [
@@ -5123,6 +5107,7 @@ export async function assertLedgerSchema(sql: SqlClient): Promise<void> {
       `ledger schema is outdated (jumi_model_runs missing columns: ${missingModelRunColumns.join(", ")}); router must migrate first`
     );
   }
+  await issueWorkStore.assertIssueWorkModelRunColumns(sql);
 }
 
 /**
@@ -5135,7 +5120,7 @@ async function pgMarkPublishedUpdate(
   sql: SqlClient,
   id: number,
   leasedBy: string,
-  outcome: MarkPublishedOutcome
+  outcome: publishRow.MarkPublishedOutcome
 ): Promise<{
   state: string;
   jobKey: string;
@@ -5171,7 +5156,7 @@ async function pgMarkPublishedUpdate(
            updated_at = NOW()
        WHERE id = $1 AND leased_by = $2 AND state = 'leased'
        RETURNING state, job_key, kind, owner, repo, issue_number, pr_number, payload`,
-      [id, leasedBy, outcome.state, outcome.reason ?? null, isCiRewakeOutcome(outcome)]
+      [id, leasedBy, outcome.state, outcome.reason ?? null, publishRow.isCiRewakeOutcome(outcome)]
     )
   );
   if (rows.length === 0) return null;
@@ -5249,6 +5234,8 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(AUTOMERGE_RECONCILE_SCHEMA_SQL);
         await tx.unsafe(PUSH_CONFIRM_SCHEMA_SQL);
         await tx.unsafe(mrs.MODEL_RUNS_SCHEMA_SQL);
+        await tx.unsafe(issueWorkStore.ISSUE_WORK_RUNS_SCHEMA_SQL);
+        await tx.unsafe(issueWorkStore.ISSUE_WORK_SCHEMA_SQL);
         await tx.unsafe(apiKeySpendStore.API_KEY_SPEND_SCHEMA_SQL);
         await tx.unsafe(quotaLedger.RUNNER_QUOTA_READINGS_SCHEMA_SQL);
         await tx.unsafe(PI_POOL_HOLDS_SCHEMA_SQL);
@@ -5754,6 +5741,7 @@ export class PgReviewJobStore implements ReviewJobStore {
       if (isFollowUpKind(kindHint)) {
         await pgLockWakeKeys(tx, [key]);
       }
+      await issueWorkStore.pgLockTerminalIssueWorkByKeyTx(tx, key);
       const rows = asRows<{
         id: unknown;
         job_key: unknown;
@@ -5772,6 +5760,7 @@ export class PgReviewJobStore implements ReviewJobStore {
       );
       if (rows.length === 0) return false;
       const row = rows[0];
+      await issueWorkStore.pgReleaseTerminalIssueWorkRowTx(tx, row);
       await releaseActiveEscalationClaimsTx(tx, [num(row.id)]);
       if (!isFollowUpKind(str(row.kind))) return true;
       const owner = str(row.owner);
@@ -6335,7 +6324,8 @@ export class PgReviewJobStore implements ReviewJobStore {
   async markPublished(
     id: number,
     leasedBy: string,
-    outcome: { state: "succeeded" | "skipped" | "failed"; reason?: string; parkWakesReason?: string }
+    outcome: { state: "succeeded" | "skipped" | "failed"; reason?: string; parkWakesReason?: string },
+    now?: Date
   ): Promise<{ cancelled: boolean; promoted: number; parked: number }> {
     const result = await this.sql.begin(async (tx) => {
       const keyRows = asRows<{ job_key: unknown; kind: unknown }>(
@@ -6346,8 +6336,10 @@ export class PgReviewJobStore implements ReviewJobStore {
       if (jobKey && isFollowUpKind(kindHint)) {
         await pgLockWakeKeys(tx, [jobKey]);
       }
+      await issueWorkStore.pgLockTerminalIssueWorkByIdTx(tx, id);
       const settled = await pgMarkPublishedUpdate(tx, id, leasedBy, outcome);
       if (!settled) return null;
+      await issueWorkStore.pgReleaseTerminalIssueWorkRowTx(tx, { ...settled, id }, now);
       if (!isFollowUpKind(settled.kind) || settled.state === "queued") {
         return { cancelled: settled.state === "cancelled", promoted: 0, parked: 0 };
       }
@@ -6394,7 +6386,8 @@ export class PgReviewJobStore implements ReviewJobStore {
     id: number,
     leasedBy: string,
     outcome: { state: "succeeded" | "skipped" | "failed"; reason?: string; parkWakesReason?: string },
-    publishedStatus: "posted" | "updated" | "skipped"
+    publishedStatus: "posted" | "updated" | "skipped",
+    now?: Date
   ): Promise<{ cancelled: boolean; promoted: number; parked: number }> {
     const result = await this.sql.begin(async (tx) => {
       const keyRows = asRows<{ job_key: unknown; kind: unknown }>(
@@ -6405,8 +6398,10 @@ export class PgReviewJobStore implements ReviewJobStore {
       if (jobKey && isFollowUpKind(kindHint)) {
         await pgLockWakeKeys(tx, [jobKey]);
       }
+      await issueWorkStore.pgLockTerminalIssueWorkByIdTx(tx, id);
       const settled = await pgMarkPublishedUpdate(tx, id, leasedBy, outcome);
       if (!settled) return null;
+      await issueWorkStore.pgReleaseTerminalIssueWorkRowTx(tx, { ...settled, id }, now);
       if (settled.state === "cancelled") {
         await tx.unsafe(`DELETE FROM review_handover_pending WHERE review_job_id = $1`, [id]);
         if (!isFollowUpKind(settled.kind)) return { cancelled: true, promoted: 0, parked: 0 };
@@ -6419,7 +6414,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         return { cancelled: true, ...tail };
       }
       if (settled.state === "queued") return { cancelled: false, promoted: 0, parked: 0 };
-      if (isHandoverPendingStatus(publishedStatus)) {
+      if (publishRow.isHandoverPendingStatus(publishedStatus)) {
         await tx.unsafe(
           `INSERT INTO review_handover_pending (review_job_id, published_status)
            VALUES ($1, $2)
@@ -6471,13 +6466,14 @@ export class PgReviewJobStore implements ReviewJobStore {
       // Lock-before-row: discover candidate follow-up keys without row locks,
       // take per-key advisory locks in deterministic order, then take row
       // locks. This preserves the same advisory-then-row ordering as settle.
-      const candidates = asRows<{ job_key: unknown; kind: unknown }>(
+      const candidates = asRows<{ job_key: unknown; kind: unknown; owner: unknown; repo: unknown }>(
         await tx.unsafe(
-          `SELECT job_key, kind FROM review_jobs
+          `SELECT job_key, kind, owner, repo FROM review_jobs
            WHERE state = 'leased' AND leased_until < $1::timestamptz AND kind = ANY($2::text[])`,
           [ts, pgTextArrayLiteral(allowed)]
         )
       );
+      await issueWorkStore.pgLockTerminalIssueWorkCandidatesTx(tx, candidates);
       const followKeys = [
         ...new Set(candidates.filter((r) => isFollowUpKind(str(r.kind))).map((r) => str(r.job_key))),
       ].sort();
@@ -6512,6 +6508,7 @@ export class PgReviewJobStore implements ReviewJobStore {
             `UPDATE review_jobs SET state = 'cancelled', leased_by = NULL, leased_until = NULL, leased_started_at = NULL, cancel_requested = FALSE, updated_at = NOW() WHERE id = $1 AND state = 'leased' RETURNING *`,
             [row.id]
           );
+          await issueWorkStore.pgReleaseTerminalIssueWorkRowTx(tx, { ...row, state: "cancelled" }, now);
           await releaseActiveEscalationClaimsTx(tx, [row.id]);
           if (isFollowUpKind(rowKind(row))) {
             await settlePgCancelledFollowUp(
@@ -6747,6 +6744,7 @@ export class PgReviewJobStore implements ReviewJobStore {
           [owner, repo, issueNumber, pgTextArrayLiteral(WORKER_JOB_KINDS)]
         )
       );
+      await issueWorkStore.pgLockIssueWorkBeforeCancelTx(tx, owner, repo, affectedKeys);
       const followKeys = [
         ...new Set(affectedKeys.filter((r) => isFollowUpKind(str(r.kind))).map((r) => str(r.job_key))),
       ].sort();
@@ -6773,6 +6771,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         const kb = str(b.job_key);
         return ka < kb ? -1 : ka > kb ? 1 : 0;
       });
+      await issueWorkStore.pgReleaseCancelledImplementPlacesTx(tx, { owner, repo, rows: sorted });
       for (const row of sorted) {
         if (!isFollowUpKind(str(row.kind))) continue;
         const key = str(row.job_key);
@@ -6825,7 +6824,7 @@ export class PgReviewJobStore implements ReviewJobStore {
     return value === true || value === "t";
   }
 
-  async markCancelled(id: number, leasedBy: string): Promise<void> {
+  async markCancelled(id: number, leasedBy: string, now?: Date): Promise<void> {
     // `landed` false = fence matched nothing; refusal thrown after `begin`.
     const landed = await this.sql.begin(async (tx) => {
       const keyRows = asRows<{ job_key: unknown; kind: unknown }>(
@@ -6836,6 +6835,7 @@ export class PgReviewJobStore implements ReviewJobStore {
       if (jobKey && isFollowUpKind(kindHint)) {
         await pgLockWakeKeys(tx, [jobKey]);
       }
+      await issueWorkStore.pgLockTerminalIssueWorkByIdTx(tx, id);
       const rows = asRows<{
         id: unknown;
         job_key: unknown;
@@ -6857,6 +6857,7 @@ export class PgReviewJobStore implements ReviewJobStore {
       );
       if (rows.length === 0) return false;
       const row = rows[0];
+      await issueWorkStore.pgReleaseTerminalIssueWorkRowTx(tx, row, now);
       await releaseActiveEscalationClaimsTx(tx, [id]);
       if (!isFollowUpKind(str(row.kind))) return true;
       await settlePgCancelledFollowUp(
@@ -6946,10 +6947,26 @@ export class PgReviewJobStore implements ReviewJobStore {
     apiKeySpendStore.pgRecordModelRunCost(this.sql, input);
   releaseModelRun = (input: modelRunLimit.ModelRunReleaseInput) => apiKeySpendStore.pgReleaseModelRun(this.sql, input);
   getApiKeyMonthlySpend = (now?: Date) => apiKeySpendStore.pgGetApiKeyMonthlySpend(this.sql, now);
-  parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date) =>
-    mrs.pgParkModelRunWait(this.sql, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}) });
+  // biome-ignore format: compact durable issue-work adapter
+  parkModelRunWait = (id: number, leasedBy: string, marker: string, dueAt: Date, now?: Date, opts?: { issueWorkWakeToken?: string }) => mrs.pgParkModelRunWait(this.sql, { id, leasedBy, marker, dueAt, ...(now ? { now } : {}), ...opts });
   countModelRunsInWindow = (now?: Date) => mrs.pgCountModelRunsInWindow(this.sql, now);
   countModelRunWaiters = (limitName?: string) => mrs.pgCountModelRunWaiters(this.sql, limitName);
+  admitIssueWork = (input: issueWorkStore.IssueWorkAdmissionInput) => issueWorkStore.pgAdmitIssueWork(this.sql, input);
+  wakeIssueWorkWaiters = (owner: string, repo: string, now = new Date()) =>
+    issueWorkStore.pgWakeIssueWorkWaiters(this.sql, owner, repo, now);
+  markIssueWorkPrOpened = (input: { jobId: number | null; jobKey: string }) =>
+    issueWorkStore.pgMarkIssueWorkPrOpened(this.sql, input);
+  releaseIssueWorkPlace = (input: { jobId: number | null; jobKey: string; now?: issueWorkStore.IssueWorkNow }) =>
+    issueWorkStore.pgReleaseIssueWorkPlace(this.sql, input);
+  releaseIssueWorkPlaceIfNoModelStart = (input: {
+    jobId: number | null;
+    jobKey: string;
+    now?: issueWorkStore.IssueWorkNow;
+  }) => issueWorkStore.pgReleaseIssueWorkPlaceIfNoModelStart(this.sql, input);
+  syncIssueWorkDeploymentLimits = (
+    limits: { maxOpenPrsPerRepo: number | null; maxNewIssuesPerDay: number | null },
+    now?: issueWorkStore.IssueWorkNow
+  ) => issueWorkStore.pgSyncIssueWorkDeploymentLimits(this.sql, limits, now);
   recordRunnerQuotaReading = (reading: QuotaReading) => quotaLedger.pgRecordRunnerQuotaReading(this.sql, reading);
   listRunnerQuotaReadings = () => quotaLedger.pgListRunnerQuotaReadings(this.sql);
   wakeQuotaRestWaiters = (limitNames: readonly string[], now = new Date()) =>

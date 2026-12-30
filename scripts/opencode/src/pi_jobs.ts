@@ -47,6 +47,8 @@ import {
 import { isGithubRateLimitWaitMarker } from "./github_rate_limit.ts";
 import { isVisibilityWaitMarker } from "./github_visibility.ts";
 import { decideInfraRetry } from "./infra.ts";
+import { markIssueWorkPrOpenedForActiveLease } from "./issue_work_admission.ts";
+import { ensureIssueWorkAdmissionForPi } from "./issue_work_pi_admission.ts";
 import { beforeModelRun } from "./model_run_limit.ts";
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
 import { maybeQueuePiBodyOnlyReview } from "./pi_body_only_review.ts";
@@ -1676,6 +1678,16 @@ export async function runPiWorkerJob(
       },
     });
     if (gate) return gate;
+    await ensureIssueWorkAdmissionForPi({
+      prevError: opts.prevError,
+      nowMs: () => nowMsOf(opts.seams),
+      ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+      logger: log,
+      publishSecrets: workerPublishSecrets(opts.config.giteaToken, []),
+      saveLookupFailure: async (reason) => {
+        await savePi({ kind: "error", error: reason });
+      },
+    });
   }
 
   // Bind the first-PR closing policy and pickup label before any model work: a rate-limited or unreadable settings GET waits/retries before implementation instead of leaving an implementation already run without a durable pre-push record.
@@ -2937,6 +2949,7 @@ async function publishPiWorkerRelease(
       head: release.branch,
       base,
     });
+    await markIssueWorkPrOpenedForActiveLease(opts.log);
     // Same new-PR auto-merge policy as the legacy implement path: ask the
     // forge to arm eligible PRs. A refusal stays visible through the
     // scheduler's own sticky note and never fails the published PR.

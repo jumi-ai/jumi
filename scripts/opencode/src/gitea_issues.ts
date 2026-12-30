@@ -110,7 +110,7 @@ function issueBranchPattern(prefix: string): RegExp {
  * a custom prefix both `<prefix>/issue-<N>-` and the default shape match, so
  * PRs opened before a prefix change keep working.
  */
-function jumiIssueBranchNumber(ref: string | undefined, branchPrefix?: string): number | undefined {
+export function jumiIssueBranchNumber(ref: string | undefined, branchPrefix?: string): number | undefined {
   if (!ref) return undefined;
   const prefix = (branchPrefix ?? DEFAULT_JUMI_BRANCH_PREFIX).trim() || DEFAULT_JUMI_BRANCH_PREFIX;
   if (prefix !== DEFAULT_JUMI_BRANCH_PREFIX) {

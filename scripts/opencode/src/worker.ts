@@ -32,6 +32,12 @@ import { abandonProvenanceIntent, cancelIssueWork, implementIssue, issueJobKey }
 import { type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
 import { piSeamsWithClock } from "./infra_reconcile.ts";
 import {
+  bindIssueWorkAdmissionForWorker,
+  releaseIssueWorkOnLimitWait,
+  settleIssueWorkTerminal,
+  syncIssueWorkDeploymentForTick,
+} from "./issue_work_admission.ts";
+import {
   bindActiveModelRunLease,
   isModelRunLimitWaitError,
   resolveModelRunLimit,
@@ -752,6 +758,12 @@ async function processWorkerTickLeased(
     logger("quota cooldown");
     return "idle";
   }
+  await syncIssueWorkDeploymentForTick(
+    store,
+    config,
+    () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+    logger
+  );
   const row = await store.lease(leasedBy, config.leaseMs, new Date(nowMs), WORKER_JOB_KINDS);
   if (!row) return "idle";
   bindActiveModelRunLease({ jobId: row.id, jobKey: row.jobKey, kind: row.kind, store });
@@ -778,7 +790,12 @@ async function processWorkerTickLeased(
   const mode = await checkWorkerMode(api, row.owner, row.repo, row.issueNumber, config.botUsername, row.jobKey, logger);
   if (mode === "off" || mode === "review-only") {
     const reason = mode === "off" ? REPO_MODE_OFF_REASON : REPO_MODE_REVIEW_ONLY_REASON;
-    await store.markPublished(row.id, leasedBy, { state: "skipped", reason });
+    await store.markPublished(
+      row.id,
+      leasedBy,
+      { state: "skipped", reason },
+      new Date(extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now())
+    );
     if (row.kind === "follow-up" && row.issueNumber != null) {
       await resolveWorkerHeld(
         api,
@@ -945,6 +962,16 @@ async function processWorkerTickLeased(
   if (effectiveLease !== config.leaseMs) {
     await store.heartbeat(row.id, leasedBy, effectiveLease).catch(() => undefined);
   }
+  if (row.kind === "implement") {
+    bindIssueWorkAdmissionForWorker(
+      store,
+      api,
+      row,
+      effectiveConfig,
+      tickSettingsLoad,
+      () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now()
+    );
+  }
   // Same ambient ledger recorder as the engine tick: runner spawns record
   // per-run usage against this row before the tick ends. A failed metric
   // write never fails the job (the wrapper swallows it).
@@ -1053,7 +1080,11 @@ async function processWorkerTickLeased(
     if (!row) return true;
     let cleanupRow: ReviewJobRecord | undefined;
     try {
-      const ack = (await store.markCancelled(rowId, leasedBy)) as unknown;
+      const ack = (await store.markCancelled(
+        rowId,
+        leasedBy,
+        new Date(extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now())
+      )) as unknown;
       if (ack === false) {
         // Proven fence refusal: this worker committed nothing, so a later
         // cancelled reread belongs to another actor and gets no cleanup.
@@ -1586,7 +1617,8 @@ async function processWorkerTickLeased(
     const published = await store.markPublished(
       row.id,
       leasedBy,
-      parkWakesReason ? { state, reason, parkWakesReason } : { state, reason }
+      parkWakesReason ? { state, reason, parkWakesReason } : { state, reason },
+      new Date(extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now())
     );
     if (published.promoted > 0) {
       logger(`promoted ${published.promoted} pending wake(s) for ${issueJobKey(job)}`);
@@ -1725,6 +1757,12 @@ async function processWorkerTickLeased(
       return "processed";
     }
     if (!extras.abortSignal?.aborted && isModelRunLimitWaitError(err)) {
+      await releaseIssueWorkOnLimitWait({
+        store,
+        row,
+        nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+        logger,
+      });
       await settleModelRunLimitWait({
         store,
         row,
@@ -1750,10 +1788,15 @@ async function processWorkerTickLeased(
             if (current.resultMarkdown || current.resultReason) {
               const state = current.resultMarkdown ? "succeeded" : "skipped";
               const reason = current.resultMarkdown ? undefined : (current.resultReason ?? undefined);
-              const published = await store.markPublished(current.id, leasedBy, {
-                state,
-                ...(reason ? { reason } : {}),
-              });
+              const published = await store.markPublished(
+                current.id,
+                leasedBy,
+                {
+                  state,
+                  ...(reason ? { reason } : {}),
+                },
+                new Date(extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now())
+              );
               if (!published.cancelled) recordJobCompleted(current.kind, state);
             } else {
               const published = await publishWorkerFailureRow(store, api, config, current, logger);
@@ -1878,7 +1921,7 @@ async function processWorkerTickLeased(
         // tick path never calls `saveResult`, which would block the requeue).
         // Legacy quota errors carry no stamp and keep the existing behavior.
         const piAttempt = (err as { piAttempt?: import("./pi_attempt.ts").PiAttemptStamp }).piAttempt;
-        await store.requeueInfra(
+        const requeued = await store.requeueInfra(
           row.id,
           leasedBy,
           err.backoffMs,
@@ -1887,6 +1930,7 @@ async function processWorkerTickLeased(
           failedRunner,
           piAttempt ? { harnessMode: "pi", piAttempt } : undefined
         );
+        if (requeued) await releaseIssueWorkOnLimitWait({ store, row, nowMs, logger });
         if (extras.quotaCooldown) extras.quotaCooldown.recordWaitUntil(now + err.backoffMs);
         else await store.recordRoleQuotaWait("worker", now + err.backoffMs);
         logDiagnostic(logger, "opencode_quota_wait", {
@@ -1915,7 +1959,7 @@ async function processWorkerTickLeased(
         row,
         leasedBy,
         err,
-        nowMs: Date.now(),
+        nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
         logger,
         failedRunner: failedRunnerNameForWorkerRetry(config, err),
       });
@@ -1996,5 +2040,11 @@ async function processWorkerTickLeased(
     aborts?.delete(key);
     pids?.delete(key);
     stopHeartbeat();
+    await settleIssueWorkTerminal({
+      store,
+      row,
+      nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+      logger,
+    });
   }
 }

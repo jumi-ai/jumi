@@ -14,6 +14,7 @@ import {
   readRowForFailurePublish,
   settleInfraFailure,
 } from "./infra_reconcile.ts";
+import { releaseIssueWorkOnLimitWait, settleIssueWorkTerminal } from "./issue_work_admission.ts";
 import { advancePiFollowUpFailureRound, piFollowUpFailureAdvanceOf } from "./pi_followup_failure.ts";
 import type { IssueApi } from "./ports.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
@@ -121,7 +122,7 @@ async function settleCancelledWorker(
   let settled = settings.settled ?? current.state === "cancelled";
   if ((settings.markCancelled ?? true) && current.state === "leased" && current.leasedBy === leasedBy) {
     try {
-      await store.markCancelled(current.id, leasedBy);
+      await store.markCancelled(current.id, leasedBy, new Date(opts.nowMs));
       settled = true;
     } catch (cancelErr) {
       logger(`worker cancel settle failed ${current.jobKey}: ${errorMessage(cancelErr)}`);
@@ -144,7 +145,7 @@ async function settleCancelledWorker(
 
 async function publishSavedWorkerFailure(opts: WorkerInfraSettleOpts, saved: ReviewJobRecord): Promise<void> {
   const { store, api, config, logger } = opts;
-  const published = await publishWorkerFailureRow(store, api, config, saved, logger);
+  const published = await publishWorkerFailureRow(store, api, config, saved, logger, new Date(opts.nowMs));
   if (published.cancelled) {
     await settleCancelledWorker(opts, saved, {
       markCancelled: false,
@@ -181,7 +182,8 @@ async function publishSavedWithAdvance(opts: WorkerInfraSettleOpts, saved: Revie
 async function publishWorkerInfraExhaustRow(opts: WorkerInfraSettleOpts, saved: ReviewJobRecord): Promise<void> {
   const { store, api, row, leasedBy, logger } = opts;
   const reason = saved.error ?? saved.resultReason ?? "Jumi failed: infra/spawn";
-  const published = await store.markPublished(row.id, leasedBy, { state: "failed", reason });
+  const published = await store.markPublished(row.id, leasedBy, { state: "failed", reason }, new Date(opts.nowMs));
+  await settleIssueWorkTerminal({ store, row, nowMs: opts.nowMs, logger });
   if (published.cancelled) {
     await settleCancelledWorker(opts, row, {
       markCancelled: false,
@@ -235,6 +237,7 @@ export async function settleWorkerInfraFailure(opts: WorkerInfraSettleOpts): Pro
       }
     },
     onCancelled: (current, settled) => settleCancelledWorker(opts, current, { markCancelled: false, settled }),
+    onRequeued: () => releaseIssueWorkOnLimitWait({ store, row, nowMs: opts.nowMs, logger }),
     onRecovery: () => rependWorkerProvenance(store, row.id),
   });
 }

@@ -33,6 +33,7 @@ import {
   pullWaitClearJobsToEnqueue,
   shouldEnqueueIssue,
 } from "./issue_webhook.ts";
+import { type IssueWorkWakeStore, wakeIssueWorkForClosedPull, wakeIssueWorkForPush } from "./issue_work_wake.ts";
 import { buildLockReleaseSweep, enqueueJobListWithReplay, enrichLockReleaseJobs } from "./lock_release_ingress.ts";
 import { isReleaseCandidateSkipReason, tryReleaseMaintainerHold } from "./maintainer_hold_release.ts";
 import { normalizeBlankTrustedSenders, withIssueAuthorPermission } from "./permissions.ts";
@@ -218,6 +219,8 @@ interface WorkerReviewQueue {
 export interface HandleWorkerWebhookDeps {
   queue: WorkerWebhookQueue;
   review?: WorkerReviewQueue;
+  /** Durable issue-work limits store, separate from the review queue when the worker owns only worker rows. */
+  issueWorkStore?: IssueWorkWakeStore;
   /** Single-slot strict-refresh store; preferred over the cast on `review`. */
   strictSlots?: import("./strict_refresh_queue.ts").StrictRefreshSlotStore;
   /**
@@ -676,6 +679,24 @@ export async function handleWorkerWebhookEvent(
       if (action === "closed" || action === "merged") {
         assertRepositoryPolicy(payload.repository, policy);
         {
+          const [wakeOwner, wakeRepo] = payload.repository.full_name.split("/");
+          if (wakeOwner && wakeRepo) {
+            try {
+              await wakeIssueWorkForClosedPull({
+                store: (deps.issueWorkStore ?? deps.review ?? deps.queue) as IssueWorkWakeStore | undefined,
+                owner: wakeOwner,
+                repo: wakeRepo,
+                action,
+                pullRequest: payload.pull_request,
+                botUsername: policy.botUsername,
+                logger,
+              });
+            } catch (err) {
+              return wakeFailedResponse(err, logger);
+            }
+          }
+        }
+        {
           const [owner, repo] = payload.repository.full_name.split("/");
           if (owner && repo) {
             await deleteCheckpointsForPrCloseBestEffort(
@@ -1023,7 +1044,6 @@ export async function handleWorkerWebhookEvent(
   }
 
   if (isPushWebhookEvent(event, eventType)) {
-    if (!deps.api) return skipped("no managed jumi PRs", logger);
     let payload: ReturnType<typeof parsePushPayload>;
     try {
       payload = parsePushPayload(rawBody);
@@ -1031,6 +1051,28 @@ export async function handleWorkerWebhookEvent(
       return skipped("malformed push payload", logger);
     }
     try {
+      {
+        let allowed = false;
+        try {
+          assertRepositoryPolicy(payload.repository, policy);
+          allowed = true;
+        } catch {
+          allowed = false;
+        }
+        if (allowed) {
+          try {
+            await wakeIssueWorkForPush({
+              store: (deps.issueWorkStore ?? deps.review ?? deps.queue) as IssueWorkWakeStore | undefined,
+              api: deps.api,
+              payload,
+              logger,
+            });
+          } catch (err) {
+            return wakeFailedResponse(err, logger);
+          }
+        }
+      }
+      if (!deps.api) return skipped("no managed jumi PRs", logger);
       const decision = await shouldEnqueuePushConflicts(payload, policy, deps.api, logger, { delivery });
       const receivedAt = new Date().toISOString();
       const keys: string[] = [];

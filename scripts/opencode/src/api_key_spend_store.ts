@@ -7,6 +7,7 @@
  */
 
 import { DEFAULT_API_KEY_RUN_ASSUMED_USD, MAX_API_KEY_USD_PER_MONTH_ENV, utcMonthBounds } from "./api_key_spend.ts";
+import { memoryModelRunIssueFields, pgInsertApiKeyModelRun } from "./issue_work_store.ts";
 import type { MemoryModelRunHost } from "./model_run_store.ts";
 import {
   type ApiKeyMonthSpend,
@@ -153,6 +154,7 @@ export function memoryAdmitApiKeyModelRun(
     jobKey: input.jobKey,
     kind: input.kind,
     startedAt: nowMs,
+    ...memoryModelRunIssueFields(host, input),
     apiKey: true,
     costUsd: assumed,
     costReported: false,
@@ -298,15 +300,7 @@ export async function pgAdmitApiKeyModelRun(
       );
       const highest = Number(maxRows[0]?.m ?? 0);
       const assumed = Number.isFinite(highest) && highest > 0 ? highest : DEFAULT_API_KEY_RUN_ASSUMED_USD;
-      const inserted = asPgRows<{ id: unknown }>(
-        await tx.unsafe(
-          `INSERT INTO jumi_model_runs (job_id, job_key, kind, started_at, api_key, cost_usd, cost_reported)
-           VALUES ($1, $2, $3, $4::timestamptz, TRUE, $5::double precision, FALSE)
-           RETURNING id`,
-          [input.jobId, input.jobKey, input.kind, nowIso, assumed]
-        )
-      );
-      const runId = Number(inserted[0]?.id ?? 0);
+      const runId = await pgInsertApiKeyModelRun(tx, input, nowIso, assumed);
       spent += assumed;
       return {
         admitted: true,

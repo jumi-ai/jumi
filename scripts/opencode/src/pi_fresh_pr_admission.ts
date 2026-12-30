@@ -66,6 +66,7 @@ import {
 } from "./gitea_issues.ts";
 import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import { publishFailureWithRecovery, requeueInfraAfterFailure } from "./infra_reconcile.ts";
+import { releaseIssueWorkOnLimitWait } from "./issue_work_admission.ts";
 import { type OwnerDenialGate, type OwnerRequiredOwners, resolveOwnerWorkerDenial } from "./owner_denial.ts";
 import {
   BoundedPiRetryError,
@@ -730,11 +731,13 @@ export async function settlePiFreshPrLookupRetry(opts: {
   });
   if (outcome.status === "requeued") {
     logger(`pi-fresh-pr-lookup-retry ${row.jobKey} backoff=${err.backoffMs} n=${err.count}`);
+    await releaseIssueWorkOnLimitWait({ store, row, nowMs: opts.nowMs, logger });
     await rependWorkerProvenance(store, row.id);
     return;
   }
   if (outcome.status === "reconciled-queued") {
     logger(`pi-fresh-pr-lookup-retry-confirmed ${row.jobKey} backoff=${err.backoffMs} n=${err.count}`);
+    await releaseIssueWorkOnLimitWait({ store, row, nowMs: opts.nowMs, logger });
     await rependWorkerProvenance(store, row.id);
     return;
   }
