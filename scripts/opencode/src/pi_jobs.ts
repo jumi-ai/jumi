@@ -184,6 +184,7 @@ import {
   piReviewTimeoutHopMessage,
 } from "./pi_review_timeout.ts";
 import { throwIfPiShutdownInterrupted } from "./pi_shutdown_contract.ts";
+import { loadPiSkillPacksForRepo, PiSkillPackError, type VerifiedPiSkillPack } from "./pi_skill_packs.ts";
 import { buildPiWorkerPromptWithVerify, invokePiWorkerWithVerify, loadPiVerifyForJob } from "./pi_verify_job.ts";
 import type { PiWorkerIntent } from "./pi_worker.ts";
 import { loadPiWorkerReviewRulesForJob } from "./pi_worker_review_rules.ts";
@@ -1026,6 +1027,23 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     )}${piScopeAddition}`;
     const role: PiAttemptRole = "review";
     const creditObservations: PiJobCreditExhaustedObservation[] = [];
+    // Skill packs load once, lazily, at the first eligible route's admission
+    // (after skips and carry, before the model-run check records a start),
+    // and the verified snapshot rides every route handoff in this attempt.
+    let skillPacks: readonly VerifiedPiSkillPack[] = [];
+    let skillPacksLoad: Promise<readonly VerifiedPiSkillPack[]> | undefined;
+    const ensureSkillPacks = (): Promise<readonly VerifiedPiSkillPack[]> => {
+      skillPacksLoad ??= loadPiSkillPacksForRepo({
+        file: opts.deployment.skillPacksFile,
+        owner: opts.owner,
+        repo: opts.repo,
+        forbiddenRoots: [workspace, opts.config.workdir, opts.config.home, process.env.HOME ?? ""],
+      }).then((packs) => {
+        skillPacks = packs;
+        return packs;
+      });
+      return skillPacksLoad;
+    };
     const hop = await runPiHop({
       routes: piReviewRoutes.length === 1 ? [piReviewRoutes[0]!] : [piReviewRoutes[0]!, piReviewRoutes[1]!],
       catalog: opts.deployment.catalog,
@@ -1034,7 +1052,10 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       scope,
       role,
       lease,
-      admitAttempt: () => beforeModelRun(),
+      admitAttempt: async () => {
+        await ensureSkillPacks();
+        await beforeModelRun();
+      },
       ...piCreditHopCallbacks(piCredit),
       invoke: async (route, ctx) => {
         const deps = await depsForRoute(route, ctx.sessionId, opts.seams);
@@ -1061,6 +1082,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
           routeName: route.name,
           ...(opts.seams?.promptTimer ? { promptTimer: opts.seams.promptTimer } : {}),
           ...(route.effort ? { thinkingLevel: route.effort } : {}),
+          ...(skillPacks.length > 0 ? { skillPacks } : {}),
         });
         const adapterResult = piSessionToAdapterResult(
           result.status,
@@ -1073,6 +1095,15 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         notePiCreditExhausted(creditObservations, opts.seams, log, role, route, piCreditReasonOf(adapterResult));
         return adapterResult;
       },
+    }).catch(async (err) => {
+      // Terminal before inference: save the safe error with no attempt stamp
+      // and let the tick publish it through normal failure handling.
+      if (err instanceof PiSkillPackError) {
+        log(err.message);
+        await persistPi({ kind: "error", error: err.message });
+        throw new EngineFailedError(err.message, false);
+      }
+      throw err;
     });
 
     throwIfPiShutdownInterrupted({ ...opts, kind: "review" });

@@ -71,6 +71,7 @@ import {
   type PiReviewPromptRun,
   type PiReviewPromptTimer,
 } from "./pi_review_timeout.ts";
+import { piSkillPackReadFiles, type VerifiedPiSkillPack } from "./pi_skill_packs.ts";
 import {
   allowUnsandboxedReviews,
   ensureSandboxedShellHome,
@@ -114,7 +115,10 @@ export function resolvePiVerdictContract(explicit?: ReviewVerdictContract | null
 }
 
 /** Trusted loader: no discovery, plus the one deliberate built-in exception. */
-export function createTrustedPiResourceLoader(baseInstructions?: string): ResourceLoader {
+export function createTrustedPiResourceLoader(
+  baseInstructions?: string,
+  skillPacks?: readonly VerifiedPiSkillPack[]
+): ResourceLoader {
   const systemPrompt = baseInstructions?.trim()
     ? `${PI_REVIEW_SYSTEM_PREAMBLE}\n\n<base_instructions>\n${baseInstructions.trim()}\n</base_instructions>`
     : PI_REVIEW_SYSTEM_PREAMBLE;
@@ -122,7 +126,25 @@ export function createTrustedPiResourceLoader(baseInstructions?: string): Resour
   // inline factory with `models: false`, so `builtin:mcp` and
   // `builtin:tool-search` stay off and no project/head, user, or global Pi
   // settings, hooks, packages, or MCP servers load (see `pi_codemode.ts`).
-  return createTrustedPiLoaderWithCodemode(systemPrompt);
+  // Verified pack listings (jumi#1522) are the only skills this loader ever
+  // reports; discovery itself stays off, so head/home skills cannot list.
+  const skills = (skillPacks ?? []).flatMap((pack) =>
+    pack.skills.map((skill) => ({
+      name: skill.name,
+      description: skill.description,
+      filePath: skill.filePath,
+      baseDir: skill.baseDir,
+      sourceInfo: {
+        path: skill.filePath,
+        source: "local",
+        scope: "temporary" as const,
+        origin: "top-level" as const,
+        baseDir: skill.baseDir,
+      },
+      disableModelInvocation: false,
+    }))
+  );
+  return createTrustedPiLoaderWithCodemode(systemPrompt, skills.length > 0 ? skills : undefined);
 }
 
 /** In-memory settings: no telemetry, no update checks, no packages, no agent retry (provider retry on). */
@@ -204,10 +226,17 @@ function isPiBashDenied(command: string): boolean {
 const PI_BASH_READ_PREFIX_RE =
   /^\s*(cat|ls|head|tail|wc|grep|find|git\s+(status|diff|log|rev-parse|ls-files|show)|sed\s+-n|awk|cut|sort|uniq|file|stat|echo)\b/;
 
-/** Guarded `read` override: only files inside the checkout, never denied prefixes. */
+/**
+ * Guarded `read` override: only files inside the checkout, never denied
+ * prefixes, plus verified skill-pack files by exact absolute logical path
+ * (jumi#1522). Pack lookup is lexical against the snapshot map, so catalog,
+ * unselected-pack, and ConfigMap backing paths never resolve to pack bytes
+ * and checkout links keep their existing realpath denial below.
+ */
 export function createGuardedPiReadTool(opts: {
   cwd: string;
   deniedPrefixes: readonly string[];
+  packFiles?: ReadonlyMap<string, string>;
   onCall?: (path: string, denied: boolean) => void;
 }): {
   name: string;
@@ -236,6 +265,11 @@ export function createGuardedPiReadTool(opts: {
           details: {},
           isError: true,
         };
+      }
+      const packText = opts.packFiles?.get(resolve(opts.cwd, raw));
+      if (packText !== undefined) {
+        opts.onCall?.(raw, false);
+        return { content: [{ type: "text", text: packText.slice(0, 8000) }], details: {} };
       }
       // Lexical canonicalization: `resolve` collapses `.`/`..`/duplicate
       // slashes, so `../outside` no longer smuggles past the prefix check
@@ -577,6 +611,8 @@ export interface PiReviewAttemptOptions {
   routeName?: string;
   /** Explicit reasoning effort for this attempt (Grok and Sol require `high`). */
   thinkingLevel?: string;
+  /** Verified deployment skill packs for this attempt (jumi#1522); unset leaves the listing and reads unchanged. */
+  skillPacks?: readonly VerifiedPiSkillPack[];
 }
 
 export interface PiReviewAttemptResult {
@@ -657,6 +693,7 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
   const guardedRead = createGuardedPiReadTool({
     cwd: opts.workdir,
     deniedPrefixes: [agentDir, shellHome, join(opts.workdir, ".jumi-tmp", "pi-shell-home")],
+    ...(opts.skillPacks && opts.skillPacks.length > 0 ? { packFiles: piSkillPackReadFiles(opts.skillPacks) } : {}),
     onCall: (path, denied) => {
       toolCalls.push({ name: "read", args: { path }, ok: !denied, text: denied ? "denied" : "ran" });
     },
@@ -679,7 +716,10 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
       : {}),
   });
 
-  const resourceLoader = createTrustedPiResourceLoader(opts.baseInstructions);
+  if (opts.skillPacks && opts.skillPacks.length > 0) {
+    log(`pi skill packs: ${opts.skillPacks.map((pack) => `${pack.name}=${pack.digest}`).join(", ")}`);
+  }
+  const resourceLoader = createTrustedPiResourceLoader(opts.baseInstructions, opts.skillPacks);
   await resourceLoader.reload();
   const settingsManager = createPiReviewSettings();
   const sessionManager = SessionManager.inMemory(opts.workdir);
