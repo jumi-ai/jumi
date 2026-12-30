@@ -259,7 +259,10 @@ describe("review limit wait status (direct reconciliation)", () => {
     await reconcileReviewLimitWaitForRow({ store, api: forge.api, row, logger: () => undefined, nowMs: T0 + 120_000 });
     expect(forge.statuses.at(-1)?.description).toContain("Five-hour subscription use");
 
+    // A queued CI takeover is held by its wait gate: the CI marker plus a
+    // future `leasedUntil` (the shape `enqueue`/`requeueInfra` park).
     row.error = `ci-wait-pending:${T0}`;
+    row.leasedUntil = NINE;
     await reconcileReviewLimitWaitForRow({ store, api: forge.api, row, logger: () => undefined, nowMs: T0 + 180_000 });
     expect(forge.statuses.at(-1)).toMatchObject({ state: "pending", description: REVIEW_PLAIN_PENDING_DESCRIPTION });
     expect(forge.statuses.at(-1)?.description).not.toContain("limit");
@@ -271,6 +274,48 @@ describe("review limit wait status (direct reconciliation)", () => {
     expect(forge.control.listCalls).toBe(listCalls);
     expect(counts.claim).toBe(0);
     expect(forge.statuses.at(-1)?.description).toBe(REVIEW_PLAIN_PENDING_DESCRIPTION);
+  });
+
+  test("a released or reclaimed early-check lease keeps the limit status: the router tick posts nothing", async () => {
+    const store = new MemoryReviewJobStore();
+    const forge = statusForge();
+    const row = await parkedRow(store, forge, { limitName: MAX_QUOTA_PERCENT_5H_ENV, dueAtMs: NINE });
+    expect(forge.statuses).toHaveLength(1);
+    const limitDescription = forge.statuses[0]!.description ?? "";
+    expect(limitDescription).not.toBe("");
+
+    // Release path (shutdown/abort): leasing the parked row consumes the
+    // `limit-wait:` marker, and `releaseLease` requeues it dispatchable
+    // (`leasedUntil` null) before any model admission. The limit wait is
+    // still active, so the router tick must not rewrite the status to
+    // plain pending (and a retry must not post the limit text again).
+    const leased = await store.leaseJobById(row.id, "tester", 60_000, new Date(T0 + 60_000));
+    expect(leased.leased).toBe(true);
+    expect(store.rows[0]?.error).toBeNull();
+    await store.releaseLease(row.id, "tester");
+    expect(store.rows[0]).toMatchObject({ state: "queued", leasedUntil: null, error: null });
+
+    const createCalls = forge.control.createCalls;
+    const listCalls = forge.control.listCalls;
+    await reconcileReviewLimitWaitOnTick({ store, api: forge.api, logger: () => undefined, nowMs: T0 + 120_000 });
+    expect(forge.control.createCalls).toBe(createCalls);
+    expect(forge.control.listCalls).toBe(listCalls);
+    expect(forge.statuses).toHaveLength(1);
+    expect(forge.statuses[0]!.description).toBe(limitDescription);
+    expect((await store.reviewLimitWaitNotices!.list())[0]?.description).toBe(limitDescription);
+
+    // Reclaim path: lease again, let the lease expire, and
+    // `reclaimExpired` requeues the same dispatchable shape; the tick
+    // still posts nothing.
+    const reLeased = await store.leaseJobById(row.id, "tester", 60_000, new Date(T0 + 180_000));
+    expect(reLeased.leased).toBe(true);
+    await store.reclaimExpired(5, new Date(T0 + 300_000));
+    expect(store.rows[0]).toMatchObject({ state: "queued", leasedUntil: null });
+    await reconcileReviewLimitWaitOnTick({ store, api: forge.api, logger: () => undefined, nowMs: T0 + 360_000 });
+    expect(forge.control.createCalls).toBe(createCalls);
+    expect(forge.statuses).toHaveLength(1);
+    expect(forge.statuses[0]!.description).toBe(limitDescription);
+    expect((await store.reviewLimitWaitNotices!.list())[0]?.description).toBe(limitDescription);
   });
 
   test("a parked review leasing into a CI wait skip drops to plain pending, stays plain, and a real end still finishes it", async () => {
@@ -942,6 +987,7 @@ describe("review limit wait status (direct reconciliation)", () => {
       return confirm(...args);
     };
     row.error = `ci-wait-pending:${T0}`;
+    row.leasedUntil = NINE;
     await reconcileReviewLimitWaitForRow({ store, api: forge.api, row, logger: () => undefined, nowMs: T0 + 60_000 });
     expect(forge.statuses).toHaveLength(2);
     expect(forge.statuses.at(-1)?.description).toBe(REVIEW_PLAIN_PENDING_DESCRIPTION);

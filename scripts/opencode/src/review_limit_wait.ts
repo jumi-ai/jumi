@@ -390,6 +390,7 @@ async function computeDesired(opts: {
   record?: ReviewLimitWaitRecord;
   explicitReason?: string;
   resumed?: boolean;
+  nowMs?: number;
 }): Promise<Desired> {
   const { row } = opts;
   if (opts.resumed) {
@@ -458,8 +459,22 @@ async function computeDesired(opts: {
     if (marker) return { kind: "limit", description: reviewLimitWaitDescription(marker) };
     // Another wait took over (for example CI): drop the limit message to
     // plain pending without claiming progress. Only when our record proves
-    // the current pending description is the limit wait.
-    if (opts.record?.description && isReviewLimitWaitDescription(opts.record.description)) {
+    // the current pending description is the limit wait AND the row is
+    // really held by that wait — it carries the other wait's marker while
+    // `leasedUntil` still gates dispatch. A dispatchable queued row
+    // (`leasedUntil` null or past) with no limit marker is instead a
+    // release/reclaim requeue of an early-check lease: leasing consumed
+    // the `limit-wait:` marker (`resumeLimitWaitError` in
+    // `review_jobs.ts`), so the limit wait is still active and its
+    // status must stay exactly as it is — posting plain there would
+    // flash a second status on an unchanged check time before the retry
+    // re-posts the limit text.
+    const heldByAnotherWait =
+      typeof row.error === "string" &&
+      row.error !== "" &&
+      row.leasedUntil != null &&
+      row.leasedUntil > (opts.nowMs ?? Date.now());
+    if (heldByAnotherWait && opts.record?.description && isReviewLimitWaitDescription(opts.record.description)) {
       return { kind: "plain" };
     }
     return { kind: "none" };
@@ -575,7 +590,13 @@ async function reconcileInner(
   // row snapshot; a skipped finish requires the latest pending to be this
   // row's own limit wait (marker-derived) with no other active row.
   if (!notices) {
-    const desired = await computeDesired({ store, row, explicitReason: opts.reason, resumed: opts.resumed });
+    const desired = await computeDesired({
+      store,
+      row,
+      explicitReason: opts.reason,
+      resumed: opts.resumed,
+      nowMs: opts.now(),
+    });
     // Forge-only: no record to confirm against, so ownership is the
     // marker-derived text alone (verified against the latest pending
     // inside the applier), with no other active row on the head.
@@ -642,7 +663,7 @@ async function reconcileInner(
     !opts.reason &&
     (row.state === "queued" || row.state === "leased" || row.state === "skipped")
   ) {
-    const preDesired = await computeDesired({ store, row, record });
+    const preDesired = await computeDesired({ store, row, record, nowMs: opts.now() });
     if (recordShowsDesired(record, row, preDesired, opts.now())) return;
   }
 
@@ -726,6 +747,7 @@ async function reconcileInner(
     record,
     explicitReason: opts.reason,
     resumed: opts.resumed,
+    nowMs: opts.now(),
   });
 
   if (desired.kind === "none") {
