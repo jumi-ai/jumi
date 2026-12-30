@@ -25,6 +25,7 @@ import {
   makeIssue,
   makeIssueJob,
   makeIssuePayload,
+  makePayload,
   makePR,
   makeRepo,
   makeUser,
@@ -1334,6 +1335,47 @@ describe("limit wait comment ledger claims and retries", () => {
     expect(comments[0]!.body).toContain("model starts per 24 hours");
     expect(comments[0]!.body).toContain("2026-01-04 09:00 UTC or sooner");
   });
+
+  test("a wait parked while the ledger read fails gets its comment on a later tick", async () => {
+    const store = new MemoryReviewJobStore();
+    const forge = statefulComments();
+    await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d1" }));
+    const parked = store.rows[0]!;
+    parked.error = encodeLimitWaitMarker({
+      limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+      limit: 1,
+      dueAtMs: T0 + DAY,
+      parkedAtMs: T0,
+      carriedError: null,
+    });
+    const notices = store.limitWaitNotices;
+    const realGet = notices.get.bind(notices);
+    notices.get = async () => {
+      throw new Error("ledger down");
+    };
+    await reconcileLimitWaitCommentForRow({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      row: parked,
+      nowMs: T0,
+    });
+    expect(forge.comments).toHaveLength(0);
+    notices.get = realGet;
+    expect(await store.limitWaitNotices.get("kirmanak", "demo", 12)).toBeUndefined();
+
+    await reconcileLimitWaitCommentsOnTick({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      nowMs: T0 + 1_000,
+    });
+    const comments = forge.comments.filter((comment) => comment.index === 12);
+    expect(comments).toHaveLength(1);
+    expect(comments[0]!.body).toContain("model starts per 24 hours");
+    expect(comments[0]!.body).toContain("2026-01-03 09:00 UTC or sooner");
+    expect((await store.limitWaitNotices.get("kirmanak", "demo", 12))?.commentId).toBe(comments[0]!.id);
+  });
 });
 
 describe("limit wait comment closed targets", () => {
@@ -1406,5 +1448,151 @@ describe("limit wait comment closed targets", () => {
     expect(response.status).toBe(202);
     expect(forge.comments.find((comment) => comment.index === 12)?.body).toContain("This wait has ended.");
     expect(await store.limitWaitNotices.get("kirmanak", "demo", 12)).toBeUndefined();
+  });
+
+  test("a parked GitHub pull request closed through the worker-server handler ends its wait comment", async () => {
+    const store = new MemoryReviewJobStore();
+    const forge = statefulComments();
+    (forge.api as unknown as { getPR: () => Promise<unknown> }).getPR = async () =>
+      makePR({ number: 50, state: "closed", merged: true });
+    await store.enqueueIssue(
+      makeIssueJob({ issueNumber: 12, prNumber: 50, mode: "follow-up", headSha: "headsha", delivery: "f1" })
+    );
+    const parked = store.rows[0]!;
+    parked.error = encodeLimitWaitMarker({
+      limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+      limit: 1,
+      dueAtMs: T0 + DAY,
+      parkedAtMs: T0,
+      carriedError: null,
+    });
+    await reconcileLimitWaitCommentForRow({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      row: parked,
+      nowMs: T0,
+    });
+    expect(forge.comments.find((comment) => comment.index === 50)?.body).toContain("model starts per 24 hours");
+
+    const handler = createWorkerFetchHandler(
+      makeWorkerConfig({
+        forge: "github",
+        githubWebhookSecret: "webhook-secret",
+        botUsername: "jumi",
+      }),
+      {
+        queue: { enqueue: (job) => store.enqueueIssue(job) },
+        holdStore: store,
+        api: forge.api as never,
+        logger: () => undefined,
+      }
+    );
+    const repo = makeRepo({
+      full_name: "kirmanak/demo",
+      html_url: "https://github.com/kirmanak/demo",
+      clone_url: "https://github.com/kirmanak/demo.git",
+    });
+    const raw = encodeJson(
+      makePayload({
+        action: "closed",
+        pull_request: makePR({
+          number: 50,
+          state: "closed",
+          merged: true,
+          html_url: "https://github.com/kirmanak/demo/pull/50",
+          user: makeUser({ login: "alice", type: "User" }),
+          head: {
+            label: "kirmanak:feature",
+            ref: "feature",
+            sha: "headsha",
+            repo,
+            repo_id: repo.id,
+          },
+        }),
+        repository: repo,
+        sender: makeUser({ login: "alice", type: "User" }),
+      })
+    );
+    const signature = await signBody(raw, "webhook-secret");
+    const response = await handler(
+      new Request("https://worker.test/webhooks/github", {
+        method: "POST",
+        body: raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer,
+        headers: {
+          "content-type": "application/json",
+          "x-hub-signature-256": `sha256=${signature}`,
+          "x-github-event": "pull_request",
+          "x-github-delivery": "github-close-limit-wait-pr",
+        },
+      })
+    );
+    expect(response.status).toBe(202);
+    expect(forge.comments.find((comment) => comment.index === 50)?.body).toContain("This wait has ended.");
+    expect(await store.limitWaitNotices.get("kirmanak", "demo", 50)).toBeUndefined();
+  });
+
+  test("a parked Gitea pull request closed through the worker-server handler ends its wait comment", async () => {
+    const store = new MemoryReviewJobStore();
+    const forge = statefulComments();
+    (forge.api as unknown as { getPR: () => Promise<unknown> }).getPR = async () =>
+      makePR({ number: 50, state: "closed", merged: true });
+    await store.enqueueIssue(
+      makeIssueJob({ issueNumber: 12, prNumber: 50, mode: "follow-up", headSha: "headsha", delivery: "f1" })
+    );
+    const parked = store.rows[0]!;
+    parked.error = encodeLimitWaitMarker({
+      limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+      limit: 1,
+      dueAtMs: T0 + DAY,
+      parkedAtMs: T0,
+      carriedError: null,
+    });
+    await reconcileLimitWaitCommentForRow({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      row: parked,
+      nowMs: T0,
+    });
+    expect(forge.comments.find((comment) => comment.index === 50)?.body).toContain("model starts per 24 hours");
+
+    const handler = createWorkerFetchHandler(
+      makeWorkerConfig({
+        forge: "gitea",
+        webhookSecret: "webhook-secret",
+        botUsername: "jumi",
+      }),
+      {
+        queue: { enqueue: (job) => store.enqueueIssue(job) },
+        holdStore: store,
+        api: forge.api as never,
+        logger: () => undefined,
+      }
+    );
+    const raw = encodeJson(
+      makePayload({
+        action: "closed",
+        pull_request: makePR({ number: 50, state: "closed", merged: true }),
+        repository: makeRepo(),
+        sender: makeUser({ login: "alice", type: "User" }),
+      })
+    );
+    const signature = await signBody(raw, "webhook-secret");
+    const response = await handler(
+      new Request("https://worker.test/webhooks/gitea", {
+        method: "POST",
+        body: raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer,
+        headers: {
+          "content-type": "application/json",
+          "x-gitea-signature": signature,
+          "x-gitea-event": "pull_request",
+          "x-gitea-delivery": "gitea-close-limit-wait-pr",
+        },
+      })
+    );
+    expect(response.status).toBe(202);
+    expect(forge.comments.find((comment) => comment.index === 50)?.body).toContain("This wait has ended.");
+    expect(await store.limitWaitNotices.get("kirmanak", "demo", 50)).toBeUndefined();
   });
 });

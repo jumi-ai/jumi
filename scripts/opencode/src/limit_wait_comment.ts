@@ -26,6 +26,7 @@ import {
 import { type LimitWaitMarker, parseLimitWaitMarker } from "./model_run_limit.ts";
 import { MAX_MODEL_RUNS_PER_24H_ENV } from "./model_run_types.ts";
 import { fromBase64Url, toBase64Url } from "./pi_credit_marker.ts";
+import { isOwnerFileUnreadableError, type RepoMode, type RepoModeRepoApi, resolveRepoMode } from "./repo_settings.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import { MAX_QUOTA_PERCENT_5H_ENV, MAX_QUOTA_PERCENT_WEEKLY_ENV } from "./subscription_quota.ts";
 import { errorMessage } from "./util/error.ts";
@@ -1025,6 +1026,35 @@ export async function reconcileLimitWaitCommentsOnTick(opts: {
     }
     for (const record of records) {
       addTarget({ owner: record.owner, repo: record.repo, number: record.number });
+    }
+  }
+  if (typeof opts.store.listQueuedLimitWaitTargets === "function") {
+    let queuedTargets: { owner: string; repo: string; number: number }[] = [];
+    try {
+      queuedTargets = await opts.store.listQueuedLimitWaitTargets();
+    } catch (err) {
+      opts.logger?.(`limit wait queued targets tick read failed: ${errorMessage(err)}`);
+      return 0;
+    }
+    const repoModes = new Map<string, RepoMode>();
+    for (const target of queuedTargets) {
+      const key = `${target.owner.toLowerCase()}\0${target.repo.toLowerCase()}\0${target.number}`;
+      if (targets.has(key)) continue;
+      // A queued row without a notice record may have been parked during a
+      // ledger blip: create its notice only while the repository still runs
+      // Jumi. Off and review-only repositories finish existing notices only.
+      const repoKey = `${target.owner.toLowerCase()}\0${target.repo.toLowerCase()}`;
+      let mode = repoModes.get(repoKey);
+      if (mode === undefined) {
+        try {
+          mode = await resolveRepoMode(opts.api as RepoModeRepoApi, target.owner, target.repo, opts.logger);
+        } catch (err) {
+          mode = isOwnerFileUnreadableError(err) ? "off" : "full";
+        }
+        repoModes.set(repoKey, mode);
+      }
+      if (mode !== "full") continue;
+      addTarget(target);
     }
   }
   if (targets.size === 0) return 0;

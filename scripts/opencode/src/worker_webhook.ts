@@ -694,12 +694,15 @@ export async function handleWorkerWebhookEvent(
       const payload = parsePullRequestPayload(rawBody);
       if (action === "closed" || action === "merged") {
         assertRepositoryPolicy(payload.repository, policy);
+        // Worker-server deps carry the ledger only through `issueWorkStore`;
+        // resolve once so every close path settles rows and wait comments.
+        const settleStore = deps.issueWorkStore ?? deps.review ?? deps.queue;
         {
           const [wakeOwner, wakeRepo] = payload.repository.full_name.split("/");
           if (wakeOwner && wakeRepo) {
             try {
               await wakeIssueWorkForClosedPull({
-                store: (deps.issueWorkStore ?? deps.review ?? deps.queue) as IssueWorkWakeStore | undefined,
+                store: settleStore as IssueWorkWakeStore | undefined,
                 owner: wakeOwner,
                 repo: wakeRepo,
                 action,
@@ -741,7 +744,7 @@ export async function handleWorkerWebhookEvent(
               if (owner && repo) {
                 const settled = await settleReviewsForClosedPull(
                   deps.sits,
-                  deps.review,
+                  settleStore,
                   owner,
                   repo,
                   prNumber,
@@ -763,7 +766,7 @@ export async function handleWorkerWebhookEvent(
               if (owner && repo) {
                 const settled = await settleReviewsForClosedPull(
                   undefined,
-                  deps.review,
+                  settleStore,
                   owner,
                   repo,
                   prNumber,
@@ -789,7 +792,7 @@ export async function handleWorkerWebhookEvent(
             const [owner, repo] = payload.repository.full_name.split("/");
             const prNumber = payload.pull_request.number;
             if (owner && repo) {
-              const settled = await settleReviewsForClosedPull(deps.sits, deps.review, owner, repo, prNumber, logger, {
+              const settled = await settleReviewsForClosedPull(deps.sits, settleStore, owner, repo, prNumber, logger, {
                 api: deps.api,
                 botUsername: policy.botUsername,
               });
@@ -812,7 +815,7 @@ export async function handleWorkerWebhookEvent(
             const [owner, repo] = payload.repository.full_name.split("/");
             const prNumber = payload.pull_request.number;
             if (owner && repo) {
-              const settled = await settleReviewsForClosedPull(deps.sits, deps.review, owner, repo, prNumber, logger, {
+              const settled = await settleReviewsForClosedPull(deps.sits, settleStore, owner, repo, prNumber, logger, {
                 api: deps.api,
                 botUsername: policy.botUsername,
               });

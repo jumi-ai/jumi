@@ -79,6 +79,12 @@ export interface QueuedLimitWaitRow {
   createdAt: number;
 }
 
+export interface QueuedLimitWaitTarget {
+  owner: string;
+  repo: string;
+  number: number;
+}
+
 export const LIMIT_WAIT_NOTICES_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS jumi_limit_wait_notices (
   owner TEXT NOT NULL,
@@ -511,6 +517,30 @@ export function memoryListQueuedLimitWaitRows(
     .sort(compareNewestFirst);
 }
 
+function queuedLimitWaitTargetOf(row: QueuedLimitWaitRow): QueuedLimitWaitTarget | undefined {
+  if (row.kind !== "implement" && row.kind !== "follow-up" && row.kind !== "conflict") return undefined;
+  const number = row.kind === "implement" ? row.issueNumber : row.prNumber;
+  if (typeof number !== "number" || !Number.isSafeInteger(number) || number <= 0) return undefined;
+  if (!row.owner || !row.repo) return undefined;
+  return { owner: row.owner, repo: row.repo, number };
+}
+
+function compareTargets(a: QueuedLimitWaitTarget, b: QueuedLimitWaitTarget): number {
+  return a.owner.localeCompare(b.owner) || a.repo.localeCompare(b.repo) || a.number - b.number;
+}
+
+export function memoryListQueuedLimitWaitTargets(rows: readonly QueuedLimitWaitRow[]): QueuedLimitWaitTarget[] {
+  const targets = new Map<string, QueuedLimitWaitTarget>();
+  for (const row of rows) {
+    if (row.state !== "queued") continue;
+    if (typeof row.error !== "string" || !row.error.startsWith("limit-wait:")) continue;
+    const target = queuedLimitWaitTargetOf(row);
+    if (!target) continue;
+    targets.set(`${target.owner.toLowerCase()}\0${target.repo.toLowerCase()}\0${target.number}`, target);
+  }
+  return [...targets.values()].sort(compareTargets);
+}
+
 function mapQueuedRow(row: Record<string, unknown>): QueuedLimitWaitRow {
   const created = row.created_at;
   const createdAt =
@@ -551,4 +581,26 @@ export async function pgListQueuedLimitWaitRows(
     [owner, repo, number]
   );
   return asRows<Record<string, unknown>>(rows).map((raw) => mapQueuedRow(raw));
+}
+
+export async function pgListQueuedLimitWaitTargets(sql: SqlClient): Promise<QueuedLimitWaitTarget[]> {
+  const rows = await sql.unsafe(
+    `SELECT DISTINCT owner, repo,
+       CASE WHEN kind = 'implement' THEN issue_number ELSE pr_number END AS number
+     FROM review_jobs
+     WHERE state = 'queued'
+       AND error LIKE 'limit-wait:%'
+       AND ((kind = 'implement' AND issue_number IS NOT NULL AND issue_number > 0)
+         OR (kind IN ('follow-up', 'conflict') AND pr_number IS NOT NULL AND pr_number > 0))
+     ORDER BY owner, repo, number`
+  );
+  return asRows<Record<string, unknown>>(rows)
+    .map((row) => ({
+      owner: String(row.owner ?? ""),
+      repo: String(row.repo ?? ""),
+      number: Number(row.number),
+    }))
+    .filter(
+      (target) => target.owner !== "" && target.repo !== "" && Number.isSafeInteger(target.number) && target.number > 0
+    );
 }

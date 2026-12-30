@@ -378,4 +378,30 @@ describePg("Pg limit wait comments against real postgres", () => {
     expect(comments[0]!.body).toContain("model starts per 24 hours");
     expect(comments[0]!.body).toContain("2026-01-04 09:00 UTC or sooner");
   });
+
+  test("a wait parked while the ledger read fails gets its comment on a later tick", async () => {
+    const forge = statefulLimitWaitComments();
+    const row = await parkIssueWait(12, "d1", MAX_MODEL_RUNS_PER_24H_ENV, T0 + DAY);
+    const notices = store.limitWaitNotices;
+    const realGet = notices.get.bind(notices);
+    notices.get = async () => {
+      throw new Error("ledger down");
+    };
+    await reconcileLimitWaitCommentForRow({ store, api: forge.api, botUsername: "jumi", row, nowMs: T0 });
+    expect(forge.comments).toHaveLength(0);
+    notices.get = realGet;
+    expect(await store.limitWaitNotices.get("kirmanak", "demo", 12)).toBeUndefined();
+
+    await reconcileLimitWaitCommentsOnTick({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      nowMs: T0 + 1_000,
+    });
+    const comments = forge.comments.filter((comment) => comment.index === 12);
+    expect(comments).toHaveLength(1);
+    expect(comments[0]!.body).toContain("model starts per 24 hours");
+    expect(comments[0]!.body).toContain("2026-01-03 09:00 UTC or sooner");
+    expect((await store.limitWaitNotices.get("kirmanak", "demo", 12))?.commentId).toBe(comments[0]!.id);
+  });
 });
