@@ -1302,7 +1302,7 @@ describe("limit wait comment ledger claims and retries", () => {
     await store.drop(first.jobKey);
 
     const notices = store.limitWaitNotices;
-    const realDeleteClaimed = notices.deleteClaimed.bind(notices);
+    const originalDeleteClaimed = notices.deleteClaimed;
     notices.deleteClaimed = async (owner, repo, number, token) => {
       // A worker parks a new wait in the refresh-to-delete gap; its own claim
       // fails while this pass still holds the record.
@@ -1315,30 +1315,34 @@ describe("limit wait comment ledger claims and retries", () => {
         parkedAtMs: T0 + 10_000,
         carriedError: null,
       });
-      return realDeleteClaimed(owner, repo, number, token);
+      return originalDeleteClaimed.call(notices, owner, repo, number, token);
     };
-    const endedAt = T0 + 10_000;
-    await reconcileLimitWaitCommentForRow({
-      store,
-      api: forge.api,
-      botUsername: "jumi",
-      row: first,
-      nowMs: endedAt,
-    });
-    expect(forge.comments.find((comment) => comment.index === 12)?.body).toContain("This wait has ended.");
-    expect(await store.limitWaitNotices.get("kirmanak", "demo", 12)).toBeDefined();
+    try {
+      const endedAt = T0 + 10_000;
+      await reconcileLimitWaitCommentForRow({
+        store,
+        api: forge.api,
+        botUsername: "jumi",
+        row: first,
+        nowMs: endedAt,
+      });
+      expect(forge.comments.find((comment) => comment.index === 12)?.body).toContain("This wait has ended.");
+      expect(await store.limitWaitNotices.get("kirmanak", "demo", 12)).toBeDefined();
 
-    await reconcileLimitWaitCommentsOnTick({
-      store,
-      api: forge.api,
-      botUsername: "jumi",
-      nowMs: endedAt + 1_000,
-    });
-    const comments = forge.comments.filter((comment) => comment.index === 12);
-    expect(comments).toHaveLength(1);
-    expect(comments[0]!.id).toBe(original.id);
-    expect(comments[0]!.body).toContain("model starts per 24 hours");
-    expect(comments[0]!.body).toContain("2026-01-04 09:00 UTC or sooner");
+      await reconcileLimitWaitCommentsOnTick({
+        store,
+        api: forge.api,
+        botUsername: "jumi",
+        nowMs: endedAt + 1_000,
+      });
+      const comments = forge.comments.filter((comment) => comment.index === 12);
+      expect(comments).toHaveLength(1);
+      expect(comments[0]!.id).toBe(original.id);
+      expect(comments[0]!.body).toContain("model starts per 24 hours");
+      expect(comments[0]!.body).toContain("2026-01-04 09:00 UTC or sooner");
+    } finally {
+      notices.deleteClaimed = originalDeleteClaimed;
+    }
   });
 });
 
