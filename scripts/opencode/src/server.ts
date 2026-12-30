@@ -1675,7 +1675,7 @@ async function processEngineTickLeased(
     return "processed";
   // Repository mode is read when the job starts so a change on the default
   // branch applies to the next job without a restart; a running job finishes.
-  // Off mode starts no job of any kind and posts no status: settle the row as
+  // Off mode starts no job of any kind and posts no new status: settle the row as
   // skipped before any runner, CI look, or status call. The lookup fails open
   // to review, except an owner-file lookup error which denies (`off`); settle
   // failures below propagate to the tick error handling instead of silently

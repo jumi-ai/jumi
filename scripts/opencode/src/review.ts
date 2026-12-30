@@ -2621,6 +2621,12 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
   const postRunningAfterLimit = async (): Promise<void> => {
     if (limitWaitRunningPosted) return;
     limitWaitRunningPosted = true;
+    // Arm-backed resume (the server tick armed the record-aware
+    // callback, which runs inside admission before this one): that
+    // callback is the sole running poster, confirming before posting.
+    // An independent post here could put "running" on the forge while
+    // the record still shows the limit text, stranding a later cancel.
+    if (opts.resumedLimitWait === true) return;
     await postReviewRunningAfterLimitWait({
       api: forgeApi,
       owner: opts.owner,

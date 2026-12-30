@@ -52,6 +52,14 @@ export interface ReviewLimitWaitClaimInput {
   expiresAtMs: number;
   /** Pending record fields used only when no record exists yet. */
   initial?: ReviewLimitWaitConfirmFields;
+  /**
+   * Skip the failure retry floor (an active claim still fences). A model
+   * admission is a one-shot event: the resumed pass must be able to
+   * confirm "running" in the record even though an earlier failed
+   * park/read set a five-minute floor, or an executor's independent
+   * running post would leave the forge ahead of the record.
+   */
+  bypassRetryFloor?: boolean;
 }
 
 export interface ReviewLimitWaitNoticeStore {
@@ -139,7 +147,8 @@ export class MemoryReviewLimitWaitNoticeStore implements ReviewLimitWaitNoticeSt
     if (current.claimToken != null && current.claimExpiresAtMs != null && current.claimExpiresAtMs > input.nowMs) {
       return Promise.resolve(undefined);
     }
-    if (current.retryAfterMs != null && current.retryAfterMs > input.nowMs) return Promise.resolve(undefined);
+    if (input.bypassRetryFloor !== true && current.retryAfterMs != null && current.retryAfterMs > input.nowMs)
+      return Promise.resolve(undefined);
     const claimed: ReviewLimitWaitRecord = {
       ...current,
       claimToken: input.token,
@@ -265,7 +274,7 @@ export class PgReviewLimitWaitNoticeStore implements ReviewLimitWaitNoticeStore 
            WHERE (jumi_review_limit_wait_notices.claim_token IS NULL
                   OR jumi_review_limit_wait_notices.claim_expires_at_ms IS NULL
                   OR jumi_review_limit_wait_notices.claim_expires_at_ms <= $11)
-             AND (jumi_review_limit_wait_notices.retry_after_ms IS NULL
+             AND ($12::boolean OR jumi_review_limit_wait_notices.retry_after_ms IS NULL
                   OR jumi_review_limit_wait_notices.retry_after_ms <= $11)
            RETURNING ${RECORD_COLUMNS}`,
           [
@@ -280,6 +289,7 @@ export class PgReviewLimitWaitNoticeStore implements ReviewLimitWaitNoticeStore 
             input.token,
             input.expiresAtMs,
             input.nowMs,
+            input.bypassRetryFloor === true,
           ]
         )
       : await this.sql.unsafe(
@@ -287,9 +297,18 @@ export class PgReviewLimitWaitNoticeStore implements ReviewLimitWaitNoticeStore 
            SET claim_token = $5, claim_expires_at_ms = $6, retry_after_ms = NULL
            WHERE owner = $1 AND repo = $2 AND pr_number = $3 AND head_sha = $4
              AND (claim_token IS NULL OR claim_expires_at_ms IS NULL OR claim_expires_at_ms <= $7)
-             AND (retry_after_ms IS NULL OR retry_after_ms <= $7)
+             AND ($8::boolean OR retry_after_ms IS NULL OR retry_after_ms <= $7)
            RETURNING ${RECORD_COLUMNS}`,
-          [key.owner, key.repo, key.prNumber, key.headSha, input.token, input.expiresAtMs, input.nowMs]
+          [
+            key.owner,
+            key.repo,
+            key.prNumber,
+            key.headSha,
+            input.token,
+            input.expiresAtMs,
+            input.nowMs,
+            input.bypassRetryFloor === true,
+          ]
         );
     const row = asRows<Record<string, unknown>>(rows)[0];
     return row ? mapRecord(row) : undefined;

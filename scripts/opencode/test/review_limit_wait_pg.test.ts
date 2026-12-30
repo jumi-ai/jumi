@@ -153,6 +153,23 @@ describePg("Pg review limit wait status against real postgres", () => {
       expiresAtMs: T0 + 120_000,
     });
     expect(tooEarly).toBeUndefined();
+    // An admission (resumed) claim bypasses the retry floor, but an
+    // active claim still fences a second bypassed claim.
+    const bypassed = await store.reviewLimitWaitNotices!.claim(key, {
+      token: "token-bypass",
+      nowMs: T0 + 60_000,
+      expiresAtMs: T0 + 120_000,
+      bypassRetryFloor: true,
+    });
+    expect(bypassed?.claimToken).toBe("token-bypass");
+    const fenced = await store.reviewLimitWaitNotices!.claim(key, {
+      token: "token-4",
+      nowMs: T0 + 61_000,
+      expiresAtMs: T0 + 121_000,
+      bypassRetryFloor: true,
+    });
+    expect(fenced).toBeUndefined();
+    await store.reviewLimitWaitNotices!.release(key, "token-bypass", T0 + 5 * 60_000);
     const afterFloor = await store.reviewLimitWaitNotices!.claim(key, {
       token: "token-3",
       nowMs: T0 + 5 * 60_000,

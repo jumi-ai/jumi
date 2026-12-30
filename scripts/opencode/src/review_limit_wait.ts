@@ -34,7 +34,7 @@
  * never fails the job.
  */
 
-import { JUMI_REVIEW_CONTEXT, latestStatuses } from "./ci.ts";
+import { isCiWaitSkipReason, JUMI_REVIEW_CONTEXT, latestStatuses } from "./ci.ts";
 import { LIMIT_WAIT_UNKNOWN_CAUSE, limitWaitCheckTimeForMarker, limitWaitLimitLabel } from "./limit_wait_text.ts";
 import { type LimitWaitMarker, parseLimitWaitMarker, setActiveModelAdmittedCallback } from "./model_run_limit.ts";
 import type { Check } from "./ports.ts";
@@ -333,6 +333,43 @@ async function computeDesired(opts: {
   }
   if (row.state === "succeeded" || row.state === "failed") return { kind: "none", dropRecord: true };
   if (row.state === "cancelled" || row.state === "skipped") {
+    // A CI wait skip is not an ending: a parked row that leases at its
+    // due time while CI is still pending (or red) settles `skipped` with
+    // a CI wait reason before any review runs (the queued CI marker can
+    // never replace a limit marker in `review_jobs.ts`). That is another
+    // wait taking over, so the limit message drops to plain pending
+    // instead of finishing red as "skipped: CI still pending" — unless
+    // an explicit/recorded end reason (closure, off) says the review
+    // really ended, which still wins below. Once plain pending is
+    // confirmed the takeover is settled (`none`), so later ticks stay
+    // forge-free until a real end or a newer result takes over. Without
+    // a record, a surviving limit marker is the only proof, and the
+    // forge-only applier additionally requires the latest pending to
+    // match that marker-derived text before it posts plain.
+    if (
+      row.state === "skipped" &&
+      !opts.explicitReason &&
+      !opts.record?.endReason &&
+      isCiWaitSkipReason((row as ReviewJobRecord & { resultReason?: string | null }).resultReason)
+    ) {
+      if (opts.record?.description === REVIEW_PLAIN_PENDING_DESCRIPTION) return { kind: "none" };
+      if (opts.record?.description && isReviewLimitWaitDescription(opts.record.description)) {
+        return { kind: "plain" };
+      }
+      // Park post landed but its confirm failed (record description
+      // still null): the surviving marker plus this row's record
+      // identify the limit wait, and the applier re-checks the
+      // latest pending shape before posting plain.
+      if (
+        opts.record &&
+        opts.record.rowId === row.id &&
+        opts.record.description == null &&
+        parseLimitWaitMarker(row.error)
+      ) {
+        return { kind: "plain" };
+      }
+      if (!opts.record && parseLimitWaitMarker(row.error)) return { kind: "plain" };
+    }
     const reason = await resolveEndReason({
       store: opts.store,
       row,
@@ -464,7 +501,31 @@ async function reconcileInner(
   // row's own limit wait (marker-derived) with no other active row.
   if (!notices) {
     const desired = await computeDesired({ store, row, explicitReason: opts.reason, resumed: opts.resumed });
-    await applyForgeOnly({ api, logger, key, row, marker, desired, ownPending: opts.ownPending === true, store });
+    // Forge-only: no record to confirm against, so ownership is the
+    // marker-derived text alone (verified against the latest pending
+    // inside the applier), with no other active row on the head.
+    const markerDescription = marker ? reviewLimitWaitDescription(marker) : undefined;
+    await applyDesired({
+      api,
+      logger,
+      key,
+      desired,
+      retryLater: () => opts.now() + LIMIT_WAIT_RETRY_MS,
+      applier: {
+        confirm: async () => true,
+        release: async () => undefined,
+        dropRecord: async () => undefined,
+        isPlainTarget: (latestDescription) =>
+          markerDescription !== undefined && latestDescription === markerDescription,
+        ownsSkipped: async (latest) => {
+          const owns =
+            opts.ownPending === true ||
+            (markerDescription !== undefined && (latest.description ?? "").trim() === markerDescription);
+          return owns && !(await hasOtherActiveRowForHead({ store, row }));
+        },
+        plainEndReason: null,
+      },
+    });
     return;
   }
 
@@ -489,7 +550,7 @@ async function reconcileInner(
   }
 
   // Settled-record short-circuit: the router tick runs every second, so
-  // a parked (or early-check leased) head whose record already shows the
+  // a parked (or early-check leased, or CI-taken-over skipped) head whose record already shows the
   // desired outcome must return before claiming or reading the forge —
   // otherwise each tick holds the claim (starving a model admission that
   // lands in between, whose confirm is how the record learns "running")
@@ -503,7 +564,7 @@ async function reconcileInner(
     !opts.ownPending &&
     !opts.resumed &&
     !opts.reason &&
-    (row.state === "queued" || row.state === "leased")
+    (row.state === "queued" || row.state === "leased" || row.state === "skipped")
   ) {
     const preDesired = await computeDesired({ store, row, record });
     if (recordShowsDesired(record, row, preDesired, opts.now())) return;
@@ -517,6 +578,12 @@ async function reconcileInner(
       token,
       nowMs: claimNow,
       expiresAtMs: claimNow + LIMIT_WAIT_CLAIM_TTL_MS,
+      // Admission is one-shot: a resumed pass must confirm "running"
+      // even inside an earlier failure's retry floor, or an executor's
+      // independent running post leaves the forge ahead of the record
+      // and a later cancel cannot attribute that pending status. An
+      // active claim still fences (the tick that holds it is short).
+      ...(opts.resumed ? { bypassRetryFloor: true } : {}),
       ...(record
         ? {}
         : {
@@ -606,18 +673,92 @@ async function reconcileInner(
     record = { ...record, endReason: desired.reason };
   }
 
+  // Record-backed application through the shared desired tree: the
+  // record names this row and the last confirmed description. Running
+  // is confirmed before it is posted (below), so the forge never gets
+  // ahead of the record from an admission; limit/plain posts whose
+  // confirm failed stay attributable by their shape (see the applier).
+  // No other active row on the head may be finished either.
+  const markerDescription = freshMarker ? reviewLimitWaitDescription(freshMarker) : undefined;
+  await applyDesired({
+    api,
+    logger,
+    key,
+    desired,
+    retryLater,
+    applier: {
+      confirm: (description, endReason) => confirm({ rowId: row.id, description, endReason }),
+      release,
+      dropRecord,
+      isPlainTarget: (latestDescription) => isReviewLimitWaitDescription(latestDescription),
+      ownsSkipped: async (latest) => {
+        const latestDescription = (latest.description ?? "").trim();
+        const owns =
+          opts.ownPending === true ||
+          (markerDescription !== undefined && latestDescription === markerDescription) ||
+          (record.rowId === row.id &&
+            ((record.description != null && latestDescription === record.description) ||
+              (record.description == null &&
+                markerDescription !== undefined &&
+                latestDescription === markerDescription) ||
+              // Limit/plain texts are posted only by this module for
+              // the record's row lineage, so they stay attributable
+              // even when their confirm failed (record still shows
+              // the prior text). "Running" is deliberately not
+              // accepted here: any attempt posts it, so a running
+              // pending the record does not show is not ours to claim.
+              isReviewLimitWaitDescription(latestDescription) ||
+              latestDescription === REVIEW_PLAIN_PENDING_DESCRIPTION));
+        return owns && !(await hasOtherActiveRowForHead({ store, row }));
+      },
+      plainEndReason: record.endReason,
+    },
+  });
+  return;
+}
+
+/**
+ * Persistence/ownership for one `applyDesired` run. The record-backed
+ * path supplies fenced confirm/release/drop plus record-based ownership;
+ * the forge-only path (no durable record store) supplies no-ops and
+ * marker-based ownership. One shared application tree keeps a status
+ * rule change (for example the CI-wait mapping in `computeDesired`)
+ * from having to be made twice.
+ */
+interface DesiredApplier {
+  /** Confirm the forge now shows `description` for this row. */
+  confirm(description: string | null, endReason: string | null): Promise<boolean>;
+  release(retryAfterMs: number | null): Promise<void>;
+  dropRecord(): Promise<void>;
+  /** Whether a pending description may be replaced by plain pending. */
+  isPlainTarget(latestDescription: string): boolean;
+  /** Whether this row owns the latest pending status for a skipped finish. */
+  ownsSkipped(latest: Check): Promise<boolean>;
+  /** End reason a plain-pending confirm must preserve (record path only). */
+  plainEndReason: string | null;
+}
+
+async function applyDesired(opts: {
+  api: ReviewLimitWaitApi;
+  logger: (message: string) => void;
+  key: ReviewLimitWaitRecordKey;
+  desired: Desired;
+  applier: DesiredApplier;
+  retryLater: () => number;
+}): Promise<void> {
+  const { api, logger, key, desired, applier } = opts;
+  if (desired.kind === "none") return;
+  const label = `${key.owner}/${key.repo}#${key.prNumber}@${key.headSha}`;
   const read = await readLatestReviewStatus({ api, owner: key.owner, repo: key.repo, headSha: key.headSha, logger });
   if (read.kind === "failed") {
-    await release(retryLater());
+    await applier.release(opts.retryLater());
     return;
   }
   const latest = read.kind === "ok" ? read.latest : undefined;
-
   if (latest && latestTakesPrecedence(latest)) {
-    await dropRecord();
+    await applier.dropRecord();
     return;
   }
-
   const targetUrl = async (): Promise<string | undefined> =>
     prTargetUrl({
       api,
@@ -627,11 +768,20 @@ async function reconcileInner(
       fallback: latest?.target_url,
       logger,
     });
+  // A failed confirm after a successful post must not release cleanly:
+  // the retry floor makes a later pass take the claim path again (and a
+  // cancelled row then finishes via the running/plain ownership below)
+  // instead of settling a record that no longer matches the forge.
+  const confirmPending = async (description: string, endReason: string | null): Promise<void> => {
+    const confirmed = await applier.confirm(description, endReason);
+    await applier.release(confirmed ? null : opts.retryLater());
+  };
+  const isPendingWith = (description: string): boolean =>
+    !!latest && stateOf(latest) === "pending" && (latest.description ?? "").trim() === description;
 
   if (desired.kind === "limit") {
-    if (latest && stateOf(latest) === "pending" && (latest.description ?? "").trim() === desired.description) {
-      await confirm({ rowId: row.id, description: desired.description, endReason: null });
-      await release(null);
+    if (isPendingWith(desired.description)) {
+      await confirmPending(desired.description, null);
       return;
     }
     const posted = await postStatus({
@@ -645,18 +795,28 @@ async function reconcileInner(
     });
     if (!posted) {
       logger(`review limit wait status post failed ${label}`);
-      await release(retryLater());
+      await applier.release(opts.retryLater());
       return;
     }
-    await confirm({ rowId: row.id, description: desired.description, endReason: null });
-    await release(null);
+    await confirmPending(desired.description, null);
     return;
   }
 
   if (desired.kind === "running") {
-    if (latest && stateOf(latest) === "pending" && (latest.description ?? "").trim() === REVIEW_RUNNING_DESCRIPTION) {
-      await confirm({ rowId: row.id, description: REVIEW_RUNNING_DESCRIPTION, endReason: null });
-      await release(null);
+    if (isPendingWith(REVIEW_RUNNING_DESCRIPTION)) {
+      await confirmPending(REVIEW_RUNNING_DESCRIPTION, null);
+      return;
+    }
+    // Confirm before posting: an admission whose confirm fails must
+    // not leave "running" on the forge ahead of a limit-text record
+    // (a later cancel could not attribute that pending). The record
+    // being ahead when the post itself fails is safe — the limit
+    // text still on the forge stays attributable by shape/marker.
+    // The forge-only applier's confirm is a no-op success, so direct
+    // executor-style passes still post exactly as before.
+    const confirmed = await applier.confirm(REVIEW_RUNNING_DESCRIPTION, null);
+    if (!confirmed) {
+      await applier.release(opts.retryLater());
       return;
     }
     const posted = await postStatus({
@@ -670,16 +830,21 @@ async function reconcileInner(
     });
     if (!posted) {
       logger(`review running status post failed ${label}`);
-      await release(retryLater());
+      await applier.release(opts.retryLater());
       return;
     }
-    await confirm({ rowId: row.id, description: REVIEW_RUNNING_DESCRIPTION, endReason: null });
-    await release(null);
+    await applier.release(null);
     return;
   }
 
   if (desired.kind === "plain") {
-    if (latest && stateOf(latest) === "pending" && isReviewLimitWaitDescription(latest.description)) {
+    // Already plain on the forge (a plain post whose confirm failed):
+    // confirm it without posting a second status.
+    if (isPendingWith(REVIEW_PLAIN_PENDING_DESCRIPTION)) {
+      await confirmPending(REVIEW_PLAIN_PENDING_DESCRIPTION, applier.plainEndReason);
+      return;
+    }
+    if (latest && stateOf(latest) === "pending" && applier.isPlainTarget((latest.description ?? "").trim())) {
       const posted = await postStatus({
         api,
         owner: key.owner,
@@ -691,35 +856,24 @@ async function reconcileInner(
       });
       if (!posted) {
         logger(`review plain pending status post failed ${label}`);
-        await release(retryLater());
+        await applier.release(opts.retryLater());
         return;
       }
-      await confirm({ rowId: row.id, description: REVIEW_PLAIN_PENDING_DESCRIPTION, endReason: record.endReason });
+      await confirmPending(REVIEW_PLAIN_PENDING_DESCRIPTION, applier.plainEndReason);
+      return;
     }
-    await release(null);
+    await applier.release(null);
     return;
   }
 
   // Skipped finish: only this row's own pending status, never a verdict,
   // a hold (handled above), a newer row's pending, or an unattributable one.
-  if (!latest) {
-    await dropRecord();
+  if (!latest || stateOf(latest) !== "pending") {
+    await applier.dropRecord();
     return;
   }
-  if (stateOf(latest) !== "pending") {
-    await dropRecord();
-    return;
-  }
-  const latestDescription = (latest.description ?? "").trim();
-  const markerDescription = freshMarker ? reviewLimitWaitDescription(freshMarker) : undefined;
-  const owns =
-    opts.ownPending === true ||
-    (record.rowId === row.id &&
-      ((record.description != null && latestDescription === record.description) ||
-        (record.description == null && markerDescription !== undefined && latestDescription === markerDescription))) ||
-    (markerDescription !== undefined && latestDescription === markerDescription);
-  if (!owns || (await hasOtherActiveRowForHead({ store, row }))) {
-    await release(retryLater());
+  if (!(await applier.ownsSkipped(latest))) {
+    await applier.release(opts.retryLater());
     return;
   }
   const posted = await postStatus({
@@ -729,101 +883,14 @@ async function reconcileInner(
     headSha: key.headSha,
     state: "warning",
     description: desired.description,
-    targetUrl: latest?.target_url,
+    targetUrl: latest.target_url,
   });
   if (!posted) {
     logger(`review skipped status post failed ${label}`);
-    await release(retryLater());
+    await applier.release(opts.retryLater());
     return;
   }
-  await dropRecord();
-}
-
-async function applyForgeOnly(opts: {
-  api: ReviewLimitWaitApi;
-  logger: (message: string) => void;
-  key: ReviewLimitWaitRecordKey;
-  row: ReviewJobRecord;
-  marker: LimitWaitMarker | undefined;
-  desired: Desired;
-  ownPending: boolean;
-  store: ReviewLimitWaitStoreLike;
-}): Promise<void> {
-  const { api, logger, key, row, desired } = opts;
-  if (desired.kind === "none") return;
-  const read = await readLatestReviewStatus({ api, owner: key.owner, repo: key.repo, headSha: key.headSha, logger });
-  if (read.kind === "failed") return;
-  const latest = read.kind === "ok" ? read.latest : undefined;
-  if (latest && latestTakesPrecedence(latest)) return;
-  const targetUrl =
-    latest?.target_url ??
-    (await prTargetUrl({ api, owner: key.owner, repo: key.repo, prNumber: key.prNumber, logger }));
-  if (desired.kind === "limit") {
-    if (latest && stateOf(latest) === "pending" && (latest.description ?? "").trim() === desired.description) return;
-    await postStatus({
-      api,
-      owner: key.owner,
-      repo: key.repo,
-      headSha: key.headSha,
-      state: "pending",
-      description: desired.description,
-      targetUrl,
-    });
-    return;
-  }
-  if (desired.kind === "running") {
-    if (latest && stateOf(latest) === "pending" && (latest.description ?? "").trim() === REVIEW_RUNNING_DESCRIPTION) {
-      return;
-    }
-    await postStatus({
-      api,
-      owner: key.owner,
-      repo: key.repo,
-      headSha: key.headSha,
-      state: "pending",
-      description: REVIEW_RUNNING_DESCRIPTION,
-      targetUrl,
-    });
-    return;
-  }
-  if (desired.kind === "plain") {
-    // Without a record there is no proof the pending limit wait is ours
-    // beyond its shape; the marker-derived text decides.
-    if (
-      latest &&
-      stateOf(latest) === "pending" &&
-      opts.marker &&
-      (latest.description ?? "").trim() === reviewLimitWaitDescription(opts.marker)
-    ) {
-      await postStatus({
-        api,
-        owner: key.owner,
-        repo: key.repo,
-        headSha: key.headSha,
-        state: "pending",
-        description: REVIEW_PLAIN_PENDING_DESCRIPTION,
-        targetUrl,
-      });
-    }
-    return;
-  }
-  // Skipped (forge-only): finish only a pending that matches this row's
-  // marker-derived limit wait, with no other active row on the head.
-  if (!latest || stateOf(latest) !== "pending") return;
-  const markerDescription = opts.marker ? reviewLimitWaitDescription(opts.marker) : undefined;
-  const owns =
-    opts.ownPending || (markerDescription !== undefined && (latest.description ?? "").trim() === markerDescription);
-  if (!owns) return;
-  if (await hasOtherActiveRowForHead({ store: opts.store, row })) return;
-  await postStatus({
-    api,
-    owner: key.owner,
-    repo: key.repo,
-    headSha: key.headSha,
-    state: "warning",
-    description: desired.description,
-    targetUrl: latest.target_url,
-  });
+  await applier.dropRecord();
 }
 
 /**

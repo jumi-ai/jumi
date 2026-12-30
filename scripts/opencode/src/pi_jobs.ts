@@ -1056,10 +1056,15 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         await beforeModelRun();
         // A review resumed from a limit wait has no running status yet:
         // restore ordinary pending now that a model actually starts. A
-        // refused admission throws above and never reaches this.
+        // refused admission throws above and never reaches this. An
+        // arm-backed resume is posted solely by the armed callback
+        // inside beforeModelRun (confirm-before-post); an independent
+        // post here could strand a later cancel. Direct marker-only
+        // calls keep this forge-only restore.
         if (
           piLimitWaitRunningPosted !== true &&
-          (opts.resumedLimitWait === true || parseLimitWaitMarker(opts.prevError))
+          opts.resumedLimitWait !== true &&
+          parseLimitWaitMarker(opts.prevError)
         ) {
           piLimitWaitRunningPosted = true;
           await postReviewRunningAfterLimitWait({
