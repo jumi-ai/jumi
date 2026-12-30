@@ -3,6 +3,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { MAX_API_KEY_USD_PER_MONTH_ENV } from "../src/api_key_spend.ts";
 import { CI_FAILED_REASON, CI_PENDING_REASON } from "../src/ci.ts";
+import { GithubAPI } from "../src/github_api.ts";
 import { encodeLimitWaitMarker, MAX_MODEL_RUNS_PER_24H_ENV } from "../src/model_run_limit.ts";
 import type { PiJobSeams } from "../src/pi_jobs.ts";
 import { PI_GO_MODEL_ID, PI_GO_PROVIDER_ID } from "../src/pi_opencode_go.ts";
@@ -27,7 +28,7 @@ import { processEngineTick, reclaimExpiredJobs } from "../src/server.ts";
 import { MAX_QUOTA_PERCENT_5H_ENV, MAX_QUOTA_PERCENT_WEEKLY_ENV } from "../src/subscription_quota.ts";
 import { maintainerHoldPendingDescription } from "../src/verdict.ts";
 import { settleReviewsForClosedPull } from "../src/worker_pr_close.ts";
-import { makeReviewApi } from "./fakes/forge.ts";
+import { type ForgePreset, forEachForge, makeReviewApi } from "./fakes/forge.ts";
 import { makeConfig, makeFile, makeJob, makePR, makeRepo } from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
 import { frozenGit } from "./harness/git.ts";
@@ -37,7 +38,10 @@ import { withTempDirs, withWorkspace } from "./harness/temp.ts";
 const T0 = Date.UTC(2026, 11, 31, 6, 0, 0); // 2026-12-31 06:00 UTC
 const NINE = Date.UTC(2026, 11, 31, 9, 0, 0);
 
+const originalFetch = globalThis.fetch;
+
 afterEach(() => {
+  globalThis.fetch = originalFetch;
   restoreUnsandboxed?.();
   restoreUnsandboxed = undefined;
 });
@@ -52,12 +56,13 @@ interface RecordedStatus {
   target_url?: string;
 }
 
-function statusForge() {
+function statusForge(preset?: ForgePreset) {
   const statuses: RecordedStatus[] = [];
   const comments: string[] = [];
   const control = { outage: false, listCalls: 0, createCalls: 0 };
   let nextId = 1000;
   const api = makeReviewApi({
+    capabilities: preset?.capabilities,
     getPR: async () => makePR(),
     getRepo: async () => ({ ...makeRepo(), private: false }),
     getPRFiles: async () => [makeFile()],
@@ -111,6 +116,105 @@ function seedStatus(
   status: Omit<RecordedStatus, "id" | "sha"> & { sha?: string }
 ) {
   forge.seed({ sha: "headsha", ...status });
+}
+
+interface GithubStatusRequest {
+  method: string;
+  url: string;
+  body: { state?: string; context?: string; description?: string; target_url?: string };
+}
+
+/**
+ * Status forge backed by the real GitHub adapter (`GithubAPI`) over a
+ * fetch mock, so `warning` payloads are proven to reach GitHub as
+ * `failure` requests and `listCommitStatuses` reads back through the
+ * adapter. Non-status methods keep the fake's neutral behaviour.
+ */
+function githubStatusForge(preset: ForgePreset) {
+  const base = statusForge(preset);
+  const statuses: RecordedStatus[] = [];
+  const requests: GithubStatusRequest[] = [];
+  const control = { outage: false, listCalls: 0, createCalls: 0 };
+  let nextId = 1;
+  globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+    const href = String(url);
+    const method = init?.method ?? "GET";
+    if (method === "POST" && href.includes("/statuses/")) {
+      const body = JSON.parse(String(init?.body ?? "{}")) as GithubStatusRequest["body"];
+      requests.push({ method, url: href, body });
+      const sha = decodeURIComponent(href.split("/statuses/")[1]!.split("?")[0]!);
+      const rec: RecordedStatus = {
+        id: nextId++,
+        sha,
+        context: body.context,
+        state: body.state ?? "",
+        description: body.description,
+        target_url: body.target_url,
+      };
+      statuses.push(rec);
+      return Response.json({
+        id: rec.id,
+        state: rec.state,
+        context: rec.context,
+        description: rec.description,
+        target_url: rec.target_url,
+      });
+    }
+    if (method === "GET" && href.includes("/commits/") && href.includes("/statuses")) {
+      const sha = decodeURIComponent(href.split("/commits/")[1]!.split("/statuses")[0]!);
+      const page = new URL(href).searchParams.get("page");
+      const rows =
+        page && page !== "1"
+          ? []
+          : [
+              { id: 1, context: "build", state: "success", status: "success" },
+              ...statuses
+                .filter((status) => status.sha === sha)
+                .map((status) => ({
+                  id: status.id,
+                  context: status.context,
+                  state: status.state,
+                  status: status.state,
+                  description: status.description,
+                  target_url: status.target_url,
+                })),
+            ];
+      return Response.json(rows);
+    }
+    return Response.json({ id: 1 });
+  }) as unknown as typeof fetch;
+  const github = new GithubAPI({ token: "token-1" });
+  const api = {
+    ...base.api,
+    capabilities: preset.capabilities,
+    createCommitStatus: async (
+      owner: string,
+      repo: string,
+      sha: string,
+      status: { state: string; context?: string; description?: string; target_url?: string }
+    ) => {
+      control.createCalls++;
+      if (control.outage) throw new Error("forge outage");
+      return github.createCommitStatus(owner, repo, sha, status as never);
+    },
+    listCommitStatuses: async (owner: string, repo: string, sha: string) => {
+      control.listCalls++;
+      if (control.outage) throw new Error("forge outage");
+      return github.listCommitStatuses(owner, repo, sha);
+    },
+  } as unknown as ReviewApi;
+  const seed = (status: Omit<RecordedStatus, "id">) => {
+    statuses.push({ id: nextId++, ...status });
+  };
+  return { api, statuses, comments: base.comments, control, seed, requests };
+}
+
+function statusForgeFor(preset: ForgePreset) {
+  return preset.name === "github" ? githubStatusForge(preset) : statusForge(preset);
+}
+
+function forgeKindOf(api: ReviewApi): string | undefined {
+  return (api as unknown as { capabilities?: { kind: string } }).capabilities?.kind;
 }
 
 function countNoticeClaims(store: MemoryReviewJobStore) {
@@ -796,28 +900,43 @@ describe("review limit wait status (direct reconciliation)", () => {
     expect(await store.reviewLimitWaitNotices!.list()).toEqual([]);
   });
 
-  test("closing a waiting PR finishes it skipped with PR closed (warning payload both forges)", async () => {
-    for (const _forgeKind of ["gitea", "github"] as const) {
-      const store = new MemoryReviewJobStore();
-      const forge = statusForge();
-      const row = await parkedRow(store, forge, { limitName: MAX_MODEL_RUNS_PER_24H_ENV, dueAtMs: NINE });
-      row.state = "cancelled";
-      await reconcileReviewLimitWaitForRow({
-        store,
-        api: forge.api,
-        row,
-        logger: () => undefined,
-        nowMs: T0 + 60_000,
-        reason: "PR closed",
+  forEachForge("closing a waiting PR finishes it skipped with PR closed", async (preset) => {
+    const store = new MemoryReviewJobStore();
+    const forge = statusForgeFor(preset);
+    expect(forgeKindOf(forge.api)).toBe(preset.name);
+    const row = await parkedRow(store, forge, { limitName: MAX_MODEL_RUNS_PER_24H_ENV, dueAtMs: NINE });
+    // The park itself is an ordinary pending request on both forges.
+    expect(forge.statuses.at(-1)).toMatchObject({ state: "pending", context: "jumi/opencode-review" });
+    row.state = "cancelled";
+    await reconcileReviewLimitWaitForRow({
+      store,
+      api: forge.api,
+      row,
+      logger: () => undefined,
+      nowMs: T0 + 60_000,
+      reason: "PR closed",
+    });
+    const last = forge.statuses.at(-1)!;
+    // The skipped payload is `warning`: Gitea posts it as warning and the
+    // real GitHub adapter maps it to failure. Neither forge ever sees
+    // success or a leftover pending from this finish.
+    const expectedFinishState = preset.name === "github" ? "failure" : "warning";
+    expect(last).toMatchObject({ state: expectedFinishState, description: "Jumi review skipped: PR closed" });
+    expect(last.state).not.toBe("success");
+    expect(last.state).not.toBe("pending");
+    expect(forge.comments).toEqual([]);
+    if (preset.name === "github") {
+      const requests = (forge as { requests?: GithubStatusRequest[] }).requests ?? [];
+      const posts = requests.filter((request) => request.method === "POST");
+      expect(posts.at(-1)?.body).toMatchObject({
+        state: "failure",
+        description: "Jumi review skipped: PR closed",
       });
-      const last = forge.statuses.at(-1)!;
-      // The payload is `warning`: Gitea posts it as warning and the GitHub
-      // API maps it to failure (covered in github_api.test.ts). Neither
-      // forge ever sees success or a leftover pending from this finish.
-      expect(last).toMatchObject({ state: "warning", description: "Jumi review skipped: PR closed" });
-      expect(last.state).not.toBe("success");
-      expect(last.state).not.toBe("pending");
-      expect(forge.comments).toEqual([]);
+      expect(posts.some((request) => request.body.state === "success")).toBe(false);
+      // The finish reads back through the real GitHub adapter as failure.
+      const listed = await forge.api.listCommitStatuses("kirmanak", "demo", "headsha");
+      const ours = listed.filter((status) => status.context === "jumi/opencode-review");
+      expect(ours.at(-1)).toMatchObject({ state: "failure", description: "Jumi review skipped: PR closed" });
     }
   });
 
@@ -1501,7 +1620,7 @@ function piSeamsFor(words: string): PiJobSeams {
 }
 
 describe("review limit wait status (engine tick)", () => {
-  test("legacy tick replaces running with the limit pending and posts no comment", async () => {
+  forEachForge("legacy tick replaces running with the limit pending and posts no comment", async (preset) => {
     await withWorkspace(async (workspace) => {
       const store = new MemoryReviewJobStore();
       await store.enqueue(makeJob());
@@ -1513,7 +1632,8 @@ describe("review limit wait status (engine tick)", () => {
         now: new Date(T0),
       });
       expect(admitted.admitted).toBe(true);
-      const forge = statusForge();
+      const forge = statusForgeFor(preset);
+      expect(forgeKindOf(forge.api)).toBe(preset.name);
       let ran = 0;
       const tick = await processEngineTick(
         store,
@@ -1700,7 +1820,7 @@ describe("review limit wait status (engine tick)", () => {
     });
   });
 
-  test("Pi tick at the model start limit creates one pending limit status and no comment", async () => {
+  forEachForge("Pi tick at the model start limit creates one pending limit status and no comment", async (preset) => {
     restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(["jumi-pi-review-limit-"], async (workdir) => {
       const checkout = join(workdir, "checkout");
@@ -1714,7 +1834,8 @@ describe("review limit wait status (engine tick)", () => {
         limit: 1,
         now: new Date(T0),
       });
-      const forge = statusForge();
+      const forge = statusForgeFor(preset);
+      expect(forgeKindOf(forge.api)).toBe(preset.name);
       let legacyRan = 0;
       const tick = await processEngineTick(
         store,
@@ -2137,6 +2258,48 @@ describe("review limit wait status (engine tick)", () => {
       // A conclusive inherited `off` (owner file only) still finishes it.
       ownerModeOff = true;
       await reclaim(T0 + 304_000);
+      expect(forge.statuses.at(-1)).toMatchObject({
+        sha: "parked-only-sha",
+        state: "warning",
+        description: `Jumi review skipped: ${REPO_MODE_OFF_REASON}`,
+      });
+      expect(row.state).toBe("queued");
+      expect(store.modelRuns).toHaveLength(0);
+    });
+  });
+
+  test("reclaim tick: one 500 reading the repository file does not finish a parked wait as off, even with owner mode off", async () => {
+    await withWorkspace(async (workspace) => {
+      const store = new MemoryReviewJobStore();
+      const forge = statusForge();
+      const row = await parkedRowFor(store, forge, {
+        prNumber: 7,
+        headSha: "parked-only-sha",
+        delivery: "delivery-parked-only",
+        leasedUntil: NINE,
+      });
+      expect(forge.statuses).toHaveLength(1);
+      let repoDown = true;
+      const api = reclaimStatusApi(forge, async (_owner, repo) => {
+        if (repo === "jumi-config") return { found: true, content: "mode: off\n" };
+        if (repoDown) throw new Error("500 reading repository .jumi.yml");
+        return { found: false };
+      });
+      const reclaim = (nowMs: number) =>
+        reclaimExpiredJobs(store, api, makeConfig({ workdir: workspace, home: workspace }), () => undefined, nowMs);
+      await reclaim(T0 + 60_000);
+      // The repository read failed, so the inherited owner `off` is not a
+      // conclusive read for the wait finish: the limit pending and its
+      // record stay exactly as they were.
+      expect(forge.statuses).toHaveLength(1);
+      expect(forge.statuses.at(-1)).toMatchObject({ sha: "parked-only-sha", state: "pending" });
+      expect(await store.reviewLimitWaitNotices!.listForRepo("kirmanak", "demo")).toMatchObject([
+        { headSha: "parked-only-sha", endReason: null },
+      ]);
+      // Once the repository file reads again (missing), the inherited
+      // owner `off` is conclusive and finishes the wait.
+      repoDown = false;
+      await reclaim(T0 + 121_000);
       expect(forge.statuses.at(-1)).toMatchObject({
         sha: "parked-only-sha",
         state: "warning",
