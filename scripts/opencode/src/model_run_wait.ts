@@ -46,6 +46,7 @@ export async function settleModelRunLimitWait(opts: {
     dueAtMs,
     parkedAtMs: nowMs,
     carriedError: previous,
+    limit: err.limit,
   });
   try {
     const parked = await store.parkModelRunWait(

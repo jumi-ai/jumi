@@ -1279,7 +1279,8 @@ export async function handleGithubWebhookEvent(
             owner,
             repo,
             payload.pull_request.number,
-            logger
+            logger,
+            { api: deps.worker?.api, botUsername: policy.botUsername }
           );
           if (settled.deferred) {
             return json(503, { error: "close deferred: forge unavailable" });
@@ -1893,6 +1894,20 @@ export async function handleGithubWebhookEvent(
           await deleteCheckpointForIssueViaForge(deps.worker.api ?? {}, owner, repo, payload.issue.number, {
             log: logger,
           });
+          const store = (deps.worker.review ?? deps.review) as unknown as
+            | import("./review_jobs.ts").ReviewJobStore
+            | undefined;
+          if (store && deps.worker.api) {
+            const { reconcileLimitWaitComment } = await import("./limit_wait_comment.ts");
+            await reconcileLimitWaitComment({
+              store,
+              api: deps.worker.api,
+              botUsername: policy.botUsername,
+              target: { owner, repo, number: payload.issue.number },
+              forceEnded: true,
+              logger,
+            });
+          }
         }
       } catch {
         // Best-effort handoff/checkpoint cleanup only.

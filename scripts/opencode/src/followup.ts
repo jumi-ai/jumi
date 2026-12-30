@@ -3663,7 +3663,17 @@ export async function implementFollowUp(
         }
         // No follow-up runner has spawned yet; don't carry the resolver's stamp.
         runner = undefined;
-        await sticky(hasFeedback ? "Jumi is addressing review comments." : "Jumi is addressing CI failure.", pr.number);
+        // Post progress only once a model actually starts: an early limit
+        // check must never update the visible progress sticky.
+        let followUpProgressPosted = false;
+        const postFollowUpProgress = async () => {
+          if (followUpProgressPosted) return;
+          followUpProgressPosted = true;
+          await sticky(
+            hasFeedback ? "Jumi is addressing review comments." : "Jumi is addressing CI failure.",
+            pr.number
+          );
+        };
 
         const syncPrTitleEligibility = async (): Promise<boolean> => {
           const eligible = await isPrTitleRetitleEligible(
@@ -3724,6 +3734,7 @@ export async function implementFollowUp(
             ...(extra?.continueSession ? { continueSession: true } : {}),
             logger: log,
             abortSignal: opts.abortSignal,
+            onModelAdmitted: postFollowUpProgress,
             onPid: loop.engineOnPid(opts.onPid),
           };
           runner = undefined;

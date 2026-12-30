@@ -1245,6 +1245,12 @@ export async function reclaimExpiredJobs(
   } catch (err) {
     logger(`pi-abort-retry recovery failed: ${errorMessage(err)}`);
   }
+  try {
+    const { reconcileLimitWaitCommentsOnTick } = await import("./limit_wait_comment.ts");
+    await reconcileLimitWaitCommentsOnTick({ store, api, botUsername: config.botUsername, logger });
+  } catch (err) {
+    logger(`limit wait comment tick failed: ${errorMessage(err)}`);
+  }
   return {
     requeued: requeued.length + worker.requeued.length,
     published: publish.length + worker.publish.length,

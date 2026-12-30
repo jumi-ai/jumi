@@ -504,6 +504,19 @@ export async function cancelLedgerWorkerJobs(opts: {
       opts.logger?.(`stopped comment failed ${key}: ${errorMessage(err)}`);
     }
   }
+  try {
+    const { reconcileLimitWaitCommentsForRepo } = await import("./limit_wait_comment.ts");
+    await reconcileLimitWaitCommentsForRepo({
+      store: opts.store as unknown as import("./review_jobs.ts").ReviewJobStore,
+      api: opts.api,
+      botUsername: opts.botUsername,
+      owner: opts.owner,
+      repo: opts.repo,
+      ...(opts.logger ? { logger: opts.logger } : {}),
+    });
+  } catch (err) {
+    opts.logger?.(`limit wait comment cancel reconcile failed ${key}: ${errorMessage(err)}`);
+  }
   return { key, cancelled: true };
 }
 
@@ -732,6 +745,7 @@ export async function handleWorkerWebhookEvent(
                   logger,
                   {
                     api: deps.api,
+                    botUsername: policy.botUsername,
                   }
                 );
                 if (settled.deferred) {
@@ -753,6 +767,7 @@ export async function handleWorkerWebhookEvent(
                   logger,
                   {
                     api: deps.api,
+                    botUsername: policy.botUsername,
                   }
                 );
                 if (settled.deferred) {
@@ -773,6 +788,7 @@ export async function handleWorkerWebhookEvent(
             if (owner && repo) {
               const settled = await settleReviewsForClosedPull(deps.sits, deps.review, owner, repo, prNumber, logger, {
                 api: deps.api,
+                botUsername: policy.botUsername,
               });
               if (settled.deferred) {
                 return json(503, { error: "close deferred: forge unavailable" });
@@ -795,6 +811,7 @@ export async function handleWorkerWebhookEvent(
             if (owner && repo) {
               const settled = await settleReviewsForClosedPull(deps.sits, deps.review, owner, repo, prNumber, logger, {
                 api: deps.api,
+                botUsername: policy.botUsername,
               });
               if (settled.deferred) {
                 return json(503, { error: "close deferred: forge unavailable" });
@@ -1365,6 +1382,20 @@ export async function handleWorkerWebhookEvent(
         if (owner && repo) {
           if (deps.handoffs) await deps.handoffs.deleteForIssue(owner, repo, payload.issue.number);
           await deleteCheckpointForIssueViaForge(deps.api ?? {}, owner, repo, payload.issue.number, { log: logger });
+          const store = (deps.review ?? deps.issueWorkStore ?? deps.queue) as unknown as
+            | import("./review_jobs.ts").ReviewJobStore
+            | undefined;
+          if (store && deps.api) {
+            const { reconcileLimitWaitComment } = await import("./limit_wait_comment.ts");
+            await reconcileLimitWaitComment({
+              store,
+              api: deps.api,
+              botUsername: policy.botUsername,
+              target: { owner, repo, number: payload.issue.number },
+              forceEnded: true,
+              logger,
+            });
+          }
         }
       } catch {
         // Best-effort handoff/checkpoint cleanup only.

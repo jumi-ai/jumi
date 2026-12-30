@@ -64,6 +64,17 @@ import {
   kickReasonOf,
   STUCK_KICK_ALIASES,
 } from "./kick.ts";
+import {
+  LIMIT_WAIT_NOTICES_SCHEMA_SQL,
+  type LimitWaitNoticeStore,
+  MemoryLimitWaitNoticeStore,
+  memoryListAllQueuedLimitWaitRows,
+  memoryListQueuedLimitWaitRows,
+  PgLimitWaitNoticeStore,
+  pgListAllQueuedLimitWaitRows,
+  pgListQueuedLimitWaitRows,
+  type QueuedLimitWaitRow,
+} from "./limit_wait_comment_store.ts";
 import { memoryMergeDefaultClearShouldClear } from "./merge_default_clear.ts";
 import * as modelRunLimit from "./model_run_limit.ts";
 import * as mrs from "./model_run_store.ts";
@@ -741,6 +752,12 @@ export interface ReviewJobStore extends modelRunLimit.ModelRunCapacityStore, iss
    * Backs the read-only board MCP `issue_history` tool. Capped at 50 rows.
    */
   listRowsForNumber(owner: string, repo: string, number: number, limit?: number): Promise<ReviewJobRecord[]>;
+  /** Durable limit wait comment notice records (jumi#1544). */
+  limitWaitNotices?: LimitWaitNoticeStore;
+  /** Newest queued worker rows watching a limit for one issue or pull request. */
+  listQueuedLimitWaitRows?(owner: string, repo: string, number: number): Promise<QueuedLimitWaitRow[]>;
+  /** Every queued worker row watching a limit (tick discovery without a notice record). */
+  listAllQueuedLimitWaitRows?(): Promise<QueuedLimitWaitRow[]>;
   /** Queued `ci-wait-pending` (plus Gitea `conflict-wait`) review rows for the router probe; bounded scan, no forge calls. */
   listQueuedCiWaitPending(limit?: number, options?: QueuedCiWaitScanOptions): Promise<QueuedCiWaitPendingRow[]>;
   /** Compare-and-swap write on the exact still-queued review row marker; never creates or supersedes rows. */
@@ -1778,6 +1795,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   readonly automergeReconcile = new MemoryAutomergeReconcileStore();
   readonly pushConfirm = new MemoryPushConfirmStore();
   readonly piPoolHolds = new MemoryPiPoolHoldStore();
+  readonly limitWaitNotices = new MemoryLimitWaitNoticeStore();
   readonly escalations: MemoryEscalationClaimStore;
   private nextId = 1;
   private chain = Promise.resolve();
@@ -3260,6 +3278,14 @@ export class MemoryReviewJobStore implements ReviewJobStore {
 
   listQueuedCiWaitPending(limit = 200, options?: QueuedCiWaitScanOptions): Promise<QueuedCiWaitPendingRow[]> {
     return this.locked(() => listQueuedCiWaitPendingMemory(this.rows, limit, options));
+  }
+
+  listQueuedLimitWaitRows(owner: string, repo: string, number: number): Promise<QueuedLimitWaitRow[]> {
+    return this.locked(() => memoryListQueuedLimitWaitRows(this.rows, owner, repo, number));
+  }
+
+  listAllQueuedLimitWaitRows(): Promise<QueuedLimitWaitRow[]> {
+    return this.locked(() => memoryListAllQueuedLimitWaitRows(this.rows));
   }
 
   applyQueuedCiWaitChange(id: number, expectedMarker: string, change: QueuedCiWaitChange): Promise<boolean> {
@@ -5026,6 +5052,7 @@ export const REQUIRED_LEDGER_TABLES = [
   "jumi_issue_work_places",
   "jumi_issue_work_state",
   "jumi_issue_work_deployment",
+  "jumi_limit_wait_notices",
 ] as const;
 
 const REQUIRED_REVIEW_JOB_COLUMNS = [
@@ -5192,6 +5219,7 @@ export class PgReviewJobStore implements ReviewJobStore {
   readonly automergeReconcile: PgAutomergeReconcileStore;
   readonly pushConfirm: PgPushConfirmStore;
   readonly piPoolHolds: PgPiPoolHoldStore;
+  readonly limitWaitNotices: LimitWaitNoticeStore;
 
   constructor(private readonly sql: SqlClient) {
     this.skipLatches = new PgSkipLatchStore(sql);
@@ -5205,6 +5233,7 @@ export class PgReviewJobStore implements ReviewJobStore {
     this.automergeReconcile = new PgAutomergeReconcileStore(sql);
     this.pushConfirm = new PgPushConfirmStore(sql);
     this.piPoolHolds = new PgPiPoolHoldStore(sql);
+    this.limitWaitNotices = new PgLimitWaitNoticeStore(sql);
   }
 
   async migrate(): Promise<void> {
@@ -5239,6 +5268,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(FOLLOW_UP_WAKE_CAUSES_SCHEMA_SQL);
         await tx.unsafe(AUTOMERGE_RECONCILE_SCHEMA_SQL);
         await tx.unsafe(PUSH_CONFIRM_SCHEMA_SQL);
+        await tx.unsafe(LIMIT_WAIT_NOTICES_SCHEMA_SQL);
         await tx.unsafe(mrs.MODEL_RUNS_SCHEMA_SQL);
         await tx.unsafe(issueWorkStore.ISSUE_WORK_RUNS_SCHEMA_SQL);
         await tx.unsafe(issueWorkStore.ISSUE_WORK_SCHEMA_SQL);
@@ -6734,6 +6764,14 @@ export class PgReviewJobStore implements ReviewJobStore {
 
   listQueuedCiWaitPending(limit = 200, options?: QueuedCiWaitScanOptions): Promise<QueuedCiWaitPendingRow[]> {
     return listQueuedCiWaitPendingPg(this.sql, limit, options);
+  }
+
+  listQueuedLimitWaitRows(owner: string, repo: string, number: number): Promise<QueuedLimitWaitRow[]> {
+    return pgListQueuedLimitWaitRows(this.sql, owner, repo, number);
+  }
+
+  listAllQueuedLimitWaitRows(): Promise<QueuedLimitWaitRow[]> {
+    return pgListAllQueuedLimitWaitRows(this.sql);
   }
 
   applyQueuedCiWaitChange(id: number, expectedMarker: string, change: QueuedCiWaitChange): Promise<boolean> {
