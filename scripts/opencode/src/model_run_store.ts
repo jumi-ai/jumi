@@ -12,6 +12,7 @@ import {
   memoryModelRunIssueFields,
   pgInsertPlainModelRun,
   pgParkModelRunWaitWithWake,
+  pgParkQueuedModelRunWait,
 } from "./issue_work_store.ts";
 import {
   isLimitWaitMarker,
@@ -268,42 +269,15 @@ export async function pgParkModelRunWait(
         // bump it in their transaction: a changed revision parks due (#1602).
         const current = await pgLockQuotaRecoveryRevision(tx);
         const dueAt = current !== quotaRecoveryRevision ? (args.now ?? new Date()) : args.dueAt;
-        const rows = asPgRows<{ id: unknown }>(
-          await tx.unsafe(
-            `UPDATE review_jobs
-             SET state = 'queued',
-                 leased_by = NULL,
-                 leased_until = $4::timestamptz,
-                 leased_started_at = NULL,
-                 error = $3,
-                 updated_at = NOW()
-             WHERE id = $1 AND leased_by = $2 AND state = 'leased'
-               AND cancel_requested = FALSE
-               AND result_markdown IS NULL AND result_reason IS NULL
-             RETURNING id`,
-            [args.id, args.leasedBy, args.marker, dueAt.toISOString()]
-          )
-        );
-        return rows.length > 0;
+        return pgParkQueuedModelRunWait(tx, { id: args.id, leasedBy: args.leasedBy, marker: args.marker, dueAt });
       });
     }
-    const rows = asPgRows<{ id: unknown }>(
-      await sql.unsafe(
-        `UPDATE review_jobs
-         SET state = 'queued',
-             leased_by = NULL,
-             leased_until = $4::timestamptz,
-             leased_started_at = NULL,
-             error = $3,
-             updated_at = NOW()
-         WHERE id = $1 AND leased_by = $2 AND state = 'leased'
-           AND cancel_requested = FALSE
-           AND result_markdown IS NULL AND result_reason IS NULL
-         RETURNING id`,
-        [args.id, args.leasedBy, args.marker, args.dueAt.toISOString()]
-      )
-    );
-    return rows.length > 0;
+    return pgParkQueuedModelRunWait(sql, {
+      id: args.id,
+      leasedBy: args.leasedBy,
+      marker: args.marker,
+      dueAt: args.dueAt,
+    });
   } catch (err) {
     wrapSqlError(err);
   }

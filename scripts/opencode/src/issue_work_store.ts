@@ -284,6 +284,30 @@ export async function pgInsertApiKeyModelRun(
   return Number.isFinite(id) && id > 0 ? id : 0;
 }
 
+/** Park a leased job as a due queued waiter; the single UPDATE site for every PG park path (jumi#1602). */
+export async function pgParkQueuedModelRunWait(
+  sql: SqlClient,
+  args: { id: number; leasedBy: string; marker: string; dueAt: Date }
+): Promise<boolean> {
+  const rows = asPgRows<{ id: unknown }>(
+    await sql.unsafe(
+      `UPDATE review_jobs
+       SET state = 'queued',
+           leased_by = NULL,
+           leased_until = $4::timestamptz,
+           leased_started_at = NULL,
+           error = $3,
+           updated_at = NOW()
+       WHERE id = $1 AND leased_by = $2 AND state = 'leased'
+         AND cancel_requested = FALSE
+         AND result_markdown IS NULL AND result_reason IS NULL
+       RETURNING id`,
+      [args.id, args.leasedBy, args.marker, args.dueAt.toISOString()]
+    )
+  );
+  return rows.length > 0;
+}
+
 export async function pgParkModelRunWaitWithWake(
   sql: SqlClient,
   args: {
@@ -319,23 +343,7 @@ export async function pgParkModelRunWaitWithWake(
     const wakeChanged = token !== args.issueWorkWakeToken || quotaChanged;
     const now = args.now ?? new Date();
     const dueAt = wakeChanged ? now : args.dueAt;
-    const rows = asPgRows<{ id: unknown }>(
-      await tx.unsafe(
-        `UPDATE review_jobs
-         SET state = 'queued',
-             leased_by = NULL,
-             leased_until = $4::timestamptz,
-             leased_started_at = NULL,
-             error = $3,
-             updated_at = NOW()
-         WHERE id = $1 AND leased_by = $2 AND state = 'leased'
-           AND cancel_requested = FALSE
-           AND result_markdown IS NULL AND result_reason IS NULL
-         RETURNING id`,
-        [args.id, args.leasedBy, args.marker, dueAt.toISOString()]
-      )
-    );
-    return rows.length > 0;
+    return pgParkQueuedModelRunWait(tx, { id: args.id, leasedBy: args.leasedBy, marker: args.marker, dueAt });
   });
 }
 
