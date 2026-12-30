@@ -5054,6 +5054,7 @@ export const REQUIRED_LEDGER_TABLES = [
   "jumi_issue_work_state",
   "jumi_issue_work_deployment",
   "jumi_limit_wait_notices",
+  "jumi_review_limit_wait_notices",
 ] as const;
 
 const REQUIRED_REVIEW_JOB_COLUMNS = [
