@@ -1008,6 +1008,54 @@ describe("pi skill pack worker ticks", () => {
     });
   });
 
+  test("conflict pack failure records no merge throw when the terminal save is refused", async () => {
+    unsandboxed();
+    await withTempDirs(["jumi-worker-skillpack-conf-save-"], async (root) => {
+      const fixture = await packFixture(root!);
+      await seedConflictBare(join(root!, "bare"), join(root!, "seed"));
+      await writeFile(
+        fixture.skillAbs,
+        skillText("approved-review", "Approved worker guidance for acme/app", `PACK-CHANGED${APPROVED_BODY}`)
+      );
+      const key = { owner: "acme", repo: "app", issueNumber: 12 };
+      const seeded = {
+        conflict: {
+          prNumber: 19,
+          round: 2,
+          lastHeadSha: "old-head",
+          lastBaseSha: "old-base",
+          updatedAt: "2026-05-23T00:00:00.000Z",
+          mergeThrow: { headSha: "other-head", baseSha: "other-base", errorHash: "abc" },
+        },
+      };
+      const run = await runWorkerTick({
+        root: root!,
+        home: join(root!, "home"),
+        work: join(root!, "work"),
+        bare: join(root!, "bare"),
+        catalog: fixture.catalog,
+        kind: "conflict",
+        job: { mode: "conflict", prNumber: 19, headSha: "abc123" },
+        seed: async (store) => {
+          await store.skipLatches.put(key, seeded);
+          const saveResult = store.saveResult.bind(store);
+          store.saveResult = async (id, leasedBy, result) => {
+            if (result.kind === "error" && String(result.error ?? "").includes("digest mismatch")) {
+              throw new Error("save refused by ledger");
+            }
+            return saveResult(id, leasedBy, result);
+          };
+        },
+        steps: [{ text: "must not run" }],
+      });
+      expect(run.tick).toBe("processed");
+      expect(run.sessions).toEqual([]);
+      expect(run.captured).toEqual([]);
+      expect(run.logs.join("\n")).toContain("save refused by ledger");
+      expect(await readConflictLatch(run.store.skipLatches, key)).toEqual(seeded.conflict);
+    });
+  });
+
   test("worker unset packs keep the pre-change system sections and tool definitions", async () => {
     unsandboxed();
     await withTempDirs(["jumi-worker-skillpack-base-"], async (root) => {
