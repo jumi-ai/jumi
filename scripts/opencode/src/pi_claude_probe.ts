@@ -30,7 +30,7 @@ import { createAssistantMessageEventStream, createProvider } from "@earendil-wor
 import { createAgentSession, ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
 import {
   judgeSwitchModelsOff,
-  judgeSwitchModelsOffReported,
+  parseSwitchSettingsReport,
   probeRefusalSseText,
   SWITCH_PROBE_SETTINGS_REQUEST,
   switchSettingsQueryArgv,
@@ -49,13 +49,14 @@ import {
   PI_CLAUDE_VERSION_ENV_NAME,
   piClaudeUsageFromPayload,
 } from "./pi_claude.ts";
+import { runPiClaudeJobProbeCases } from "./pi_claude_job_probe.ts";
 import { judgeClaude56Run, judgeClaude56ThinkingOn } from "./pi_claude_opus_56_probe.ts";
 import { createGuardedPiBashTool, createGuardedPiReadTool, createPiReviewCustomTools } from "./pi_review.ts";
 import { ReviewVerdictStore } from "./review_verdict_store.ts";
 import { errorMessage } from "./util/error.ts";
 
 const PROBE_MARKER = "PI-CLAUDE-PROBE-OK";
-const PROBE_KEY = "jumi-pi-claude-probe-loopback-only";
+const PROBE_TOKEN = "jumi-pi-claude-probe-loopback-token";
 const RUN_TIMEOUT_MS = 60_000;
 
 interface CaseResult {
@@ -316,20 +317,20 @@ async function main(): Promise<number> {
     });
 
     // Production helper argv + env against the loopback endpoint. The dummy
-    // key is loopback-only and added after the production env is built, so
-    // nothing is billed and no real credential is read.
+    // subscription token is loopback-only, so nothing is billed and no real
+    // credential is read.
     const argv = buildPiClaudeArgv({ model: PI_CLAUDE_MODEL });
     const base = buildPiClaudeEnv(home, {
       PATH: process.env.PATH,
       TMPDIR: home,
       MAX_THINKING_TOKENS: "0",
+      CLAUDE_CODE_OAUTH_TOKEN: PROBE_TOKEN,
     });
-    const childEnv = { ...base, ANTHROPIC_BASE_URL: origin, ANTHROPIC_API_KEY: PROBE_KEY };
+    const childEnv = { ...base, ANTHROPIC_BASE_URL: origin };
     // Isolation is about the child env, not the developer workstation: the
     // production builder starts from a scrubbed base, so a parent key (such
     // as a local OPENCODE_API_KEY) must not reach the helper.
     const leaked = [
-      "CLAUDE_CODE_OAUTH_TOKEN",
       "ANTHROPIC_AUTH_TOKEN",
       "OPENCODE_API_KEY",
       "XAI_API_KEY",
@@ -343,9 +344,11 @@ async function main(): Promise<number> {
     ].filter((name) => (base[name] ?? "").trim() !== "");
     results.push({
       name: "no ambient subscription, proxy, cloud, forge, or provider credentials leak into the helper env",
-      ok: leaked.length === 0,
+      ok: leaked.length === 0 && base.CLAUDE_CODE_OAUTH_TOKEN === PROBE_TOKEN && !("ANTHROPIC_API_KEY" in base),
       observed:
-        leaked.length === 0 ? "scrubbed child env carries none of the refused names" : `leaked ${leaked.join(", ")}`,
+        leaked.length === 0
+          ? `scrubbed child env carries only the dummy subscription token (apiKey=${"ANTHROPIC_API_KEY" in base})`
+          : `leaked ${leaked.join(", ")}`,
     });
     const run = await runHelper(argv, childEnv, workdir);
     const init = initEvent(run.stdout);
@@ -424,7 +427,6 @@ async function main(): Promise<number> {
       const refusalEnv = {
         ...base,
         ANTHROPIC_BASE_URL: `http://127.0.0.1:${refusalServer.port}`,
-        ANTHROPIC_API_KEY: PROBE_KEY,
       };
       const settingsRun = await runHelper(
         switchSettingsQueryArgv(argv),
@@ -432,7 +434,29 @@ async function main(): Promise<number> {
         workdir,
         SWITCH_PROBE_SETTINGS_REQUEST
       );
-      results.push(judgeSwitchModelsOffReported(settingsRun));
+      const settingsReport = parseSwitchSettingsReport(settingsRun.stdout);
+      const flagSetsFalse =
+        settingsReport?.sources.some(
+          (entry) => entry.source === "flagSettings" && entry.settings?.switchModelsOnFlag === false
+        ) ?? false;
+      const ambientLoaded =
+        settingsReport?.sources.some(
+          (entry) =>
+            entry.source !== "flagSettings" &&
+            entry.source !== "policySettings" &&
+            (entry.settings?.switchModelsOnFlag === true || /project|local/i.test(entry.source ?? ""))
+        ) ?? true;
+      const settingsOk =
+        !settingsRun.timedOut &&
+        settingsRun.code === 0 &&
+        settingsReport?.effective.switchModelsOnFlag === false &&
+        flagSetsFalse &&
+        !ambientLoaded;
+      results.push({
+        name: "checkout .claude/settings.json does not load and effective switchModelsOnFlag stays false",
+        ok: settingsOk,
+        observed: `exit ${settingsRun.code}, effective=${String(settingsReport?.effective.switchModelsOnFlag)}, flagSetsFalse=${flagSetsFalse}, ambientLoaded=${ambientLoaded}, sources=${settingsReport?.sources.map((entry) => `${entry.source ?? "?"}=${String(entry.settings?.switchModelsOnFlag ?? "<unset>")}`).join(", ") ?? "<none>"}`,
+      });
       const refusalRun = await runHelper(argv, refusalEnv, workdir);
       results.push(judgeSwitchModelsOff(refusalRun, refusalModels, PI_CLAUDE_MODEL));
     } finally {
@@ -506,11 +530,7 @@ async function main(): Promise<number> {
     const denied = startStubAnthropic(deniedPaths, { mode: "unauthorized" });
     const deniedOrigin = `http://127.0.0.1:${denied.port}`;
     try {
-      const deniedRun = await runHelper(
-        argv,
-        { ...base, ANTHROPIC_BASE_URL: deniedOrigin, ANTHROPIC_API_KEY: PROBE_KEY },
-        workdir
-      );
+      const deniedRun = await runHelper(argv, { ...base, ANTHROPIC_BASE_URL: deniedOrigin }, workdir);
       const combined = `${deniedRun.stdout}\n${deniedRun.stderr}`;
       const kind = classifyPiClaudeError(combined);
       results.push({
@@ -532,7 +552,7 @@ async function main(): Promise<number> {
         stdin: new Response("hang"),
         stdout: "pipe",
         stderr: "pipe",
-        env: { ...base, ANTHROPIC_BASE_URL: hangingOrigin, ANTHROPIC_API_KEY: PROBE_KEY },
+        env: { ...base, ANTHROPIC_BASE_URL: hangingOrigin },
       });
       const abortTimer = setTimeout(() => proc.kill(), 3_000);
       const [hangingOut, hangingErr] = await Promise.all([
@@ -551,6 +571,8 @@ async function main(): Promise<number> {
     } finally {
       hanging.stop(true);
     }
+
+    results.push(...(await runPiClaudeJobProbeCases()));
 
     // Cache usage: the stub states no cache fields, so the adapter reports
     // unknown (absent), never zero.
