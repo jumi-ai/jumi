@@ -29,6 +29,7 @@ import { makeReviewApi } from "./fakes/forge.ts";
 import { makeConfig, makeFile, makeJob, makePR, makeRepo } from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
 import { frozenGit } from "./harness/git.ts";
+import { makeLoopback } from "./harness/loopback.ts";
 import { withTempDirs, withWorkspace } from "./harness/temp.ts";
 
 const T0 = Date.UTC(2026, 11, 31, 6, 0, 0); // 2026-12-31 06:00 UTC
@@ -230,6 +231,42 @@ describe("review limit wait status (direct reconciliation)", () => {
     expect(forge.statuses).toHaveLength(2);
     expect(forge.statuses[1]!.description).toContain("2026-12-31 09:01 UTC or sooner");
     expect(forge.comments).toEqual([]);
+  });
+
+  test("an ended episode's skipped or incomplete terminal does not suppress the next limit pending, but a verdict still wins", async () => {
+    // Skipped warning (Gitea), the same skipped finish mapped to failure
+    // (GitHub), and an incomplete engine failure on the same head are not
+    // verdicts: a fresh row parking on a limit posts its pending over them.
+    for (const seeded of [
+      { state: "warning", description: "Jumi review skipped: PR closed" },
+      { state: "failure", description: "Jumi review skipped: PR closed" },
+      { state: "failure", description: "Incomplete review: no output" },
+    ]) {
+      const store = new MemoryReviewJobStore();
+      const forge = statusForge();
+      seedStatus(forge, { context: "jumi/opencode-review", ...seeded });
+      await parkedRow(store, forge, { limitName: MAX_MODEL_RUNS_PER_24H_ENV, dueAtMs: NINE });
+      expect(forge.statuses).toHaveLength(2);
+      expect(forge.statuses.at(-1)).toMatchObject({ state: "pending", context: "jumi/opencode-review" });
+      expect(forge.statuses.at(-1)?.description).toContain("Model starts per 24 hours");
+      expect(forge.comments).toEqual([]);
+    }
+
+    // A real verdict on the head still takes precedence for limit and
+    // running desired: nothing is posted over it.
+    for (const seeded of [
+      { state: "success", description: "No blocking issues" },
+      { state: "failure", description: "Review requested changes" },
+    ]) {
+      const store = new MemoryReviewJobStore();
+      const forge = statusForge();
+      seedStatus(forge, { context: "jumi/opencode-review", ...seeded });
+      await parkedRow(store, forge, { limitName: MAX_MODEL_RUNS_PER_24H_ENV, dueAtMs: NINE });
+      expect(forge.statuses).toHaveLength(1);
+      expect(forge.statuses.at(-1)).toMatchObject(seeded);
+      await postReviewRunningAfterLimitWait({ api: forge.api, owner: "kirmanak", repo: "demo", headSha: "headsha" });
+      expect(forge.statuses).toHaveLength(1);
+    }
   });
 
   test("a resumed review shows running, a later block shows the wait again, and a switch to CI drops to plain pending", async () => {
@@ -1200,6 +1237,48 @@ describe("review limit wait status (Pi recovery recognition)", () => {
   });
 });
 
+/** Tick extras for the Pi limit tests: a throwing session seam unless a
+ * working one is supplied for the resumed tick. */
+function piLimitTickExtras(opts: {
+  nowMs: () => number;
+  checkout: string;
+  sessionDepsFor?: PiJobSeams["sessionDepsFor"];
+}) {
+  return {
+    now: opts.nowMs,
+    engine: async () => {
+      throw new Error("must not spawn legacy on pi");
+    },
+    piDeployment: {
+      mode: "pi" as const,
+      catalog: {
+        "pi-go-spark": {
+          provider: PI_GO_PROVIDER_ID,
+          model: PI_GO_MODEL_ID,
+          effort: "high",
+          endpoint: "https://opencode.ai/zen/go/v1",
+          fundingPool: "go-pool",
+          payer: "go-subscription",
+          credentialRef: "env:EXAMPLE_GO_KEY",
+          scopes: ["public"],
+          sku: "contributor",
+        },
+      },
+      allowlist: ["pi-go-spark"],
+    } as never,
+    piSeams: {
+      sandboxAvailable: true,
+      sessionDepsFor:
+        opts.sessionDepsFor ??
+        (async () => {
+          throw new Error("session must not start while the limit refuses admission");
+        }),
+      workdirForReview: opts.checkout,
+      nowMs: opts.nowMs,
+    },
+  };
+}
+
 function piSeamsFor(words: string): PiJobSeams {
   void words;
   return {
@@ -1397,6 +1476,126 @@ describe("review limit wait status (engine tick)", () => {
     });
   });
 
+  test("Pi tick over an ended episode's skipped warning on the same head posts one pending limit status", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    await withTempDirs(["jumi-pi-review-limit-"], async (workdir) => {
+      const checkout = join(workdir, "checkout");
+      await Bun.write(join(checkout, "src", "demo.ts"), "old\n");
+      const store = new MemoryReviewJobStore();
+      await store.enqueue(makeJob());
+      await store.admitModelRun({
+        jobId: 999,
+        jobKey: "review:kirmanak/demo#99:other",
+        kind: "review",
+        limit: 1,
+        now: new Date(T0),
+      });
+      const forge = statusForge();
+      // The previous episode on this head ended as skipped (PR closed,
+      // then reopened): its warning must not suppress the new row's
+      // limit-wait pending.
+      seedStatus(forge, {
+        context: "jumi/opencode-review",
+        state: "warning",
+        description: "Jumi review skipped: PR closed",
+      });
+      const tick = await processEngineTick(
+        store,
+        makeConfig({ workdir, home: workdir, harnessMode: "pi", maxModelRunsPer24h: 1 }),
+        forge.api,
+        "engine-1",
+        piLimitTickExtras({ nowMs: () => T0, checkout }),
+        () => undefined
+      );
+      expect(tick).toBe("processed");
+      expect(forge.statuses).toHaveLength(2);
+      expect(forge.statuses[0]).toMatchObject({ state: "warning", description: "Jumi review skipped: PR closed" });
+      expect(forge.statuses[1]).toMatchObject({ state: "pending", context: "jumi/opencode-review" });
+      expect(forge.statuses[1]!.description).toContain("Model starts per 24 hours");
+      expect(forge.comments).toEqual([]);
+      expect(store.rows[0]?.state).toBe("queued");
+      expect(store.modelRuns).toHaveLength(1);
+    });
+  });
+
+  test("Pi early wake keeps the limit text, and a resumed Pi tick posts running exactly once before the verdict", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    await withTempDirs(["jumi-pi-review-limit-"], async (workdir) => {
+      const checkout = join(workdir, "checkout");
+      await Bun.write(join(checkout, "src", "demo.ts"), "old\n");
+      const store = new MemoryReviewJobStore();
+      await store.enqueue(makeJob());
+      await store.admitModelRun({
+        jobId: 999,
+        jobKey: "review:kirmanak/demo#99:other",
+        kind: "review",
+        limit: 1,
+        now: new Date(T0),
+      });
+      const forge = statusForge();
+      const config = makeConfig({ workdir, home: workdir, harnessMode: "pi", maxModelRunsPer24h: 1 });
+
+      // First tick parks on the model-start limit.
+      await processEngineTick(
+        store,
+        config,
+        forge.api,
+        "engine-1",
+        piLimitTickExtras({ nowMs: () => T0, checkout }),
+        () => undefined
+      );
+      expect(forge.statuses).toHaveLength(1);
+      expect(forge.statuses[0]).toMatchObject({ state: "pending", context: "jumi/opencode-review" });
+      expect(forge.statuses[0]!.description).toContain("Model starts per 24 hours");
+
+      // Early wake while still blocked: admission is refused again and
+      // the limit text stays exactly as it is (no running flash).
+      const row = store.rows[0]!;
+      row.leasedUntil = T0 + 3_600_000;
+      await processEngineTick(
+        store,
+        config,
+        forge.api,
+        "engine-1",
+        piLimitTickExtras({ nowMs: () => T0 + 3_600_000, checkout }),
+        () => undefined
+      );
+      expect(forge.statuses).toHaveLength(1);
+      expect(forge.statuses[0]!.description).toContain("Model starts per 24 hours");
+      expect(forge.statuses.some((status) => status.description === REVIEW_RUNNING_DESCRIPTION)).toBe(false);
+      expect(store.rows[0]?.state).toBe("queued");
+      expect(store.modelRuns).toHaveLength(1);
+
+      // Past the check time a model is admitted: the armed resume posts
+      // ordinary pending exactly once, then the Pi verdict lands.
+      const later = T0 + 24 * 60 * 60 * 1000 + 60_000;
+      store.rows[0]!.leasedUntil = later;
+      await processEngineTick(
+        store,
+        config,
+        forge.api,
+        "engine-1",
+        piLimitTickExtras({
+          nowMs: () => later,
+          checkout,
+          sessionDepsFor: async () => {
+            const { runtime, model } = await makeLoopback("jumi-pi-limit-resume-loopback", [
+              { tool: "jumi_set_verdict", args: { state: "success" } },
+            ]);
+            return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
+          },
+        }),
+        () => undefined
+      );
+      const descriptions = forge.statuses.map((status) => status.description);
+      expect(descriptions.filter((description) => description === REVIEW_RUNNING_DESCRIPTION)).toHaveLength(1);
+      expect(descriptions[1]).toBe(REVIEW_RUNNING_DESCRIPTION);
+      expect(forge.statuses.at(-1)?.state).toBe("success");
+      expect(forge.comments).toEqual([]);
+      expect(store.rows[0]?.state).toBe("succeeded");
+    });
+  });
+
   test("off mode through the tick finishes a parked wait and leaves an untouched review without a status", async () => {
     await withWorkspace(async (workspace) => {
       const store = new MemoryReviewJobStore();
@@ -1489,6 +1688,18 @@ describe("postReviewRunningAfterLimitWait", () => {
     seedStatus(forge, { context: "jumi/opencode-review", state: "success", description: "no findings" });
     await postReviewRunningAfterLimitWait({ api: forge.api, owner: "kirmanak", repo: "demo", headSha: "headsha" });
     expect(forge.statuses.at(-1)?.state).toBe("success");
+  });
+
+  test("posts running over an ended episode's skipped or incomplete terminal on the same head", async () => {
+    for (const seeded of [
+      { state: "warning", description: "Jumi review skipped: PR closed" },
+      { state: "failure", description: "Incomplete review: no output" },
+    ]) {
+      const forge = statusForge();
+      seedStatus(forge, { context: "jumi/opencode-review", ...seeded });
+      await postReviewRunningAfterLimitWait({ api: forge.api, owner: "kirmanak", repo: "demo", headSha: "headsha" });
+      expect(forge.statuses.at(-1)).toMatchObject({ state: "pending", description: REVIEW_RUNNING_DESCRIPTION });
+    }
   });
 });
 

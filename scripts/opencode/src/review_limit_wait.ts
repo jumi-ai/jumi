@@ -42,6 +42,7 @@
  */
 
 import { isCiWaitSkipReason, JUMI_REVIEW_CONTEXT, latestStatuses } from "./ci.ts";
+import { isIndependentReviewRefusal } from "./independent_review.ts";
 import { LIMIT_WAIT_UNKNOWN_CAUSE, limitWaitCheckTimeForMarker, limitWaitLimitLabel } from "./limit_wait_text.ts";
 import { type LimitWaitMarker, parseLimitWaitMarker, setActiveModelAdmittedCallback } from "./model_run_limit.ts";
 import type { Check } from "./ports.ts";
@@ -135,6 +136,22 @@ export function isReviewLimitWaitDescription(description: string | undefined): b
   return typeof description === "string" && LIMIT_WAIT_DESCRIPTION_RE.test(description.trim());
 }
 
+/**
+ * True when a status description is a skipped-result terminal rather than
+ * a verdict: this module's own "Jumi review skipped: ..." finish (warning
+ * on Gitea, mapped to failure on GitHub) and the incomplete / independent
+ * refusal failures `statusForResult` posts for skipped results. An ended
+ * episode on the same head leaves one of these behind; it must not block
+ * the next row's limit-wait or running pending on that head.
+ */
+function isNonVerdictTerminalDescription(description: string | undefined): boolean {
+  if (typeof description !== "string") return false;
+  const text = description.trim();
+  return (
+    text.startsWith("Jumi review skipped:") || text.startsWith("Incomplete review:") || isIndependentReviewRefusal(text)
+  );
+}
+
 /** Terminal skipped description for a finished pending review status. */
 function reviewSkippedStatusDescription(reason: string): string {
   const clean = reason.trim() || "cancelled";
@@ -173,15 +190,23 @@ async function readLatestReviewStatus(opts: {
 }
 
 /**
- * True when the latest status already carries a real result (a verdict or
- * a terminal skipped) or a pending merge hold: those always win over any
- * limit-wait notice, so the notice record is dropped without a write.
+ * True when the latest status already carries a real result (a verdict) or
+ * a pending merge hold: those always win over any limit-wait notice, so
+ * the notice record is dropped without a write. Terminal skipped /
+ * incomplete statuses from an ended episode on the same head are not
+ * verdicts: they still settle `plain`/`skipped` desired (dropping the
+ * record so the applier does not loop on a terminal latest), but a fresh
+ * `limit`/`running` desired for a new row on that head posts over them.
  */
-function latestTakesPrecedence(latest: Check | undefined): boolean {
+function latestTakesPrecedence(latest: Check | undefined, desiredKind: Desired["kind"]): boolean {
   if (!latest) return false;
+  if (isPendingHoldDescription(latest.description)) return true;
   const state = stateOf(latest);
-  if (state && state !== "pending") return true;
-  return isPendingHoldDescription(latest.description);
+  if (!state || state === "pending") return false;
+  if ((desiredKind === "limit" || desiredKind === "running") && isNonVerdictTerminalDescription(latest.description)) {
+    return false;
+  }
+  return true;
 }
 
 async function prTargetUrl(opts: {
@@ -229,7 +254,9 @@ async function postStatus(opts: {
  * Forge-only running restore for the executors themselves (legacy model
  * admission, Pi route admission): when the latest status is missing, a
  * limit wait, plain pending, or already running, post (or keep) ordinary
- * pending. A verdict or merge hold is never overwritten. Best-effort: it
+ * pending. A verdict or merge hold is never overwritten (a skipped or
+ * incomplete terminal from an ended episode on the same head does not
+ * block a fresh start). Best-effort: it
  * never throws into the spawn that just got admitted.
  */
 export async function postReviewRunningAfterLimitWait(opts: {
@@ -252,7 +279,7 @@ export async function postReviewRunningAfterLimitWait(opts: {
   if (read.kind === "failed") return;
   const latest = read.kind === "ok" ? read.latest : undefined;
   if (latest) {
-    if (latestTakesPrecedence(latest)) return;
+    if (latestTakesPrecedence(latest, "running")) return;
     if (stateOf(latest) === "pending" && (latest.description ?? "").trim() === REVIEW_RUNNING_DESCRIPTION) return;
   }
   const targetUrl =
@@ -864,7 +891,7 @@ async function applyDesired(opts: {
     return;
   }
   const latest = read.kind === "ok" ? read.latest : undefined;
-  if (latest && latestTakesPrecedence(latest)) {
+  if (latest && latestTakesPrecedence(latest, desired.kind)) {
     await applier.dropRecord();
     return;
   }
