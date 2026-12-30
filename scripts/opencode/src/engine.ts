@@ -163,6 +163,13 @@ export interface EngineResult {
   costUsd?: number;
   /** Claude Code session id from the stream, used to link resumed runs' cumulative spend. */
   sessionId?: string;
+  /**
+   * Set only by a legacy API-key Claude run that exited on its own with
+   * status 1, was classified as credit exhaustion, and whose stream confirms
+   * a zero-cost first-request refusal (jumi#1621). The recorder releases that
+   * start's assumed cost instead of keeping it; any positive cost wins.
+   */
+  zeroCostCreditRefusal?: boolean;
   /** Structured Claude safety-classifier refusal or Opus model-usage mismatch (jumi#1472). */
   claudeRefusal?: ClaudeRefusal;
   /**

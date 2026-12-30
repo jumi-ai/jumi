@@ -13,6 +13,7 @@ import {
   createClaudeStreamInspection,
   inspectClaudeStreamEvent,
 } from "./claude_refusal.ts";
+import { ClaudeZeroCostCreditRefusalTracker } from "./claude_zero_cost.ts";
 import { parseClaudeRateLimitEvent } from "./quota_samples.ts";
 import type { QuotaReading } from "./subscription_quota.ts";
 import { type ModelTokenUsage, TOKEN_TYPES, type TokenType } from "./token_metrics.ts";
@@ -85,6 +86,7 @@ export class ClaudeStreamParser {
   private anonymousMessages = 0;
   private resultCostUsd: number | undefined;
   private lastSessionId: string | undefined;
+  private readonly zeroCostRefusal = new ClaudeZeroCostCreditRefusalTracker();
 
   constructor(opts?: { now?: () => number }) {
     this.now = opts?.now ?? Date.now;
@@ -149,21 +151,35 @@ export class ClaudeStreamParser {
     return this.streamInspection;
   }
 
+  /**
+   * True only when this stream is the clean zero-cost credit refusal: a
+   * zero-usage `billing_error` assistant followed by a single final zero-cost
+   * `api_error` result carrying the credit phrase, with no work evidence
+   * anywhere else in the invocation.
+   */
+  zeroCostCreditRefusal(): boolean {
+    return this.zeroCostRefusal.confirmed();
+  }
+
   private parseLine(rawLine: string): void {
     const line = rawLine.replace(/\r$/, "");
     if (!line.trim()) return;
+    this.zeroCostRefusal.noteLineStart();
     let event: unknown;
     try {
       event = JSON.parse(line);
     } catch {
       this.textParts.push(line);
+      this.zeroCostRefusal.markMalformed();
       return;
     }
     if (!isRecord(event) || typeof event.type !== "string") {
       this.textParts.push(line);
+      this.zeroCostRefusal.markMalformed();
       return;
     }
     inspectClaudeStreamEvent(event, this.streamInspection);
+    this.zeroCostRefusal.observe(event);
     if (typeof event.session_id === "string" && event.session_id.trim()) {
       this.lastSessionId = event.session_id.trim();
     }

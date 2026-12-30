@@ -232,7 +232,11 @@ export function memoryReleaseModelRun(
   const nowMs = input.now?.getTime() ?? Date.now();
   const priorMonthSpendUsd = memoryMonthSpendUsd(host, nowMs);
   const row = host.modelRuns.find((candidate) => candidate.id === input.runId);
-  if (row && row.apiKey === true && row.costReported !== true) row.costUsd = 0;
+  if (row && row.apiKey === true && row.costReported !== true) {
+    const inputSession = typeof input.sessionId === "string" ? input.sessionId.trim() : "";
+    if (!row.sessionId?.trim() && inputSession) row.sessionId = inputSession;
+    row.costUsd = 0;
+  }
   return Promise.resolve(memorySpendResult(host, nowMs, undefined, priorMonthSpendUsd));
 }
 
@@ -453,10 +457,16 @@ export async function pgReleaseModelRun(sql: SqlClient, input: ModelRunReleaseIn
     return await sql.begin(async (tx) => {
       await tx.unsafe(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, ["jumi_model_run_limit"]);
       const priorMonthSpendUsd = (await pgMonthSpendUsd(tx, now.getTime())).spentUsd;
+      const inputSession = typeof input.sessionId === "string" ? input.sessionId.trim() : "";
       await tx.unsafe(
-        `UPDATE jumi_model_runs SET cost_usd = 0
+        `UPDATE jumi_model_runs
+         SET cost_usd = 0,
+             session_id = CASE
+               WHEN (session_id IS NULL OR btrim(session_id) = '') AND $2 <> '' THEN $2
+               ELSE session_id
+             END
          WHERE id = $1 AND api_key = TRUE AND cost_reported = FALSE`,
-        [input.runId]
+        [input.runId, inputSession]
       );
       const month = await pgMonthSpendUsd(tx, now.getTime());
       if (month.spentUsd < priorMonthSpendUsd) await pgBumpQuotaRecoveryRevision(tx);
