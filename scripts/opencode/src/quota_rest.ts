@@ -156,10 +156,23 @@ export async function prepareQuotaRunnersForSpawn<T extends QuotaRunnerLike>(inp
     const source = input.runners[input.index];
     if (source) tried.add(quotaRunnerKey(source));
   }
-  // Every entry in this attempt's original order can still make the attempt
-  // runnable; entries skipped at selection only make the job due next poll.
+  // For a fresh or continued spawn the runner at `index` and the hop targets
+  // after it can still spawn; entries before it were already tried. The
+  // incomplete-hop path keeps the whole ordered list because its wait is
+  // deferred until the hop lease is checked. Entries skipped at selection
+  // only make the job due next poll.
   const attempt = new Set<unknown>();
-  for (const runner of input.runners) attempt.add(quotaRunnerKey(runner));
+  const attemptStart = hopFromIncomplete ? 0 : input.index;
+  for (let i = attemptStart; i < input.runners.length; i++) {
+    const runner = input.runners[i];
+    if (runner) attempt.add(quotaRunnerKey(runner));
+  }
+  if (!hopFromIncomplete) {
+    for (let i = 0; i < input.index && i < input.runners.length; i++) {
+      const runner = input.runners[i];
+      if (runner) tried.add(quotaRunnerKey(runner));
+    }
+  }
   const wait = quotaChainWaitError({
     runtime: input.runtime,
     runners: activeRunners,
@@ -250,8 +263,15 @@ export async function pruneRestingWithWait<T extends QuotaRunnerLike>(input: {
   const pruned = await removeRestingAfter(input);
   const activeRunners = input.activeRunners?.length ? input.activeRunners : input.originalRunners;
   const tried = new Set<unknown>(input.triedRunners ?? []);
+  // Runners before the failed one were already tried and cannot spawn again in
+  // this attempt, so their bare availability must not suppress the whole-chain
+  // wait. The failed runner itself stays in `attempt`: a non-blocking failure
+  // (plain crash) keeps its own error instead of turning into a quota park.
   const attempt = new Set<unknown>();
-  for (const runner of input.runners) attempt.add(quotaRunnerKey(runner));
+  for (let i = input.index; i < input.runners.length; i++) {
+    const runner = input.runners[i];
+    if (runner) attempt.add(quotaRunnerKey(runner));
+  }
   for (let i = 0; i <= input.index && i < input.runners.length; i++) {
     const runner = input.runners[i];
     if (runner) tried.add(quotaRunnerKey(runner));
