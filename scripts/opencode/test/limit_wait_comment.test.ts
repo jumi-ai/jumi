@@ -1409,6 +1409,161 @@ describe("limit wait comment closed targets", () => {
     expect(await store.limitWaitNotices.get("kirmanak", "demo", 12)).toBeUndefined();
   });
 
+  test("a failed end edit on GitHub issue close finishes on the next tick after access returns", async () => {
+    const store = new MemoryReviewJobStore();
+    const forge = statefulComments();
+    await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d1" }));
+    const parked = store.rows[0]!;
+    parked.error = encodeLimitWaitMarker({
+      limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+      limit: 1,
+      dueAtMs: T0 + DAY,
+      parkedAtMs: T0,
+      carriedError: null,
+    });
+    await reconcileLimitWaitCommentForRow({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      row: parked,
+      nowMs: T0,
+    });
+    expect(forge.comments.find((comment) => comment.index === 12)?.body).toContain("model starts per 24 hours");
+    await store.enqueueIssue(
+      makeIssueJob({ issueNumber: 12, prNumber: 50, mode: "follow-up", headSha: "headsha", delivery: "f1" })
+    );
+
+    const handler = createWorkerFetchHandler(
+      makeWorkerConfig({
+        forge: "github",
+        githubWebhookSecret: "webhook-secret",
+        botUsername: "jumi",
+      }),
+      {
+        queue: { enqueue: (job) => store.enqueueIssue(job) },
+        holdStore: store,
+        api: forge.api as never,
+        logger: () => undefined,
+      }
+    );
+    forge.state.failUpdate = true;
+    const raw = encodeJson(
+      makeIssuePayload({
+        action: "closed",
+        issue: makeIssue({
+          number: 12,
+          state: "closed",
+          labels: [],
+          assignee: null,
+          assignees: [],
+          html_url: "https://github.com/kirmanak/demo/issues/12",
+        }),
+        repository: makeRepo({
+          full_name: "kirmanak/demo",
+          html_url: "https://github.com/kirmanak/demo",
+          clone_url: "https://github.com/kirmanak/demo.git",
+        }),
+        sender: makeUser({ login: "alice", type: "User" }),
+      })
+    );
+    const signature = await signBody(raw, "webhook-secret");
+    const response = await handler(
+      new Request("https://worker.test/webhooks/github", {
+        method: "POST",
+        body: raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer,
+        headers: {
+          "content-type": "application/json",
+          "x-hub-signature-256": `sha256=${signature}`,
+          "x-github-event": "issues",
+          "x-github-delivery": "github-close-limit-wait-failed-edit",
+        },
+      })
+    );
+    expect(response.status).toBe(202);
+    expect(forge.comments.find((comment) => comment.index === 12)?.body).toContain("model starts per 24 hours");
+    expect(store.rows.find((row) => row.kind === "implement")?.state).toBe("cancelled");
+    expect(store.rows.find((row) => row.kind === "follow-up")?.state).toBe("queued");
+
+    forge.state.failUpdate = false;
+    await reconcileLimitWaitCommentsOnTick({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      nowMs: Date.now() + 1_000,
+    });
+    expect(forge.comments.find((comment) => comment.index === 12)?.body).toContain("model starts per 24 hours");
+    await reconcileLimitWaitCommentsOnTick({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      nowMs: Date.now() + 5 * 60_000 + 1_000,
+    });
+    expect(forge.comments.find((comment) => comment.index === 12)?.body).toContain("This wait has ended.");
+    expect(forge.comments.filter((comment) => comment.index === 12)).toHaveLength(1);
+    expect(await store.limitWaitNotices.get("kirmanak", "demo", 12)).toBeUndefined();
+  });
+
+  test("a parked Gitea issue closed through the worker-server handler ends its wait comment", async () => {
+    const store = new MemoryReviewJobStore();
+    const forge = statefulComments();
+    await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d1" }));
+    const parked = store.rows[0]!;
+    parked.error = encodeLimitWaitMarker({
+      limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+      limit: 1,
+      dueAtMs: T0 + DAY,
+      parkedAtMs: T0,
+      carriedError: null,
+    });
+    await reconcileLimitWaitCommentForRow({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      row: parked,
+      nowMs: T0,
+    });
+    expect(forge.comments.find((comment) => comment.index === 12)?.body).toContain("model starts per 24 hours");
+
+    const handler = createWorkerFetchHandler(
+      makeWorkerConfig({
+        forge: "gitea",
+        webhookSecret: "webhook-secret",
+        botUsername: "jumi",
+      }),
+      {
+        queue: { enqueue: (job) => store.enqueueIssue(job) },
+        holdStore: store,
+        api: forge.api as never,
+        logger: () => undefined,
+      }
+    );
+    const raw = encodeJson(
+      makeIssuePayload({
+        action: "closed",
+        issue: makeIssue({ number: 12, state: "closed" }),
+        repository: makeRepo(),
+        sender: makeUser({ login: "alice", type: "User" }),
+      })
+    );
+    const signature = await signBody(raw, "webhook-secret");
+    const response = await handler(
+      new Request("https://worker.test/webhooks/gitea", {
+        method: "POST",
+        body: raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer,
+        headers: {
+          "content-type": "application/json",
+          "x-gitea-signature": signature,
+          "x-gitea-event": "issues",
+          "x-gitea-delivery": "gitea-close-limit-wait-issue",
+        },
+      })
+    );
+    expect(response.status).toBe(202);
+    expect(forge.comments.find((comment) => comment.index === 12)?.body).toContain("This wait has ended.");
+    expect(await store.limitWaitNotices.get("kirmanak", "demo", 12)).toBeUndefined();
+    expect(store.rows.find((row) => row.kind === "implement")?.state).toBe("cancelled");
+  });
+
   test("a parked GitHub pull request closed through the worker-server handler ends its wait comment", async () => {
     const store = new MemoryReviewJobStore();
     const forge = statefulComments();

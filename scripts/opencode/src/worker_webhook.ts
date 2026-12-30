@@ -534,6 +534,9 @@ export async function handleWorkerWebhookEvent(
 ): Promise<Response> {
   const logger = deps.logger ?? ((message: string) => console.log(message));
   const followupDelivery = stableFollowUpDelivery(delivery, rawBody, event ?? eventType ?? "webhook", opts);
+  // Worker-server deps carry the ledger only through `issueWorkStore`;
+  // resolve once so every close path settles rows and wait comments.
+  const settleStore = deps.issueWorkStore ?? deps.review ?? deps.queue;
   if (event === "ping" || eventType === "ping") return json(200, { ok: true });
   // Gitea admission before any event-specific forge read, ledger op, or follow-up.
   {
@@ -694,9 +697,6 @@ export async function handleWorkerWebhookEvent(
       const payload = parsePullRequestPayload(rawBody);
       if (action === "closed" || action === "merged") {
         assertRepositoryPolicy(payload.repository, policy);
-        // Worker-server deps carry the ledger only through `issueWorkStore`;
-        // resolve once so every close path settles rows and wait comments.
-        const settleStore = deps.issueWorkStore ?? deps.review ?? deps.queue;
         {
           const [wakeOwner, wakeRepo] = payload.repository.full_name.split("/");
           if (wakeOwner && wakeRepo) {
@@ -1085,7 +1085,7 @@ export async function handleWorkerWebhookEvent(
         if (allowed) {
           try {
             await wakeIssueWorkForPush({
-              store: (deps.issueWorkStore ?? deps.review ?? deps.queue) as IssueWorkWakeStore | undefined,
+              store: settleStore as IssueWorkWakeStore | undefined,
               api: deps.api,
               payload,
               logger,
@@ -1388,12 +1388,10 @@ export async function handleWorkerWebhookEvent(
         if (owner && repo) {
           if (deps.handoffs) await deps.handoffs.deleteForIssue(owner, repo, payload.issue.number);
           await deleteCheckpointForIssueViaForge(deps.api ?? {}, owner, repo, payload.issue.number, { log: logger });
-          const store = (deps.review ?? deps.issueWorkStore ?? deps.queue) as unknown as
-            | import("./review_jobs.ts").ReviewJobStore
-            | undefined;
+          const store = settleStore as unknown as import("./review_jobs.ts").ReviewJobStore | undefined;
           if (store && deps.api) {
-            const { reconcileLimitWaitCommentForClosedTarget } = await import("./limit_wait_comment.ts");
-            await reconcileLimitWaitCommentForClosedTarget({
+            const { reconcileLimitWaitCommentForClosedIssue } = await import("./limit_wait_comment.ts");
+            await reconcileLimitWaitCommentForClosedIssue({
               store,
               api: deps.api,
               botUsername: policy.botUsername,

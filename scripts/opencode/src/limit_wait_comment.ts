@@ -901,6 +901,32 @@ export async function reconcileLimitWaitCommentForClosedTarget(opts: {
   });
 }
 
+/**
+ * Finish an issue's wait notice after close. Its queued implement rows are
+ * cancelled first (following PR-close settle order) so a failed end edit is
+ * not undone by a later tick that still derives the wait from a queued row;
+ * the tick then sees no wait remains and finishes the edit after the retry
+ * floor. Follow-up/conflict rows keyed by the origin issue stay untouched.
+ */
+export async function reconcileLimitWaitCommentForClosedIssue(opts: {
+  store: ReviewJobStore;
+  api: unknown;
+  botUsername: string;
+  target: LimitWaitCommentTarget;
+  logger?: (message: string) => void;
+}): Promise<void> {
+  try {
+    if (typeof opts.store.cancelQueuedForIssue === "function") {
+      await opts.store.cancelQueuedForIssue(opts.target.owner, opts.target.repo, opts.target.number, ["implement"]);
+    }
+  } catch (err) {
+    opts.logger?.(
+      `closed issue implement cancel failed ${opts.target.owner}/${opts.target.repo}#${opts.target.number}: ${errorMessage(err)}`
+    );
+  }
+  await reconcileLimitWaitCommentForClosedTarget(opts);
+}
+
 export async function reconcileLimitWaitCommentForRow(opts: {
   store: ReviewJobStore;
   api: unknown;

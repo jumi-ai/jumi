@@ -126,6 +126,15 @@ describe("MemoryReviewJobStore", () => {
     expect(second?.issueNumber).toBe(13);
   });
 
+  test("cancel scoped to implement leaves a follow-up row keyed by the same issue queued", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueueIssue(makeIssueJob());
+    await store.enqueueIssue(makeIssueJob({ prNumber: 19, mode: "follow-up", headSha: "headsha", delivery: "f19" }));
+    expect(await store.cancelQueuedForIssue("kirmanak", "demo", 12, ["implement"])).toBe(1);
+    expect(store.rows.find((row) => row.kind === "implement")?.state).toBe("cancelled");
+    expect(store.rows.find((row) => row.kind === "follow-up")?.state).toBe("queued");
+  });
+
   test("dedupes in-flight job_key", async () => {
     const store = new MemoryReviewJobStore();
     const job = makeJob();
@@ -1974,6 +1983,24 @@ describe("PgReviewJobStore.cancelQueuedForIssue", () => {
     expect(ledger[0]?.query).toContain("state IN ('queued', 'leased')");
     expect(ledger[0]?.query).toContain("kind = ANY($4::text[])");
     expect(ledger[0]?.params).toEqual(["kirmanak", "demo", 12, "{implement,follow-up,conflict}"]);
+  });
+
+  test("scopes the cancel to the requested worker kinds", async () => {
+    const captured: { query: string; params?: unknown[] }[] = [];
+    const sql: FakeSql = {
+      async unsafe(query: string, params?: unknown[]) {
+        captured.push({ query, params });
+        return [];
+      },
+      async begin<T>(fn: (tx: FakeSql) => Promise<T>) {
+        return fn(sql);
+      },
+    };
+    const store = new PgReviewJobStore(sql);
+    expect(await store.cancelQueuedForIssue("kirmanak", "demo", 12, ["implement"])).toBe(0);
+    const ledger = captured.filter((row) => row.query.includes("UPDATE review_jobs"));
+    expect(ledger).toHaveLength(1);
+    expect(ledger[0]?.params).toEqual(["kirmanak", "demo", 12, "{implement}"]);
   });
 
   test("counts only rows that settled to cancelled", async () => {
