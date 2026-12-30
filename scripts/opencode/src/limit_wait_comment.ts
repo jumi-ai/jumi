@@ -866,7 +866,7 @@ export async function reconcileLimitWaitComment(opts: ReconcileLimitWaitCommentO
       await releaseClaim(null);
       return;
     }
-    if (opts.forceEnded !== true && record.waitRowId != null && opts.resumedRowId !== record.waitRowId) {
+    if (!forceEnded && record.waitRowId != null && opts.resumedRowId !== record.waitRowId) {
       let heldRow: ReviewJobRecord | undefined;
       try {
         heldRow = await store.get(record.waitRowId);

@@ -17,6 +17,7 @@ import {
   resolveModelRunLimit,
   resumeLimitWaitError,
   runWithModelRunRecorder,
+  setActiveModelAdmittedCallback,
   shiftElapsedTimestamps,
   withModelRunAdmission,
 } from "../src/model_run_limit.ts";
@@ -353,6 +354,45 @@ describe("model run ledger admission", () => {
     });
     expect(ran).toBe(1);
     expect(logs.some((line) => line.includes("forge unavailable"))).toBe(true);
+  });
+
+  test("a refused model run never fires onModelAdmitted and never spawns", async () => {
+    let ran = 0;
+    let progressPosts = 0;
+    let resumedWait = 0;
+    const store = new MemoryReviewJobStore();
+    await store.enqueue(makeJob());
+    const row = (await store.lease("engine-1", 60_000))!;
+    const now = 6_000_000_000;
+    await store.admitModelRun({
+      jobId: 99,
+      jobKey: "review:o/r#99:sha",
+      kind: "review",
+      limit: 1,
+      now: new Date(now),
+    });
+    const engine = withModelRunAdmission(async () => {
+      ran++;
+      return { status: "ok" as const };
+    });
+    await runWithModelRunRecorder({ limit: 1, now: () => now + 1_000 }, async () => {
+      bindActiveModelRunLease({ jobId: row.id, jobKey: row.jobKey, kind: row.kind, store });
+      setActiveModelAdmittedCallback(() => {
+        resumedWait++;
+      });
+      await expect(
+        engine({
+          model: "openai/gpt-5.5",
+          workdir: "/work/x",
+          onModelAdmitted: () => {
+            progressPosts++;
+          },
+        })
+      ).rejects.toMatchObject({ name: "ModelRunLimitWaitError" });
+    });
+    expect(ran).toBe(0);
+    expect(progressPosts).toBe(0);
+    expect(resumedWait).toBe(0);
   });
 });
 

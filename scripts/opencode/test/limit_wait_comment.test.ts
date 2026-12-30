@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { MAX_API_KEY_USD_PER_MONTH_ENV } from "../src/api_key_spend.ts";
 import { shouldEnqueueIssueCommentFollowUp } from "../src/followup_webhook.ts";
-import { reconcileLimitWaitCommentForRow, reconcileLimitWaitCommentsOnTick } from "../src/limit_wait_comment.ts";
+import {
+  reconcileLimitWaitCommentForClosedTarget,
+  reconcileLimitWaitCommentForRow,
+  reconcileLimitWaitCommentsOnTick,
+} from "../src/limit_wait_comment.ts";
 import {
   beforeModelRun,
   bindActiveModelRunLease,
@@ -1576,6 +1580,49 @@ describe("limit wait comment closed targets", () => {
     expect(forge.comments.find((comment) => comment.index === 12)?.body).toContain("model starts per 24 hours");
     expect(forge.comments.filter((comment) => comment.index === 12)).toHaveLength(1);
     expect((await store.limitWaitNotices.get("kirmanak", "demo", 12))?.endRequested).toBe(false);
+  });
+
+  test("a failed end edit on issue close still ends on the next tick while the job is leased", async () => {
+    const store = new MemoryReviewJobStore();
+    const forge = statefulComments();
+    await store.enqueueIssue(makeIssueJob({ issueNumber: 12, delivery: "d1" }));
+    const parked = store.rows[0]!;
+    parked.error = encodeLimitWaitMarker({
+      limitName: MAX_MODEL_RUNS_PER_24H_ENV,
+      limit: 1,
+      dueAtMs: T0 + DAY,
+      parkedAtMs: T0,
+      carriedError: null,
+    });
+    await reconcileLimitWaitCommentForRow({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      row: parked,
+      nowMs: T0,
+    });
+    forge.state.failUpdate = true;
+    await reconcileLimitWaitCommentForClosedTarget({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      target: { owner: "kirmanak", repo: "demo", number: 12 },
+      logger: () => undefined,
+    });
+    expect((await store.limitWaitNotices.get("kirmanak", "demo", 12))?.endRequested).toBe(true);
+    parked.state = "leased";
+    parked.leasedBy = "worker-1";
+    parked.leasedUntil = T0 + DAY;
+
+    forge.state.failUpdate = false;
+    await reconcileLimitWaitCommentsOnTick({
+      store,
+      api: forge.api,
+      botUsername: "jumi",
+      nowMs: Date.now() + 5 * 60_000 + 1_000,
+    });
+    expect(forge.comments.find((comment) => comment.index === 12)?.body).toContain("This wait has ended.");
+    expect(await store.limitWaitNotices.get("kirmanak", "demo", 12)).toBeUndefined();
   });
 
   test("a parked Gitea issue closed through the worker-server handler ends its wait comment", async () => {

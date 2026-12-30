@@ -662,6 +662,7 @@ export async function handleGithubWebhookEvent(
   opts?: { forgeDeliveryId?: string | null }
 ): Promise<Response> {
   const logger = deps.logger ?? ((message: string) => console.log(message));
+  const workerLedgerStore = deps.worker?.issueWorkStore ?? deps.worker?.review ?? deps.review ?? deps.worker?.queue;
   const followupDelivery = stableFollowUpDelivery(delivery, rawBody, event ?? "webhook", opts);
   rememberWebhookInstallation(rawBody, deps);
   if (event === "ping") return json(200, { ok: true });
@@ -1239,13 +1240,8 @@ export async function handleGithubWebhookEvent(
         policy,
         {
           ...deps.worker,
-          ...((deps.worker.issueWorkStore ?? deps.worker.review ?? deps.review ?? deps.worker.queue)
-            ? {
-                issueWorkStore: (deps.worker.issueWorkStore ??
-                  deps.worker.review ??
-                  deps.review ??
-                  deps.worker.queue) as import("./issue_work_wake.ts").IssueWorkWakeStore,
-              }
+          ...(workerLedgerStore
+            ? { issueWorkStore: workerLedgerStore as import("./issue_work_wake.ts").IssueWorkWakeStore }
             : {}),
           logger: deps.worker.logger ?? logger,
         },
@@ -1463,9 +1459,7 @@ export async function handleGithubWebhookEvent(
       }
       try {
         await wakeIssueWorkForPush({
-          store: (deps.worker.issueWorkStore ?? deps.worker.review ?? deps.review ?? deps.worker.queue) as
-            | import("./issue_work_wake.ts").IssueWorkWakeStore
-            | undefined,
+          store: workerLedgerStore as import("./issue_work_wake.ts").IssueWorkWakeStore | undefined,
           api: deps.worker.api as
             | {
                 getRepoFile?: (
@@ -1894,10 +1888,7 @@ export async function handleGithubWebhookEvent(
           await deleteCheckpointForIssueViaForge(deps.worker.api ?? {}, owner, repo, payload.issue.number, {
             log: logger,
           });
-          const store = (deps.worker.issueWorkStore ??
-            deps.worker.review ??
-            deps.review ??
-            deps.worker.queue) as unknown as import("./review_jobs.ts").ReviewJobStore | undefined;
+          const store = workerLedgerStore as unknown as import("./review_jobs.ts").ReviewJobStore | undefined;
           if (store && deps.worker.api) {
             const { reconcileLimitWaitCommentForClosedTarget } = await import("./limit_wait_comment.ts");
             await reconcileLimitWaitCommentForClosedTarget({
