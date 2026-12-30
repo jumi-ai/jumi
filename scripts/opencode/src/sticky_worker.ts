@@ -12,6 +12,7 @@ import {
   filterCooledPreservingOrder,
   type IndependentReviewConfig,
   type NamedRunner,
+  orderChainForRetry,
   resolveRunnerSelection,
   rotateChainForStart,
 } from "./runners.ts";
@@ -228,7 +229,17 @@ export async function buildActiveWorkerEngine(input: {
     ...(input.authFingerprints ? { fingerprints: input.authFingerprints } : {}),
   });
   const activeChain =
-    chosenChain && cooldownOrdering ? filterCooledPreservingOrder(chosenChain, cooldownOrdering) : chosenChain;
+    chosenChain && input.failedRunner
+      ? orderChainForRetry(
+          chosenChain,
+          selection,
+          input.runnerRandom ?? Math.random,
+          input.failedRunner,
+          cooldownOrdering
+        )
+      : chosenChain && cooldownOrdering
+        ? filterCooledPreservingOrder(chosenChain, cooldownOrdering)
+        : chosenChain;
   const activeResolution = { ...resolution, chain: activeChain };
   logStickyWorkerSelection(
     input.log,

@@ -1,18 +1,42 @@
 import { describe, expect, test } from "bun:test";
 import { buildApiKeySpendSnapshot, MAX_API_KEY_USD_PER_MONTH_ENV } from "../src/api_key_spend.ts";
+import { beginClaimedWorktree, isClaimedEarlyResult } from "../src/claimed_worktree.ts";
+import { implementConflict } from "../src/conflict.ts";
 import { withEngineChain } from "../src/fallback.ts";
+import { implementFollowUp } from "../src/followup.ts";
 import { ModelRunLimitWaitError, parseLimitWaitMarker } from "../src/model_run_limit.ts";
 import { MemoryProvenanceStore } from "../src/provenance.ts";
-import { CREDIT_QUOTA_MESSAGE, QUOTA_MESSAGE } from "../src/quota.ts";
+import {
+  CREDIT_QUOTA_MESSAGE,
+  encodeQuotaWaitMarker,
+  isQuotaWaitError,
+  QUOTA_MESSAGE,
+  QUOTA_WAIT_BUDGET_MS,
+} from "../src/quota.ts";
 import { assertQuotaAllowsSpawn } from "../src/quota_rest.ts";
+import { reviewPullRequest } from "../src/review.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { RunnerCooldownStore } from "../src/runner_cooldown.ts";
 import type { NamedRunner } from "../src/runners.ts";
 import { buildActiveWorkerEngine } from "../src/sticky_worker.ts";
 import { MAX_QUOTA_PERCENT_WEEKLY_ENV, SubscriptionQuotaStore } from "../src/subscription_quota.ts";
 import { processWorkerTick } from "../src/worker.ts";
-import { makeIssueApi } from "./fakes/forge.ts";
-import { makeIssueJob, makeWorkerConfig } from "./fixtures.ts";
+import { makeIssueApi, makeReviewApi } from "./fakes/forge.ts";
+import {
+  emptyCiMethods,
+  makeBranch,
+  makeComment,
+  makeFile,
+  makeIssue,
+  makeIssueJob,
+  makePR,
+  makeRepo,
+  makeUser,
+  makeWorkerConfig,
+  stripGitConfigArgs,
+} from "./fixtures.ts";
+import { frozenGit } from "./harness/git.ts";
+import { describeQuotaSkippedRunnerScenarios } from "./harness/quota_skipped_runners.ts";
 import { withTempDirs, withWorkspace } from "./harness/temp.ts";
 
 const T0 = Date.UTC(2026, 1, 15, 12, 0, 0);
@@ -720,3 +744,461 @@ describe("quota wait includes skipped runners", () => {
     });
   });
 });
+
+const PATH_NOW = 1_700_000_000_000;
+const FLOW_CHAIN: NamedRunner[] = [codexSub, claudeApi, claudeSub];
+const FLOW_POLICY = {
+  enabled: true as const,
+  groups: {
+    claude: [{ type: "claude", model: "claude-opus-5" }],
+    codex: [{ type: "codex", model: "gpt-6-sol" }],
+  },
+};
+
+function flowPr() {
+  const repo = makeRepo();
+  return makePR({
+    number: 127,
+    title: "Fix the thing",
+    body: "Fixes #12",
+    user: makeUser({ login: "jumi" }),
+    html_url: "https://gitea.kirmanak.stream/kirmanak/demo/pulls/127",
+    head: {
+      label: "kirmanak:jumi/issue-12-fix-the-thing",
+      ref: "jumi/issue-12-fix-the-thing",
+      sha: "headsha",
+      repo,
+      repo_id: repo.id,
+    },
+    base: {
+      label: "kirmanak:main",
+      ref: "main",
+      sha: "basesha",
+      repo,
+      repo_id: repo.id,
+    },
+  });
+}
+
+async function flowProvenance(): Promise<MemoryProvenanceStore> {
+  const store = new MemoryProvenanceStore();
+  await store.confirmPublication({
+    forge: "gitea",
+    owner: "kirmanak",
+    repo: "demo",
+    prNumber: 127,
+    branch: "jumi/issue-12-fix-the-thing",
+    headSha: "headsha",
+    contributors: [{ type: "claude", model: "claude-opus-5", effort: "high" }],
+    publisher: { type: "claude", model: "claude-opus-5", effort: "high" },
+    jobId: 1,
+    jobKey: "k1",
+    delivery: "d1",
+    jobKind: "implement",
+  });
+  return store;
+}
+
+function flowFollowupApi() {
+  const comments: string[] = [];
+  const fake = makeIssueApi({
+    getIssue: async () => makeIssue(),
+    listOpenPulls: async () => [flowPr()],
+    createIssueComment: async (_owner, _repo, _index, body) => {
+      comments.push(body);
+      return makeComment({ body });
+    },
+    updateIssueComment: async (_owner, _repo, _id, body) => {
+      comments.push(body);
+      return makeComment({ body });
+    },
+    listIssueComments: async () => [
+      makeComment({ id: 55, body: "please fix the tests", user: makeUser({ login: "alice" }) }),
+    ],
+    ...emptyCiMethods(),
+  });
+  return Object.assign(fake, { comments });
+}
+
+function flowConflictApi() {
+  const comments: string[] = [];
+  const fake = makeIssueApi({
+    listOpenPulls: async () => [flowPr()],
+    createIssueComment: async (_owner, _repo, _index, body) => {
+      comments.push(body);
+      return makeComment({ body });
+    },
+    updateIssueComment: async (_owner, _repo, _id, body) => {
+      comments.push(body);
+      return makeComment({ body });
+    },
+    ...emptyCiMethods(),
+  });
+  return Object.assign(fake, { comments });
+}
+
+const flowFollowUpGit = (async (args: string[]) => {
+  const gitArgs = stripGitConfigArgs(args);
+  if (gitArgs[0] === "rev-parse") return "abc123";
+  if (gitArgs[0] === "status") return " M src/demo.ts";
+  if (gitArgs[0] === "rev-list") return "0";
+  return "";
+}) as never;
+
+function flowConflictGit() {
+  let openCodeRan = false;
+  const git = async (args: string[]) => {
+    const gitArgs = stripGitConfigArgs(args);
+    if (gitArgs[0] === "merge-base" && gitArgs.includes("--is-ancestor") && gitArgs.includes("HEAD")) {
+      throw new Error("git merge-base --is-ancestor failed with exit code 1");
+    }
+    if (gitArgs[0] === "rev-parse" && gitArgs.includes("origin/main")) return "basesha";
+    if (gitArgs[0] === "rev-parse") return "headsha";
+    if (gitArgs[0] === "merge") throw new Error("git merge failed with exit code 1");
+    if (gitArgs[0] === "diff" && gitArgs.includes("--diff-filter=U")) return "src/demo.ts";
+    if (gitArgs[0] === "grep") return openCodeRan ? "" : "src/demo.ts";
+    if (gitArgs[0] === "add" && gitArgs.includes("-A")) openCodeRan = true;
+    return "";
+  };
+  return git as never;
+}
+
+describe("quota wait production paths", () => {
+  test("beginClaimedWorktree keeps a previously failed skipped runner out of recovery", async () => {
+    const now = T0 + HOUR / 2;
+    const store = new SubscriptionQuotaStore();
+    store.ingest(weekly("claude", 80, T0 + HOUR, T0), now);
+    const runtime = {
+      store,
+      limits: { weekly: 80 },
+      now: () => now,
+      apiKeySpend: buildApiKeySpendSnapshot({ nowMs: now, spentUsd: 0, capUsd: 100 }),
+    };
+    const called: string[] = [];
+    await withTempDirs(["jumi-quota-claim-home-", "jumi-quota-claim-work-"], async (home, workdir) => {
+      const claimed = await beginClaimedWorktree({
+        job: { owner: "kirmanak", repo: "demo", issueNumber: 12, issueUpdatedAt: "2026-05-23T00:00:00Z" },
+        home,
+        workdir,
+        fallbackEngine: async (opts) => {
+          called.push(opts.runnerName ?? "");
+          store.ingest(weekly("claude", 70, T0 + 2 * HOUR, now), now);
+          store.ingest(weekly("codex", 90, T0 + 5 * DAY, now), now);
+          return { status: "stuck" as const, message: QUOTA_MESSAGE, quota: "resetting" as const };
+        },
+        chain: [claudeSub, codexSub],
+        failedRunner: "claude-sub",
+        cooldownNowMs: () => now,
+        quotaRuntime: runtime as never,
+        useClaim: false,
+      });
+      if (isClaimedEarlyResult(claimed)) throw new Error(`unexpected early result ${claimed.status}`);
+      let thrown: unknown;
+      try {
+        await claimed.engine({ model: codexSub.model, type: "codex", workdir: claimed.worktree });
+      } catch (err) {
+        thrown = err;
+      }
+      expect(called).toEqual(["codex-sub"]);
+      expect(thrown).toBeInstanceOf(ModelRunLimitWaitError);
+      expect((thrown as ModelRunLimitWaitError).dueAtMs).toBe(T0 + 5 * DAY);
+    });
+  });
+
+  test("buildActiveWorkerEngine keeps a previously failed skipped runner out of recovery", async () => {
+    const now = T0 + HOUR / 2;
+    const store = new SubscriptionQuotaStore();
+    store.ingest(weekly("claude", 80, T0 + HOUR, T0), now);
+    const runtime = {
+      store,
+      limits: { weekly: 80 },
+      now: () => now,
+      apiKeySpend: buildApiKeySpendSnapshot({ nowMs: now, spentUsd: 0, capUsd: 100 }),
+    };
+    const called: string[] = [];
+    const active = await buildActiveWorkerEngine({
+      baseEngine: async (opts) => {
+        called.push(opts.runnerName ?? "");
+        store.ingest(weekly("claude", 70, T0 + 2 * HOUR, now), now);
+        store.ingest(weekly("codex", 90, T0 + 5 * DAY, now), now);
+        return { status: "stuck" as const, message: QUOTA_MESSAGE, quota: "resetting" as const };
+      },
+      baseChain: [claudeSub, codexSub],
+      effectiveChain: [claudeSub, codexSub],
+      runnerSelection: "ordered",
+      independentReview: FLOW_POLICY,
+      provenance: await flowProvenance(),
+      provenanceJob: { forge: "gitea" },
+      failedRunner: "claude-sub",
+      cooldownNowMs: () => now,
+      quotaRuntime: runtime as never,
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 127,
+      headSha: "headsha",
+      loop: {} as never,
+      log: () => {},
+    });
+    expect(active.chain?.map((runner) => runner.name)).toEqual(["codex-sub"]);
+    let thrown: unknown;
+    try {
+      await active.engine({ model: codexSub.model, type: "codex", workdir: "/w" });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(called).toEqual(["codex-sub"]);
+    expect(thrown).toBeInstanceOf(ModelRunLimitWaitError);
+    expect((thrown as ModelRunLimitWaitError).dueAtMs).toBe(T0 + 5 * DAY);
+  });
+
+  test("reviewPullRequest keeps a previously failed skipped runner out of recovery", async () => {
+    const now = T0 + HOUR / 2;
+    const store = new SubscriptionQuotaStore();
+    store.ingest(weekly("claude", 80, T0 + HOUR, T0), now);
+    const runtime = {
+      store,
+      limits: { weekly: 80 },
+      now: () => now,
+      apiKeySpend: buildApiKeySpendSnapshot({ nowMs: now, spentUsd: 0, capUsd: 100 }),
+    };
+    const called: string[] = [];
+    await withWorkspace(async (workspace) => {
+      let thrown: unknown;
+      try {
+        await reviewPullRequest({
+          api: makeReviewApi({
+            getPR: async () => makePR({ number: 7, head: makeBranch({ ref: "feature", sha: "headsha" }) }),
+            getPRFiles: async () => [makeFile()],
+            listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }],
+          }) as never,
+          owner: "kirmanak",
+          repo: "demo",
+          prNumber: 7,
+          model: "claude-opus-5",
+          workspace,
+          giteaUrl: "https://gitea.example",
+          giteaToken: "t",
+          botUsername: "jumi",
+          workspacePreparer: async () => undefined,
+          gitRunner: frozenGit("headsha"),
+          logger: () => undefined,
+          chain: [claudeSub, codexSub],
+          failedRunner: "claude-sub",
+          runnerSelection: "ordered",
+          quotaRuntime: runtime as never,
+          cooldownNowMs: () => now,
+          verdictContract: "legacy",
+          engine: async (opts) => {
+            called.push(opts.runnerName ?? "");
+            store.ingest(weekly("claude", 70, T0 + 2 * HOUR, now), now);
+            store.ingest(weekly("codex", 90, T0 + 5 * DAY, now), now);
+            return { status: "stuck" as const, message: QUOTA_MESSAGE, quota: "resetting" as const };
+          },
+        });
+      } catch (err) {
+        thrown = err;
+      }
+      expect(called).toEqual(["codex-sub"]);
+      expect(thrown).toBeInstanceOf(ModelRunLimitWaitError);
+      expect((thrown as ModelRunLimitWaitError).dueAtMs).toBe(T0 + 5 * DAY);
+    });
+  });
+
+  test("beginClaimedWorktree waits for the UTC month rollover when the capped API key returns first", async () => {
+    const now = Date.UTC(2026, 1, 28, 23, 0, 0);
+    const monthStart = Date.UTC(2026, 2, 1, 0, 0, 0);
+    const store = new SubscriptionQuotaStore();
+    store.ingest(weekly("claude", 80, monthStart + DAY, now), now);
+    store.ingest(weekly("codex", 80, monthStart + 2 * DAY, now), now);
+    const runtime = {
+      store,
+      limits: { weekly: 80 },
+      now: () => now,
+      apiKeySpend: buildApiKeySpendSnapshot({ nowMs: now, spentUsd: 100, capUsd: 100 }),
+    };
+    let ran = 0;
+    await withTempDirs(["jumi-quota-cap-home-", "jumi-quota-cap-work-"], async (home, workdir) => {
+      let thrown: unknown;
+      try {
+        const claimed = await beginClaimedWorktree({
+          job: { owner: "kirmanak", repo: "demo", issueNumber: 12, issueUpdatedAt: "2026-05-23T00:00:00Z" },
+          home,
+          workdir,
+          fallbackEngine: async () => {
+            ran++;
+            return { status: "ok" as const, exitCode: 0 };
+          },
+          chain: [claudeSub, claudeApi, codexSub],
+          cooldownNowMs: () => now,
+          quotaRuntime: runtime as never,
+          useClaim: false,
+        });
+        if ("status" in claimed) throw new Error(`unexpected early result ${claimed.status}`);
+        await claimed.engine({ model: claudeApi.model, type: "claude", workdir: claimed.worktree });
+      } catch (err) {
+        thrown = err;
+      }
+      expect(ran).toBe(0);
+      expect(thrown).toBeInstanceOf(ModelRunLimitWaitError);
+      expect(thrown).toMatchObject({ limitName: MAX_API_KEY_USD_PER_MONTH_ENV, dueAtMs: monthStart });
+    });
+  });
+
+  test("beginClaimedWorktree keeps a repository narrowed to Codex on its five-day deadline", async () => {
+    const now = T0 + HOUR / 2;
+    const store = new SubscriptionQuotaStore();
+    store.ingest(weekly("claude", 80, T0 + HOUR, T0), now);
+    store.ingest(weekly("codex", 90, T0 + 5 * DAY, now), now);
+    const runtime = {
+      store,
+      limits: { weekly: 80 },
+      now: () => now,
+      apiKeySpend: buildApiKeySpendSnapshot({ nowMs: now, spentUsd: 0, capUsd: 100 }),
+    };
+    let ran = 0;
+    await withTempDirs(["jumi-quota-repo-home-", "jumi-quota-repo-work-"], async (home, workdir) => {
+      let thrown: unknown;
+      try {
+        const claimed = await beginClaimedWorktree({
+          job: { owner: "kirmanak", repo: "demo", issueNumber: 12, issueUpdatedAt: "2026-05-23T00:00:00Z" },
+          home,
+          workdir,
+          fallbackEngine: async () => {
+            ran++;
+            return { status: "ok" as const, exitCode: 0 };
+          },
+          chain: [codexSub],
+          cooldownNowMs: () => now,
+          quotaRuntime: runtime as never,
+          useClaim: false,
+        });
+        if ("status" in claimed) throw new Error(`unexpected early result ${claimed.status}`);
+        await claimed.engine({ model: codexSub.model, type: "codex", workdir: claimed.worktree });
+      } catch (err) {
+        thrown = err;
+      }
+      expect(ran).toBe(0);
+      expect(thrown).toBeInstanceOf(ModelRunLimitWaitError);
+      expect((thrown as ModelRunLimitWaitError).dueAtMs).toBe(T0 + 5 * DAY);
+    });
+  });
+
+  test("follow-up random-start retry rotates past the failed preferred-family runner and keeps its quota budget", async () => {
+    await withTempDirs(["jumi-quota-followup-home-", "jumi-quota-followup-work-"], async (home, workdir) => {
+      const firstHit = PATH_NOW - 120_000;
+      const previousError = encodeQuotaWaitMarker(1, firstHit);
+      const seen: string[] = [];
+      let caught: unknown;
+      try {
+        await implementFollowUp({
+          api: flowFollowupApi(),
+          job: makeIssueJob({
+            mode: "follow-up",
+            prNumber: 127,
+            trigger: { event: "issue_comment", commentId: 55, sender: "alice" },
+          }),
+          giteaUrl: "https://gitea.kirmanak.stream",
+          giteaToken: "bot-token",
+          botUsername: "jumi",
+          model: "opencode/primary",
+          chain: FLOW_CHAIN,
+          runnerSelection: "random-start",
+          runnerRandom: () => 0.99,
+          independentReview: FLOW_POLICY,
+          provenance: await flowProvenance(),
+          failedRunner: "claude-api",
+          previousError,
+          cooldownNowMs: () => PATH_NOW,
+          home,
+          workdir,
+          heartbeatIntervalMs: 0,
+          gitRunner: flowFollowUpGit,
+          openCodeRunner: async (opts) => {
+            seen.push(opts.runnerName ?? opts.model);
+            return { status: "stuck" as const, message: QUOTA_MESSAGE, quota: "resetting" as const };
+          },
+          logger: () => undefined,
+        });
+      } catch (err) {
+        caught = err;
+      }
+      expect(seen).toEqual(["claude-sub", "codex-sub", "claude-api"]);
+      expect(isQuotaWaitError(caught)).toBe(true);
+      expect(caught).toMatchObject({
+        marker: encodeQuotaWaitMarker(2, firstHit),
+        count: 2,
+        firstHitAt: firstHit,
+      });
+      expect((caught as { budgetRemainingMs: number }).budgetRemainingMs).toBe(
+        QUOTA_WAIT_BUDGET_MS - (PATH_NOW - firstHit)
+      );
+    });
+  });
+
+  test("conflict random-start retry rotates past the failed preferred-family runner and keeps its quota budget", async () => {
+    await withTempDirs(["jumi-quota-conflict-home-", "jumi-quota-conflict-work-"], async (home, workdir) => {
+      const firstHit = PATH_NOW - 120_000;
+      const previousError = encodeQuotaWaitMarker(1, firstHit);
+      const seen: string[] = [];
+      let caught: unknown;
+      try {
+        await implementConflict({
+          api: flowConflictApi(),
+          job: makeIssueJob({
+            mode: "conflict",
+            prNumber: 127,
+            action: "push",
+            trigger: { event: "push", sender: "alice" },
+          }),
+          giteaUrl: "https://gitea.kirmanak.stream",
+          giteaToken: "bot-token",
+          botUsername: "jumi",
+          model: "opencode/primary",
+          chain: FLOW_CHAIN,
+          runnerSelection: "random-start",
+          runnerRandom: () => 0.99,
+          independentReview: FLOW_POLICY,
+          provenance: await flowProvenance(),
+          failedRunner: "claude-api",
+          previousError,
+          cooldownNowMs: () => PATH_NOW,
+          home,
+          workdir,
+          heartbeatIntervalMs: 0,
+          gitRunner: flowConflictGit(),
+          openCodeRunner: async (opts) => {
+            seen.push(opts.runnerName ?? opts.model);
+            return { status: "stuck" as const, message: QUOTA_MESSAGE, quota: "resetting" as const };
+          },
+          logger: () => undefined,
+        });
+      } catch (err) {
+        caught = err;
+      }
+      expect(seen).toEqual(["claude-sub", "codex-sub", "claude-api"]);
+      expect(isQuotaWaitError(caught)).toBe(true);
+      expect(caught).toMatchObject({
+        marker: encodeQuotaWaitMarker(2, firstHit),
+        count: 2,
+        firstHitAt: firstHit,
+      });
+      expect((caught as { budgetRemainingMs: number }).budgetRemainingMs).toBe(
+        QUOTA_WAIT_BUDGET_MS - (PATH_NOW - firstHit)
+      );
+    });
+  });
+});
+
+describeQuotaSkippedRunnerScenarios(
+  "quota skipped-runner waits (memory store)",
+  async () => {
+    const store = new MemoryReviewJobStore();
+    return store;
+  },
+  {
+    setCarriedError: async (store, rowId, error) => {
+      const row = (store as MemoryReviewJobStore).rows.find((candidate) => candidate.id === rowId);
+      if (row) row.error = error;
+    },
+  }
+);
