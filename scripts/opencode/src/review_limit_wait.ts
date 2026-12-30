@@ -34,7 +34,10 @@
  * floor takes the claim path. A CI-taken-over row settled on plain
  * pending still rechecks the ledger each tick (newer commit, newer
  * verdict, closure) so its record finishes or drops instead of going
- * stale in the bounded tick list. A plain takeover with no status on
+ * stale in the tick scan. The tick scans every recorded head (like the
+ * worker wait-comment tick), never a bounded oldest-first window, so a
+ * push, cancellation or closure on the newest recorded head is never
+ * starved by older settled records. A plain takeover with no status on
  * the forge drops its record, and one over this row's own running
  * pending posts plain unless another active row owns that pending, so
  * neither loops claim/read/release each tick; any other pending shape
@@ -486,6 +489,16 @@ async function computeDesired(opts: {
     return { kind: "skipped", description: reviewSkippedStatusDescription(reason), reason };
   }
   if (row.state === "queued") {
+    // An explicit end reason (closure, off mode) finishes a parked
+    // queued wait too, not only a cancelled/skipped row: a parked row
+    // keeps `leased_until` at its reset time, so it cannot lease (and
+    // settle skipped that way) for hours, days or weeks. The applier
+    // still keeps a verdict or merge hold untouched and only finishes
+    // this row's own pending status.
+    if (opts.explicitReason) {
+      const reason = opts.explicitReason;
+      return { kind: "skipped", description: reviewSkippedStatusDescription(reason), reason };
+    }
     const marker = parseLimitWaitMarker(row.error);
     if (marker) return { kind: "limit", description: reviewLimitWaitDescription(marker) };
     // Another wait took over (for example CI): drop the limit message to
@@ -1133,7 +1146,12 @@ export async function reconcileReviewLimitWaitAfterPark(opts: ReconcileReviewLim
 /**
  * Tick pass over durable records: each claimed record reconciles its row
  * (claim refusal and retry floors keep idle ticks forge-free). Records
- * whose row vanished are dropped.
+ * whose row vanished are dropped. The scan is unbounded (like the
+ * worker wait-comment tick): a bounded oldest-first window would starve
+ * every newer head forever once settled records pass the cap, so a push,
+ * cancellation or closure on a newer head would never finish its
+ * pending status. Settled records still short-circuit before any claim
+ * or forge read, so the full scan costs ledger reads only.
  */
 export async function reconcileReviewLimitWaitOnTick(opts: {
   store: ReviewLimitWaitStoreLike & object;
@@ -1146,7 +1164,7 @@ export async function reconcileReviewLimitWaitOnTick(opts: {
   if (!notices) return;
   let records: ReviewLimitWaitRecord[];
   try {
-    records = await notices.list(200);
+    records = await notices.list();
   } catch (err) {
     logger(`review limit wait tick list failed: ${errorMessage(err)}`);
     return;
@@ -1178,9 +1196,40 @@ export async function reconcileReviewLimitWaitOnTick(opts: {
   }
 }
 
+/** Finish the recorded pending status named by each record as skipped. */
+async function finishRecordedReviewLimitWaits(opts: {
+  store: ReviewLimitWaitStoreLike & object;
+  api: ReviewLimitWaitApi;
+  records: ReviewLimitWaitRecord[];
+  reason: string;
+  logger: (message: string) => void;
+  nowMs?: number | (() => number);
+}): Promise<void> {
+  for (const record of opts.records) {
+    if (record.rowId == null) continue;
+    let row: ReviewJobRecord | undefined;
+    try {
+      row = await opts.store.get(record.rowId);
+    } catch {
+      continue;
+    }
+    if (!row) continue;
+    await reconcileReviewLimitWaitForRow({
+      store: opts.store,
+      api: opts.api,
+      row,
+      logger: opts.logger,
+      nowMs: opts.nowMs,
+      reason: opts.reason,
+    });
+  }
+}
+
 /**
  * Finish every recorded limit-wait pending status for a closed pull as
- * skipped with "PR closed". Rows without a record are untouched.
+ * skipped with "PR closed". Rows without a record are untouched. The
+ * store query is filtered by pull, so older records for other pulls can
+ * never push this pull's waits past a bounded scan window.
  */
 export async function finishReviewLimitWaitForClosedPull(opts: {
   store: ReviewLimitWaitStoreLike & object;
@@ -1196,34 +1245,74 @@ export async function finishReviewLimitWaitForClosedPull(opts: {
   if (!notices) return;
   let records: ReviewLimitWaitRecord[];
   try {
-    records = await notices.list(500);
+    records = await notices.listForPull(opts.owner, opts.repo, opts.prNumber);
   } catch (err) {
     logger(`review limit wait close list failed ${opts.owner}/${opts.repo}#${opts.prNumber}: ${errorMessage(err)}`);
     return;
   }
-  for (const record of records) {
-    if (
-      record.owner.toLowerCase() !== opts.owner.toLowerCase() ||
-      record.repo.toLowerCase() !== opts.repo.toLowerCase() ||
-      record.prNumber !== opts.prNumber ||
-      record.rowId == null
-    ) {
-      continue;
+  await finishRecordedReviewLimitWaits({
+    store: opts.store,
+    api: opts.api,
+    records,
+    reason: "PR closed",
+    logger,
+    nowMs: opts.nowMs,
+  });
+}
+
+/**
+ * Repository mode off: finish every recorded limit-wait pending status
+ * in the repository as skipped with `reason`, mirroring
+ * `finishLimitWaitCommentsForRepo` for worker waits. A parked review
+ * row stays queued until its limit reset (its `leased_until` is the due
+ * time), so finishing only the row that happens to lease under off mode
+ * would leave every other parked wait pending until that reset. Rows
+ * without a record are untouched, so an untouched review gets no status.
+ * Never throws into the tick that observed off mode.
+ */
+export async function finishReviewLimitWaitsForRepo(opts: {
+  store: ReviewLimitWaitStoreLike & object;
+  api: ReviewLimitWaitApi;
+  owner: string;
+  repo: string;
+  reason: string;
+  logger?: (message: string) => void;
+  nowMs?: number | (() => number);
+  /**
+   * The row whose tick observed the end reason. Only used when the store
+   * carries no record ledger: there is nothing to scan, so just that
+   * row's own pending status can finish (forge-only ownership rules).
+   */
+  row?: ReconcileReviewLimitWaitOpts["row"];
+}): Promise<void> {
+  const logger = opts.logger ?? (() => undefined);
+  const notices = reviewLimitWaitNoticesOf(opts.store);
+  if (!notices) {
+    if (opts.row) {
+      await reconcileReviewLimitWaitForRow({
+        store: opts.store,
+        api: opts.api,
+        row: opts.row,
+        logger,
+        nowMs: opts.nowMs,
+        reason: opts.reason,
+      });
     }
-    let row: ReviewJobRecord | undefined;
-    try {
-      row = await opts.store.get(record.rowId);
-    } catch {
-      continue;
-    }
-    if (!row) continue;
-    await reconcileReviewLimitWaitForRow({
-      store: opts.store,
-      api: opts.api,
-      row,
-      logger,
-      nowMs: opts.nowMs,
-      reason: "PR closed",
-    });
+    return;
   }
+  let records: ReviewLimitWaitRecord[];
+  try {
+    records = await notices.listForRepo(opts.owner, opts.repo);
+  } catch (err) {
+    logger(`review limit wait off list failed ${opts.owner}/${opts.repo}: ${errorMessage(err)}`);
+    return;
+  }
+  await finishRecordedReviewLimitWaits({
+    store: opts.store,
+    api: opts.api,
+    records,
+    reason: opts.reason,
+    logger,
+    nowMs: opts.nowMs,
+  });
 }

@@ -71,6 +71,10 @@ export interface ReviewLimitWaitNoticeStore {
   get(key: ReviewLimitWaitRecordKey): Promise<ReviewLimitWaitRecord | undefined>;
   delete(key: ReviewLimitWaitRecordKey): Promise<void>;
   list(limit?: number): Promise<ReviewLimitWaitRecord[]>;
+  /** Records for one pull only, oldest first; never bounded by other pulls' rows. */
+  listForPull(owner: string, repo: string, prNumber: number): Promise<ReviewLimitWaitRecord[]>;
+  /** Records for one repository only, oldest first; never bounded by other repositories' rows. */
+  listForRepo(owner: string, repo: string): Promise<ReviewLimitWaitRecord[]>;
   /** Atomically claim a record when unclaimed and past its retry floor. */
   claim(key: ReviewLimitWaitRecordKey, input: ReviewLimitWaitClaimInput): Promise<ReviewLimitWaitRecord | undefined>;
   /** Fenced confirmed-state write: succeeds only while the token holds the claim. */
@@ -109,6 +113,17 @@ function cloneRecord(record: ReviewLimitWaitRecord): ReviewLimitWaitRecord {
   return { ...record };
 }
 
+/** Oldest-first order shared by both stores (matches the Postgres ORDER BY). */
+function compareRecords(a: ReviewLimitWaitRecord, b: ReviewLimitWaitRecord): number {
+  return (
+    a.updatedAtMs - b.updatedAtMs ||
+    a.owner.localeCompare(b.owner) ||
+    a.repo.localeCompare(b.repo) ||
+    a.prNumber - b.prNumber ||
+    a.headSha.localeCompare(b.headSha)
+  );
+}
+
 export class MemoryReviewLimitWaitNoticeStore implements ReviewLimitWaitNoticeStore {
   readonly records = new Map<string, ReviewLimitWaitRecord>();
 
@@ -124,10 +139,31 @@ export class MemoryReviewLimitWaitNoticeStore implements ReviewLimitWaitNoticeSt
 
   list(limit?: number): Promise<ReviewLimitWaitRecord[]> {
     const cap = limit === undefined ? undefined : Number.isFinite(limit) && limit > 0 ? Math.trunc(limit) : 200;
-    const sorted = [...this.records.values()].sort(
-      (a, b) => a.updatedAtMs - b.updatedAtMs || a.owner.localeCompare(b.owner) || a.repo.localeCompare(b.repo)
-    );
+    const sorted = [...this.records.values()].sort(compareRecords);
     return Promise.resolve(sorted.slice(0, cap).map(cloneRecord));
+  }
+
+  listForPull(owner: string, repo: string, prNumber: number): Promise<ReviewLimitWaitRecord[]> {
+    const wantedOwner = owner.toLowerCase();
+    const wantedRepo = repo.toLowerCase();
+    const sorted = [...this.records.values()]
+      .filter(
+        (record) =>
+          record.owner.toLowerCase() === wantedOwner &&
+          record.repo.toLowerCase() === wantedRepo &&
+          record.prNumber === prNumber
+      )
+      .sort(compareRecords);
+    return Promise.resolve(sorted.map(cloneRecord));
+  }
+
+  listForRepo(owner: string, repo: string): Promise<ReviewLimitWaitRecord[]> {
+    const wantedOwner = owner.toLowerCase();
+    const wantedRepo = repo.toLowerCase();
+    const sorted = [...this.records.values()]
+      .filter((record) => record.owner.toLowerCase() === wantedOwner && record.repo.toLowerCase() === wantedRepo)
+      .sort(compareRecords);
+    return Promise.resolve(sorted.map(cloneRecord));
   }
 
   claim(key: ReviewLimitWaitRecordKey, input: ReviewLimitWaitClaimInput): Promise<ReviewLimitWaitRecord | undefined> {
@@ -264,6 +300,28 @@ export class PgReviewLimitWaitNoticeStore implements ReviewLimitWaitNoticeStore 
     return asRows<Record<string, unknown>>(rows).map(mapRecord);
   }
 
+  async listForPull(owner: string, repo: string, prNumber: number): Promise<ReviewLimitWaitRecord[]> {
+    const rows = await this.sql.unsafe(
+      `SELECT ${RECORD_COLUMNS}
+       FROM jumi_review_limit_wait_notices
+       WHERE lower(owner) = lower($1) AND lower(repo) = lower($2) AND pr_number = $3
+       ORDER BY updated_at_ms, owner, repo, pr_number, head_sha`,
+      [owner, repo, prNumber]
+    );
+    return asRows<Record<string, unknown>>(rows).map(mapRecord);
+  }
+
+  async listForRepo(owner: string, repo: string): Promise<ReviewLimitWaitRecord[]> {
+    const rows = await this.sql.unsafe(
+      `SELECT ${RECORD_COLUMNS}
+       FROM jumi_review_limit_wait_notices
+       WHERE lower(owner) = lower($1) AND lower(repo) = lower($2)
+       ORDER BY updated_at_ms, owner, repo, pr_number, head_sha`,
+      [owner, repo]
+    );
+    return asRows<Record<string, unknown>>(rows).map(mapRecord);
+  }
+
   async claim(
     key: ReviewLimitWaitRecordKey,
     input: ReviewLimitWaitClaimInput
@@ -369,6 +427,8 @@ export function reviewLimitWaitNoticesOf(store: unknown): ReviewLimitWaitNoticeS
     typeof methods.get !== "function" ||
     typeof methods.delete !== "function" ||
     typeof methods.list !== "function" ||
+    typeof methods.listForPull !== "function" ||
+    typeof methods.listForRepo !== "function" ||
     typeof methods.claim !== "function" ||
     typeof methods.confirm !== "function" ||
     typeof methods.deleteClaimed !== "function" ||

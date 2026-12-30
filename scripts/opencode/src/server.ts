@@ -125,6 +125,7 @@ import {
 } from "./review_jobs.ts";
 import {
   armReviewLimitWaitResume,
+  finishReviewLimitWaitsForRepo,
   reconcileReviewLimitWaitAfterPark,
   reconcileReviewLimitWaitForRow,
   reconcileReviewLimitWaitOnTick,
@@ -1695,14 +1696,18 @@ async function processEngineTickLeased(
     await store.markPublished(row.id, leasedBy, { state: "skipped", reason: REPO_MODE_OFF_REASON });
     recordJobCompleted(row.kind, "skipped");
     logger(`${row.jobKey} skipped: ${REPO_MODE_OFF_REASON}`);
-    // Off mode starts no status of its own; it only finishes an existing
-    // pending limit-wait status for this row as skipped.
-    await reconcileReviewLimitWaitForRow({
+    // Off mode starts no status of its own; it only finishes existing
+    // pending limit-wait statuses in this repository as skipped (parked
+    // rows cannot lease until their reset; untouched rows stay untouched).
+    await finishReviewLimitWaitsForRepo({
       store,
       api,
+      owner: row.owner,
+      repo: row.repo,
       row,
       logger,
       reason: REPO_MODE_OFF_REASON,
+      nowMs: () => extras.now?.() ?? nowMs,
     }).catch(() => undefined);
     await clearSitBestEffort(store.sits, row.owner, row.repo, row.prNumber, logger);
     if (extras.breaker) extras.breaker.recordModelReached();

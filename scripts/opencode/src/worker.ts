@@ -93,6 +93,7 @@ import {
   WORKER_JOB_KINDS,
   workerJobKey,
 } from "./review_jobs.ts";
+import { finishReviewLimitWaitsForRepo } from "./review_limit_wait.ts";
 import { defaultForgeIdentity } from "./review_meta.ts";
 import { clearSitBestEffort, normalizeSitReason, rememberSitBestEffort } from "./router_sits.ts";
 import { setActiveRunUsageRecording } from "./run_usage.ts";
@@ -847,6 +848,21 @@ async function processWorkerTickLeased(
       logger,
       nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
     });
+    // Off mode is the off exception for review statuses too: a worker
+    // tick that observes it finishes every recorded pending review
+    // limit wait in the repository (parked review rows may not lease
+    // for days), while review-only keeps reviews running as today.
+    if (mode === "off") {
+      await finishReviewLimitWaitsForRepo({
+        store,
+        api: api as never,
+        owner: row.owner,
+        repo: row.repo,
+        logger,
+        reason: REPO_MODE_OFF_REASON,
+        nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+      }).catch(() => undefined);
+    }
     if (extras.breaker) extras.breaker.recordModelReached();
     else await store.recordRoleSuccess("worker");
     return "processed";

@@ -187,4 +187,27 @@ describePg("Pg review limit wait status against real postgres", () => {
     expect(await store.reviewLimitWaitNotices!.deleteClaimed(key, "token-3")).toBe(true);
     expect(await store.reviewLimitWaitNotices!.get(key)).toBeUndefined();
   });
+
+  test("pull- and repo-filtered lists return only their own records", async () => {
+    const mine = { owner: "kirmanak", repo: "demo", prNumber: 7, headSha: "headsha" };
+    const otherPull = { owner: "kirmanak", repo: "demo", prNumber: 8, headSha: "other-sha" };
+    const otherRepo = { owner: "kirmanak", repo: "other", prNumber: 7, headSha: "headsha" };
+    for (const [recordKey, token] of [
+      [mine, "pull-mine"],
+      [otherPull, "pull-other"],
+      [otherRepo, "repo-other"],
+    ] as const) {
+      await store.reviewLimitWaitNotices!.claim(recordKey, {
+        token,
+        nowMs: T0,
+        expiresAtMs: T0 + 60_000,
+        initial: { rowId: 1, description: "x", endReason: null, updatedAtMs: T0 },
+      });
+    }
+    expect(await store.reviewLimitWaitNotices!.listForPull("KIRMANAK", "Demo", 7)).toHaveLength(1);
+    expect(await store.reviewLimitWaitNotices!.listForPull("kirmanak", "demo", 8)).toHaveLength(1);
+    expect(await store.reviewLimitWaitNotices!.listForPull("kirmanak", "demo", 404)).toEqual([]);
+    expect(await store.reviewLimitWaitNotices!.listForRepo("kirmanak", "demo")).toHaveLength(2);
+    expect(await store.reviewLimitWaitNotices!.listForRepo("kirmanak", "other")).toHaveLength(1);
+  });
 });

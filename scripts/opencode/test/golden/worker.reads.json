@@ -484,6 +484,14 @@
       "getRepo": 1
     }
   },
+  "worker.test.ts::74": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 2,
+      "getRepoFile": 2,
+      "listCommitStatuses": 1
+    }
+  },
   "worker.test.ts::8": {
     "name": "processWorkerTick",
     "reads": {}

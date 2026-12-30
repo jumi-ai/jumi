@@ -1871,6 +1871,51 @@
     "name": "processWorkerTick",
     "result": "processed"
   },
+  "worker.test.ts::74": {
+    "claimExists": null,
+    "effects": [
+      {
+        "method": "markPublished",
+        "reason": "repository mode is off",
+        "seam": "ledger",
+        "seq": 0,
+        "state": "skipped"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12
+        ],
+        "op": "clear",
+        "seam": "sits",
+        "seq": 1
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          "headsha",
+          {
+            "context": "jumi/opencode-review",
+            "description": "Jumi review skipped: repository mode is off",
+            "state": "warning"
+          }
+        ],
+        "method": "createCommitStatus",
+        "seam": "forge",
+        "seq": 2
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
   "worker.test.ts::8": {
     "claimExists": null,
     "effects": [],
