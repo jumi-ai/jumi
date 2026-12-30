@@ -170,12 +170,20 @@ export async function prepareQuotaRunnersForSpawn<T extends QuotaRunnerLike>(inp
     quotaRecoveryRevision,
   });
   if (wait) return { runners: filtered.runners, index: filtered.index, wait, ...replaced };
+  // Secondary waits below also count the whole active chain. Nothing in the
+  // current attempt can spawn there: the removed hop targets rest, and kept
+  // runners before the index are behind us (the hop source is in `tried`).
+  const secondaryTried = new Set<unknown>(tried);
+  for (const runner of filtered.runners.slice(0, filtered.index)) secondaryTried.add(quotaRunnerKey(runner));
+  const noSpawnAttempt = new Set<unknown>();
   if (filtered.index >= filtered.runners.length) {
     // The current runner was filtered out and no later runner remains: park
     // until a rested target returns instead of dereferencing past the end.
     const removedWait = quotaChainWaitError({
       runtime: input.runtime,
-      runners: filtered.removedResting,
+      runners: activeRunners,
+      attempt: noSpawnAttempt,
+      tried: secondaryTried,
       nowMs: input.nowMs,
       cooledUntil: input.cooledUntil,
       quotaRecoveryRevision,
@@ -190,7 +198,9 @@ export async function prepareQuotaRunnersForSpawn<T extends QuotaRunnerLike>(inp
     // so the caller's existing lease refusal still returns hopDeclined.
     const hopWait = quotaChainWaitError({
       runtime: input.runtime,
-      runners: filtered.removedRestingAfter,
+      runners: activeRunners,
+      attempt: noSpawnAttempt,
+      tried: secondaryTried,
       nowMs: input.nowMs,
       cooledUntil: input.cooledUntil,
       quotaRecoveryRevision,

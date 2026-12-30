@@ -13,7 +13,7 @@ import { MAX_QUOTA_PERCENT_WEEKLY_ENV, SubscriptionQuotaStore } from "../src/sub
 import { processWorkerTick } from "../src/worker.ts";
 import { makeIssueApi } from "./fakes/forge.ts";
 import { makeIssueJob, makeWorkerConfig } from "./fixtures.ts";
-import { withWorkspace } from "./harness/temp.ts";
+import { withTempDirs, withWorkspace } from "./harness/temp.ts";
 
 const T0 = Date.UTC(2026, 1, 15, 12, 0, 0);
 const HOUR = 60 * 60 * 1000;
@@ -325,6 +325,131 @@ describe("quota wait includes skipped runners", () => {
     expect(called).toEqual([]);
     expect(thrown).toBeInstanceOf(ModelRunLimitWaitError);
     expect((thrown as ModelRunLimitWaitError).dueAtMs).toBe(T0 + HOUR);
+  });
+
+  test("hopFromIncomplete park counts a skipped runner that returns earlier", async () => {
+    const opencode: NamedRunner = { name: "opencode", type: "opencode", model: "xai/grok-4.6", variant: "high" };
+    const now = T0 + HOUR / 2;
+    const store = new SubscriptionQuotaStore();
+    store.ingest(weekly("claude", 80, T0 + HOUR, T0), now);
+    const runtime = {
+      store,
+      limits: { weekly: 80 },
+      now: () => now,
+      apiKeySpend: buildApiKeySpendSnapshot({ nowMs: now, spentUsd: 0, capUsd: 100 }),
+    };
+    const called: string[] = [];
+    const chain = withEngineChain(
+      async (opts) => {
+        called.push(opts.runnerName ?? "");
+        return { status: "ok" as const, exitCode: 0 };
+      },
+      {
+        chain: [opencode, codexSub],
+        activeChain: [claudeSub, opencode, codexSub],
+        selection: "ordered",
+        quotaRuntime: runtime as never,
+        cooldownNowMs: () => now,
+      }
+    );
+    expect((await chain({ model: opencode.model, type: "opencode", workdir: "/w" })).status).toBe("ok");
+    expect(called).toEqual(["opencode"]);
+    // Another job rests Codex after this job's chain order was cached.
+    store.ingest(weekly("codex", 90, T0 + 5 * DAY, now), now);
+    let thrown: unknown;
+    try {
+      await chain({ model: opencode.model, type: "opencode", workdir: "/w", hopFromIncomplete: true });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(called).toEqual(["opencode"]);
+    expect(thrown).toBeInstanceOf(ModelRunLimitWaitError);
+    // Claude (skipped at selection) is back at 13:00, earlier than Codex's five days.
+    expect((thrown as ModelRunLimitWaitError).dueAtMs).toBe(T0 + HOUR);
+  });
+
+  test("hopFromIncomplete makes the job due next poll when a skipped runner is already back", async () => {
+    const opencode: NamedRunner = { name: "opencode", type: "opencode", model: "xai/grok-4.6", variant: "high" };
+    let now = T0 + 10 * 60 * 1000;
+    const store = new SubscriptionQuotaStore();
+    store.ingest(weekly("claude", 80, T0 + 20 * 60 * 1000, T0), now);
+    const runtime = {
+      store,
+      limits: { weekly: 80 },
+      now: () => now,
+      apiKeySpend: buildApiKeySpendSnapshot({ nowMs: now, spentUsd: 0, capUsd: 100 }),
+    };
+    const called: string[] = [];
+    const chain = withEngineChain(
+      async (opts) => {
+        called.push(opts.runnerName ?? "");
+        return { status: "ok" as const, exitCode: 0 };
+      },
+      {
+        chain: [opencode, codexSub],
+        activeChain: [claudeSub, opencode, codexSub],
+        selection: "ordered",
+        quotaRuntime: runtime as never,
+        cooldownNowMs: () => now,
+      }
+    );
+    expect((await chain({ model: opencode.model, type: "opencode", workdir: "/w" })).status).toBe("ok");
+    expect(called).toEqual(["opencode"]);
+    store.ingest(weekly("codex", 90, T0 + 5 * DAY, now), now);
+    now = T0 + 30 * 60 * 1000;
+    let thrown: unknown;
+    try {
+      await chain({ model: opencode.model, type: "opencode", workdir: "/w", hopFromIncomplete: true });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(called).toEqual(["opencode"]);
+    expect(thrown).toBeInstanceOf(ModelRunLimitWaitError);
+    expect((thrown as ModelRunLimitWaitError).dueAtMs).toBe(now + 1);
+  });
+
+  test("removed-current park counts a skipped runner past a usable earlier runner", async () => {
+    await withTempDirs(["jumi-quota-removed-weak-"], async (workdir) => {
+      const opencode: NamedRunner = { name: "opencode", type: "opencode", model: "xai/grok-4.6", variant: "high" };
+      const now = T0 + HOUR / 2;
+      const store = new SubscriptionQuotaStore();
+      store.ingest(weekly("claude", 80, T0 + HOUR, T0), now);
+      const runtime = {
+        store,
+        limits: { weekly: 80 },
+        now: () => now,
+        apiKeySpend: buildApiKeySpendSnapshot({ nowMs: now, spentUsd: 0, capUsd: 100 }),
+      };
+      const called: string[] = [];
+      const chain = withEngineChain(
+        async (opts) => {
+          called.push(opts.runnerName ?? "");
+          if (opts.runnerName === "opencode") {
+            return { status: "exit" as const, exitCode: 1, message: "auth", auth: true };
+          }
+          return { status: "ok" as const, exitCode: 0 };
+        },
+        {
+          chain: [opencode, codexSub],
+          activeChain: [claudeSub, opencode, codexSub],
+          selection: "ordered",
+          quotaRuntime: runtime as never,
+          cooldownNowMs: () => now,
+        }
+      );
+      expect((await chain({ model: opencode.model, type: "opencode", workdir })).status).toBe("ok");
+      expect(called).toEqual(["opencode", "codex-sub"]);
+      store.ingest(weekly("codex", 90, T0 + 5 * DAY, now), now);
+      let thrown: unknown;
+      try {
+        await chain({ model: opencode.model, type: "opencode", workdir });
+      } catch (err) {
+        thrown = err;
+      }
+      expect(called).toEqual(["opencode", "codex-sub"]);
+      expect(thrown).toBeInstanceOf(ModelRunLimitWaitError);
+      expect((thrown as ModelRunLimitWaitError).dueAtMs).toBe(T0 + HOUR);
+    });
   });
 
   test("a preferred writer-family worker chain still waits for its skipped family runner", async () => {
