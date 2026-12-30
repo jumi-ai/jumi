@@ -10,18 +10,18 @@
 
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { apiKeySpendRestUntilMs, isApiKeyClaudeRunner, MAX_API_KEY_USD_PER_MONTH_ENV } from "./api_key_spend.ts";
+import { apiKeySpendRestUntilMs, isApiKeyClaudeRunner } from "./api_key_spend.ts";
 import { resolveCodexResumeThreadId } from "./codex_home.ts";
 import { logDiagnostic } from "./diagnostics.ts";
 import type { EngineRunOptions } from "./engine.ts";
 import { isModelRunLimitWaitError, ModelRunLimitWaitError } from "./model_run_limit.ts";
 import { readCodexSessionQuota } from "./quota_samples.ts";
+import { type QuotaRunnerLike, quotaChainWaitError, quotaRunnerKey } from "./quota_wait_chain.ts";
 import {
   ingestQuotaReadings,
   type QuotaAccount,
   type QuotaRuntime,
   quotaAccountStatus,
-  quotaLimitNames,
   quotaRecoveryLimitNames,
   refreshQuotaRuntime,
   resolveQuotaRuntime,
@@ -30,11 +30,7 @@ import {
   runnerQuotaAccount,
 } from "./subscription_quota.ts";
 
-export interface QuotaRunnerLike {
-  name?: string;
-  type?: string;
-  auth?: string;
-}
+export type { QuotaRunnerLike } from "./quota_wait_chain.ts";
 
 type QuotaDecisionRuntime = Pick<
   QuotaRuntime,
@@ -134,6 +130,10 @@ export async function prepareQuotaRunnersForSpawn<T extends QuotaRunnerLike>(inp
   opts: EngineRunOptions;
   nowMs: number;
   cooledUntil: (runner: QuotaRunnerLike) => number | undefined;
+  /** Whole active chain allowed by the repository, including runners skipped at selection. */
+  activeRunners?: readonly QuotaRunnerLike[];
+  /** Runners already tried by this job; bare availability does not count as a recovery. */
+  triedRunners?: ReadonlySet<unknown>;
   log?: (message: string) => void;
 }): Promise<{
   runners: T[];
@@ -149,9 +149,22 @@ export async function prepareQuotaRunnersForSpawn<T extends QuotaRunnerLike>(inp
   const filtered = await filterRestingForSpawn(input);
   if (filtered.removed <= 0 || filtered.continuationKept) return { runners: filtered.runners, index: filtered.index };
   const replaced = filtered.currentRemoved ? { replacedCurrent: true as const } : {};
+  const hopFromIncomplete = input.opts.hopFromIncomplete === true;
+  const activeRunners = input.activeRunners?.length ? input.activeRunners : input.runners;
+  const tried = new Set<unknown>(input.triedRunners ?? []);
+  if (hopFromIncomplete) {
+    const source = input.runners[input.index];
+    if (source) tried.add(quotaRunnerKey(source));
+  }
+  // Every entry in this attempt's original order can still make the attempt
+  // runnable; entries skipped at selection only make the job due next poll.
+  const attempt = new Set<unknown>();
+  for (const runner of input.runners) attempt.add(quotaRunnerKey(runner));
   const wait = quotaChainWaitError({
     runtime: input.runtime,
-    runners: input.runners,
+    runners: activeRunners,
+    attempt,
+    tried,
     nowMs: input.nowMs,
     cooledUntil: input.cooledUntil,
     quotaRecoveryRevision,
@@ -169,7 +182,6 @@ export async function prepareQuotaRunnersForSpawn<T extends QuotaRunnerLike>(inp
     });
     if (removedWait) return { runners: filtered.runners, index: filtered.index, wait: removedWait, ...replaced };
   }
-  const hopFromIncomplete = input.opts.hopFromIncomplete === true;
   const hopRefusal = input.opts.continueSession === true || input.opts.abortSignal?.aborted === true;
   const noKeptRunnerAfter = filtered.index >= filtered.runners.length - 1;
   if (hopFromIncomplete && !hopRefusal && noKeptRunnerAfter && filtered.removedRestingAfter.length > 0) {
@@ -217,14 +229,28 @@ export async function pruneRestingWithWait<T extends QuotaRunnerLike>(input: {
   index: number;
   nowMs: number;
   cooledUntil: (runner: QuotaRunnerLike) => number | undefined;
+  /** Whole active chain allowed by the repository, including runners skipped at selection. */
+  activeRunners?: readonly QuotaRunnerLike[];
+  /** Runners already tried by this job; bare availability does not count as a recovery. */
+  triedRunners?: ReadonlySet<unknown>;
   log?: (message: string) => void;
 }): Promise<{ runners: T[]; wait?: ModelRunLimitWaitError }> {
   const quotaRecoveryRevision = await captureQuotaRecoveryRevision(input.runtime);
   await refreshQuotaRuntime(input.runtime);
   const pruned = await removeRestingAfter(input);
+  const activeRunners = input.activeRunners?.length ? input.activeRunners : input.originalRunners;
+  const tried = new Set<unknown>(input.triedRunners ?? []);
+  const attempt = new Set<unknown>();
+  for (const runner of input.runners) attempt.add(quotaRunnerKey(runner));
+  for (let i = 0; i <= input.index && i < input.runners.length; i++) {
+    const runner = input.runners[i];
+    if (runner) tried.add(quotaRunnerKey(runner));
+  }
   const wait = quotaChainWaitError({
     runtime: input.runtime,
-    runners: input.originalRunners,
+    runners: activeRunners,
+    attempt,
+    tried,
     nowMs: input.nowMs,
     cooledUntil: input.cooledUntil,
     quotaRecoveryRevision,
@@ -274,73 +300,6 @@ function runnerResting(
   nowMs: number
 ): boolean {
   return runnerIsRestingInRuntime(runtime, runner, nowMs);
-}
-
-interface RestCandidate {
-  until: number;
-  limitName: string;
-  limit: number;
-}
-
-function restCandidate(
-  runner: QuotaRunnerLike,
-  runtime: Pick<QuotaRuntime, "store" | "limits" | "apiKeySpend">,
-  nowMs: number
-): RestCandidate | undefined {
-  const account = runnerQuotaAccount(runner);
-  if (account) {
-    const status = quotaAccountStatus(runtime.store, account, runtime.limits, nowMs);
-    if (!status.resting || status.restUntilMs === undefined) return undefined;
-    const limitInfo = restingLimitForStatus(status) ?? { limitName: quotaLimitNames()[0]!, limit: 100 };
-    return { until: status.restUntilMs, ...limitInfo };
-  }
-  if (isApiKeyClaudeRunner(runner)) {
-    const until = apiKeySpendRestUntilMs(runtime, nowMs);
-    if (until === undefined) return undefined;
-    return { until, limitName: MAX_API_KEY_USD_PER_MONTH_ENV, limit: runtime.apiKeySpend?.capUsd ?? 0 };
-  }
-  return undefined;
-}
-
-interface QuotaChainWaitInput {
-  runtime: Pick<QuotaRuntime, "store" | "limits" | "apiKeySpend">;
-  runners: readonly QuotaRunnerLike[];
-  nowMs: number;
-  cooledUntil: (runner: QuotaRunnerLike) => number | undefined;
-  /** Resting runners already filtered out of the attempt order. */
-  extraResting?: readonly QuotaRunnerLike[];
-  quotaRecoveryRevision?: string;
-}
-
-/**
- * The wait error when every runner in the allowed chain is unavailable
- * (cooled or resting) and at least one is resting. Returns undefined when
- * some runner is usable or none is resting (existing all-cooled behavior).
- */
-function quotaChainWaitError(input: QuotaChainWaitInput): ModelRunLimitWaitError | undefined {
-  const { runtime, nowMs } = input;
-  const all = [...input.runners, ...(input.extraResting ?? [])];
-  let earliest: number | undefined;
-  let resting: RestCandidate | undefined;
-  for (const runner of all) {
-    const candidate = restCandidate(runner, runtime, nowMs);
-    const cooledUntil = input.cooledUntil(runner);
-    const cooling = cooledUntil !== undefined && cooledUntil > nowMs;
-    if (!candidate && !cooling) return undefined;
-    if (candidate) {
-      if (!resting || candidate.until < resting.until) resting = candidate;
-      if (earliest === undefined || candidate.until < earliest) earliest = candidate.until;
-    } else if (cooledUntil !== undefined) {
-      if (earliest === undefined || cooledUntil < earliest) earliest = cooledUntil;
-    }
-  }
-  if (!resting || earliest === undefined) return undefined;
-  return new ModelRunLimitWaitError({
-    limitName: resting.limitName,
-    limit: resting.limit,
-    dueAtMs: Math.max(earliest, nowMs + 1),
-    ...(input.quotaRecoveryRevision !== undefined ? { quotaRecoveryRevision: input.quotaRecoveryRevision } : {}),
-  });
 }
 
 /** Real continuation of the same session, as opposed to a fresh fallback spawn. */

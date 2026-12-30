@@ -190,6 +190,7 @@ export async function buildActiveWorkerEngine(input: {
   cooldownNowMs?: () => number;
   authFingerprints?: Record<string, string | undefined>;
   quotaRuntime?: QuotaRuntime;
+  failedRunner?: string | null;
   owner: string;
   repo: string;
   prNumber: number;
@@ -238,6 +239,8 @@ export async function buildActiveWorkerEngine(input: {
   );
   const engine = withEngineChain(input.baseEngine, {
     chain: activeChain,
+    ...(chosenChain && chosenChain.length > 0 ? { activeChain: chosenChain } : {}),
+    ...(input.failedRunner ? { failedRunner: input.failedRunner } : {}),
     selection,
     random: () => 0,
     worktreeDirty: worktreeDirtyProbe(input.loop),

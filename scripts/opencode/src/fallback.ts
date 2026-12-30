@@ -76,6 +76,19 @@ export interface EngineChainOptions extends ModelHopOptions {
   /** Authoritative runner chain, even when cooldowns leave one entry. */
   chain?: NamedRunner[];
   /**
+   * Whole active chain allowed by the repository (after its runner allow-list
+   * and review/sticky selection members), before cooldowns or quota rests
+   * removed entries from `chain`. Wait deadlines count every runner here,
+   * including runners skipped at selection. Defaults to `chain` (or the
+   * synthesized chain).
+   */
+  activeChain?: NamedRunner[];
+  /**
+   * Runner that failed the previous attempt (ledger `result_runner`). Its
+   * bare availability never counts as a recovery for a blocked wait.
+   */
+  failedRunner?: string | null;
+  /**
    * Opt-in per-factory selection mode. `ordered` (default when absent) keeps
    * configured order. `random-start` uniformly picks a start from the eligible
    * chain once per fresh job and rotates around it. Validated at load; an
@@ -533,6 +546,7 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
   // synthesized chain when no chain was supplied.
   let configured: NamedRunner[] | undefined;
   if (hop.chain && hop.chain.length > 0) configured = [...hop.chain];
+  const activeAllowed = hop.activeChain && hop.activeChain.length > 0 ? [...hop.activeChain] : undefined;
   let effective: NamedRunner[] | undefined;
   let selectionLogged = false;
   let chainIndex = 0;
@@ -582,6 +596,16 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
     return ensureEffective(opts, lazy);
   };
 
+  const activeRunnersFor = (opts: EngineRunOptions): NamedRunner[] => {
+    if (activeAllowed) {
+      if (!configured) return activeAllowed;
+      const seen = new Set(activeAllowed.map((runner) => runner.name));
+      return [...activeAllowed, ...configured.filter((runner) => !seen.has(runner.name))];
+    }
+    if (configured) return configured;
+    return lazyChain(opts, hop);
+  };
+
   const excludedClean = new Set<NamedRunner>();
 
   const noteCleanHop = (
@@ -623,6 +647,9 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
     if (dirty === false) noteCleanHop(hopIndex, runnersRef, log);
   };
 
+  const triedRunners = new Set<unknown>();
+  if (hop.failedRunner) triedRunners.add(hop.failedRunner);
+
   return async (opts: EngineRunOptions): Promise<EngineResult> => {
     // Resolve (and, on the fresh job, randomly order) before any hop logic so
     // availability hops can still reach entries that originally preceded the
@@ -630,6 +657,7 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
     // attempt order; `chainIndex` stays anchored in the cached effective array.
     let runners = runnersFor(opts);
     const originalRunners = [...runners];
+    const activeRunners = activeRunnersFor(opts);
     const logForHop = hop.logger ?? opts.logger;
     const quotaNow = () => hop.quotaNowMs?.() ?? hop.cooldownNowMs?.() ?? quotaRuntime.now();
     const cooledUntil = (runner: QuotaRunnerLike): number | undefined => {
@@ -649,6 +677,8 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
       runners,
       index: chainIndex,
       opts,
+      activeRunners,
+      triedRunners,
     });
     if (prepared.wait) throw prepared.wait;
     runners = prepared.runners;
@@ -661,7 +691,15 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
     const replacedCurrent = prepared.replacedCurrent === true;
     const pruneRestingAfter = async (): Promise<void> => {
       // A spawn can outlast a short rest; re-evaluate the quota clock at prune time.
-      const pruned = await pruneRestingWithWait({ ...quotaArgs, nowMs: quotaNow(), runners, originalRunners, index });
+      const pruned = await pruneRestingWithWait({
+        ...quotaArgs,
+        nowMs: quotaNow(),
+        runners,
+        originalRunners,
+        index,
+        activeRunners,
+        triedRunners,
+      });
       runners = pruned.runners;
       if (pruned.wait) throw pruned.wait;
     };
@@ -674,6 +712,7 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
       // The hop is always from scratch to the *next* runner, so anything that
       // rules that out — a continued session, an abort, no next entry, no lease
       // left — is a refusal. Never re-spawn the runner that just produced nothing.
+      if (runners[index]) triedRunners.add(runners[index]!.name);
       if (prepared.hopWait && (await leaseAllowsHop(hop, opts.timeoutMs))) throw prepared.hopWait;
       const next = opts.continueSession || opts.abortSignal?.aborted ? undefined : runners[index + 1];
       if (!next || !(await leaseAllowsHop(hop, opts.timeoutMs))) {
@@ -694,6 +733,7 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
       const currentExtra: Partial<EngineRunOptions> = replacedCurrent
         ? { deferQuotaExit: true, continueSession: false }
         : { deferQuotaExit: true };
+      triedRunners.add(current.name);
       try {
         result = stampRunner(
           await recording(engineOptsForRunner(opts, current, currentExtra, keyEnvNames)),
@@ -790,6 +830,7 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
       );
 
       let result: EngineResult;
+      triedRunners.add(runner.name);
       try {
         result = stampRunner(await recording(runOpts), runner, chainIndex);
       } catch (err) {
